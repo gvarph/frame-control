@@ -22,7 +22,7 @@ def sample(sensors, battery, page):
         exec(sensors, {})
     state = json.loads(output.getvalue())
     # The smoke sample includes controller batteries. Require the app's system gauge.
-    percent = (battery() or {}).get('percent')
+    percent = (battery(system_only=True) or {}).get('percent')
     state['battery'] = [percent]
     state['idle'] = (state['activity'] == 3 and type(percent) in (int, float)
                      and 20 <= percent <= 100 and idle_games(page))

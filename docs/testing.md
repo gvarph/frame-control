@@ -311,8 +311,10 @@ computer that has the paired `frame` SSH alias and its verified host key. Add
 `~/.local/bin` to PATH. The systemd user timer checks for work every minute,
 including after a reboot if the account has lingering enabled. An empty queue
 makes no SSH connection. Rerunning the installer preserves a paused timer
-and removes checks withdrawn from the managed set. Separately installed
-checks stay in place.
+and removes checks withdrawn from the managed set. The installer checks for
+conflicts with operator files before staging a replacement. It swaps the
+worker and manifest together using Linux directory exchange. If the worker
+is busy or the filesystem lacks this operation, the update stops.
 
 A trusted CI step on that computer can submit work and finish immediately.
 Keep the returned job ID with the build. The built-in `status` check verifies
@@ -337,6 +339,8 @@ state or installation to untrusted PR jobs.
 The worker tries one job at a time in submission order. It takes the shared
 headset lock and checks standby, proximity, battery and running games before
 and after the check. The headset must report at least 20% on its own battery.
+Only the Frame fuel gauge or a battery explicitly marked as a system supply
+can satisfy this check.
 Steam's running list, game processes and active Lepton containers all count
 as activity. Offline, busy or unknown conditions leave the job queued.
 Failures remain visible and the next job gets its turn. A crash can repeat

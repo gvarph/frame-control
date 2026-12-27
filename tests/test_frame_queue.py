@@ -86,7 +86,7 @@ class Queue(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 queue.source(name)
 
-    def test_upgrade_retires_managed_check_but_preserves_operator_and_pause(self):
+    def installer(self):
         checkout = self.root / 'repo'
         for file in ('automation/install-frame-queue.sh', 'automation/frame_probe.py', 'automation/frame_queue.py',
                      'automation/frame_idle.py', 'automation/systemd/frame-queue.timer',
@@ -95,18 +95,23 @@ class Queue(unittest.TestCase):
             (checkout / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / file, checkout / file)
         (checkout / 'automation/frame_checks').mkdir()
-        retired = checkout / 'automation/frame_checks/retired.py'
-        retired.write_text("print('retired')")
         systemctl = self.root / 'systemctl'
         systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n')
         systemctl.chmod(0o700)
 
         def install():
             subprocess.run(['sh', 'automation/install-frame-queue.sh'], cwd=checkout, check=True,
-                           env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'})
+                           env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'},
+                           capture_output=True)
 
+        return checkout / 'automation/frame_checks', self.root / '.local/share/frame-queue', install
+
+    def test_upgrade_retires_managed_check_but_preserves_operator_and_pause(self):
+        checks, dest, install = self.installer()
+        retired = checks / 'retired.py'
+        retired.write_text("print('retired')")
         install()
-        directory = self.root / '.local/share/frame-queue/automation/frame_checks'
+        directory = dest / 'automation/frame_checks'
         (directory / 'private.py').write_text('print("private")')
         with patch.object(queue, 'CHECKS', directory), patch.object(queue, 'dispatch') as run:
             self.cli('enqueue', 'retired', '--ref', 'first')
@@ -118,6 +123,45 @@ class Queue(unittest.TestCase):
             self.assertEqual(queue.source('private'), 'print("private")')
             self.assertEqual((self.root / 'calls').read_text().count('enable'), 1)
             run.assert_not_called()
+
+    def test_collision_and_interrupted_copy_never_publish_partial_upgrades(self):
+        checks, dest, install = self.installer()
+        (checks / 'current.py').write_text('original')
+        install()
+        installed = dest / 'automation/frame_checks'
+        (installed / 'zulu.py').write_text('operator')
+        (checks / 'current.py').write_text('updated')
+        (checks / 'alpha.py').write_text('new')
+        (checks / 'zulu.py').write_text('collision')
+
+        def unchanged():
+            self.assertEqual((dest / 'managed-checks').read_text(), 'current.py\n')
+            self.assertEqual((installed / 'current.py').read_text(), 'original')
+            self.assertEqual((installed / 'zulu.py').read_text(), 'operator')
+            self.assertFalse((installed / 'alpha.py').exists())
+
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            install()
+        self.assertIn(b'zulu.py', error.exception.stderr)
+        unchanged()
+        (checks / 'zulu.py').unlink()
+        stub = self.root / 'install'
+        for failure in ('exit 1', 'kill -TERM "$PPID"'):
+            stub.write_text('#!/bin/sh\n/usr/bin/install "$@" || exit 1\n'
+                            f'case "$*" in *alpha.py*) {failure} ;; esac\n')
+            stub.chmod(0o700)
+            with self.assertRaises(subprocess.CalledProcessError):
+                install()
+            unchanged()
+        stub.unlink()
+        install()
+        self.assertEqual((installed / 'alpha.py').read_text(), 'new')
+        self.assertEqual((installed / 'current.py').read_text(), 'updated')
+        (checks / 'alpha.py').unlink()
+        install()
+        self.assertFalse((installed / 'alpha.py').exists())
+        self.assertEqual((installed / 'zulu.py').read_text(), 'operator')
+        self.assertEqual((self.root / 'calls').read_text().count('enable'), 1)
 
     def test_bad_diagnostics_never_stall_next_job(self):
         self.check.write_text('import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(3)')
@@ -189,7 +233,8 @@ class Device(unittest.TestCase):
         sample = {'os': {'build': '123'}, 'services': {'steamvr': True}, 'memory': {'free': 1},
                   'disk': {'home': {'free': 1}}, 'battery': {'percent': 90, 'status': 'Full'},
                   'games': [{'name': 'secret'}], 'ip': 'private'}
-        def status(*, basic):
+        def status(*, basic, system_only):
+            self.assertTrue(system_only)
             self.assertTrue(basic)
             return sample
         code = queue.source('status')
@@ -238,7 +283,7 @@ class Device(unittest.TestCase):
         ]:
             client.eval.return_value = apps
             with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, containers)):
-                state = idle.sample(sensors, lambda: {'percent': 72.0}, page)
+                state = idle.sample(sensors, lambda **kw: {'percent': 72.0}, page)
                 self.assertEqual(state['idle'], expected)
             sample = f'print({json.dumps(state)!r})'
             with patch.object(probe, 'game_running', return_value=False):
@@ -259,7 +304,7 @@ class Device(unittest.TestCase):
             (directory / 'type').write_text('Battery')
             (directory / 'scope').write_text(scope)
             (directory / 'present').write_text('1')
-        iio = root / 'devices/iio:device0'
+        iio = root / 'devices/iio-device0'
         iio.mkdir(parents=True)
         (iio / 'in_proximity_raw').write_text('0')
         # Feed only fixture paths and responses to the real assembled preflight.
@@ -278,15 +323,28 @@ subprocess.run = fake_run
 """
         code = (code.replace('print(json.dumps(sample(', stub + '\nprint(json.dumps(sample(')
                 .replace('/sys/class/power_supply', root.as_posix() + '/power')
-                .replace('/sys/bus/iio/devices', root.as_posix() + '/devices'))
+                .replace('/sys/bus/iio/devices', root.as_posix() + '/devices')
+                .replace('iio:device*', 'iio-device*'))
         with patch.object(probe, 'game_running', return_value=False):
             (controller / 'capacity').write_text('85')
             self.assertFalse(probe.ready(code))
             (controller / 'capacity').write_text('12')
             (gauge / 'capacity').write_text('90')
             self.assertTrue(probe.ready(code))
+            (controller / 'capacity').write_text('85')
+            (gauge / 'scope').unlink()  # The known gauge needs no scope.
+            self.assertTrue(probe.ready(code))
             (gauge / 'present').write_text('0')
             self.assertFalse(probe.ready(code))
+            (controller / 'scope').write_text('Unknown')
+            self.assertFalse(probe.ready(code))
+            (controller / 'scope').unlink()
+            self.assertFalse(probe.ready(code))
+            (gauge / 'present').write_text('1')
+            change = f"from pathlib import Path; Path({str(gauge / 'present')!r}).write_text('0')"
+            self.assertEqual(probe.run(self.lock, code, change), ('queued', 'headset state changed'))
+            (controller / 'scope').write_text('System')
+            self.assertTrue(probe.ready(code))
 
     def test_non_utf8_diagnostics_and_malformed_output_are_terminal(self):
         with patch.object(probe, 'ready', return_value=True):
