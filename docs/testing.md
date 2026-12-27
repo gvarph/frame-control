@@ -310,11 +310,16 @@ Run `automation/install-frame-queue.sh` from a trusted checkout on the Linux
 computer that has the paired `frame` SSH alias and its verified host key. Add
 `~/.local/bin` to PATH. The systemd user timer checks for work every minute,
 including after a reboot if the account has lingering enabled. An empty queue
-makes no SSH connection. Rerunning the installer preserves a paused timer
-and removes checks withdrawn from the managed set. The installer checks for
-conflicts with operator files before staging a replacement. It swaps the
-worker and manifest together using Linux directory exchange. If the worker
-is busy or the filesystem lacks this operation, the update stops.
+makes no SSH connection. If initial activation fails, rerun the installer.
+It retries activation until it succeeds and preserves a previously paused
+timer. A `review-hold` file in the queue state directory blocks activation.
+
+Keep operator checks in `~/.local/share/frame-queue/automation/frame_checks/`.
+Upgrades leave that directory in place. On migration the installer moves
+old managed checks into `~/.local/share/frame-queue/legacy/`.
+It replaces just the worker and its managed checks using Linux directory
+exchange. A busy worker or a name collision stops the update. The worker
+also refuses to run a name present in both directories.
 
 A trusted CI step on that computer can submit work and finish immediately.
 Keep the returned job ID with the build. The built-in `status` check verifies

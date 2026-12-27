@@ -113,7 +113,8 @@ class Queue(unittest.TestCase):
         install()
         directory = dest / 'automation/frame_checks'
         (directory / 'private.py').write_text('print("private")')
-        with patch.object(queue, 'CHECKS', directory), patch.object(queue, 'dispatch') as run:
+        with patch.object(queue, 'CHECKS', dest / 'worker/automation/frame_checks'), \
+                patch.object(queue, 'OPERATORS', directory), patch.object(queue, 'dispatch') as run:
             self.cli('enqueue', 'retired', '--ref', 'first')
             retired.unlink()
             install()
@@ -128,16 +129,17 @@ class Queue(unittest.TestCase):
         checks, dest, install = self.installer()
         (checks / 'current.py').write_text('original')
         install()
-        installed = dest / 'automation/frame_checks'
-        (installed / 'zulu.py').write_text('operator')
+        installed = dest / 'worker/automation/frame_checks'
+        private = dest / 'automation/frame_checks/zulu.py'
+        private.write_text('operator')
         (checks / 'current.py').write_text('updated')
         (checks / 'alpha.py').write_text('new')
         (checks / 'zulu.py').write_text('collision')
 
         def unchanged():
-            self.assertEqual((dest / 'managed-checks').read_text(), 'current.py\n')
+            self.assertEqual(list(installed.iterdir()), [installed / 'current.py'])
             self.assertEqual((installed / 'current.py').read_text(), 'original')
-            self.assertEqual((installed / 'zulu.py').read_text(), 'operator')
+            self.assertEqual(private.read_text(), 'operator')
             self.assertFalse((installed / 'alpha.py').exists())
 
         with self.assertRaises(subprocess.CalledProcessError) as error:
@@ -160,8 +162,102 @@ class Queue(unittest.TestCase):
         (checks / 'alpha.py').unlink()
         install()
         self.assertFalse((installed / 'alpha.py').exists())
-        self.assertEqual((installed / 'zulu.py').read_text(), 'operator')
+        self.assertEqual(private.read_text(), 'operator')
         self.assertEqual((self.root / 'calls').read_text().count('enable'), 1)
+
+    def test_operator_changes_during_staging_survive_without_stale_dispatch(self):
+        checks, dest, install = self.installer()
+        (checks / 'sample.py').write_text('managed')
+        install()
+        operators = dest / 'automation/frame_checks'
+        managed = dest / 'worker/automation/frame_checks'
+        for name in ('edit.py', 'gone.py'):
+            (operators / name).write_text('old')
+        stub = self.root / 'install'
+        stub.write_text("""#!/bin/sh
+set -eu
+case "$*" in *frame_queue.py*)
+  op="$HOME/.local/share/frame-queue/automation/frame_checks"
+  printf new > "$op/edit.py"
+  rm "$op/gone.py"
+esac
+exec /usr/bin/install "$@"
+""")
+        stub.chmod(0o700)
+        with patch.object(queue, 'CHECKS', managed), patch.object(queue, 'OPERATORS', operators), \
+                patch.object(queue, 'dispatch') as run:
+            for name in ('edit', 'gone'):
+                self.cli('enqueue', name, '--ref', 'first')
+            install()
+            self.assertEqual(queue.source('edit'), 'new')
+            with self.assertRaises(ValueError):
+                self.cli('enqueue', 'gone', '--ref', 'second')
+            for _ in range(2):
+                self.assertEqual(self.cli('tick')['state'], 'failed')
+            run.assert_not_called()
+            (operators / 'sample.py').write_text('ambiguous')
+            with self.assertRaises(ValueError):
+                queue.source('sample')
+
+    def test_migration_keeps_operator_path_and_paused_timer(self):
+        checks, dest, install = self.installer()
+        (checks / 'status.py').write_text('new')
+        directory = dest / 'automation/frame_checks'
+        directory.mkdir(parents=True)
+        (directory / 'status.py').write_text('old')
+        (directory / 'retired.py').write_text('old')
+        (directory / 'mine.py').write_text('private')
+        (dest / 'managed-checks').write_text('status.py\nretired.py\n')
+        (dest / 'automation/frame_queue.py').write_text('old')
+        timer = self.root / '.config/systemd/user/frame-queue.timer'
+        timer.parent.mkdir(parents=True)
+        timer.touch()
+        before = directory.stat().st_ino
+        install()
+        self.assertEqual(before, directory.stat().st_ino)
+        self.assertEqual(list(directory.iterdir()), [directory / 'mine.py'])
+        self.assertNotIn('enable', (self.root / 'calls').read_text())
+        cli = self.root / '.local/bin/frame-queue'
+        def submit(name):
+            return subprocess.run([sys.executable, '-I', str(cli), 'enqueue', name, '--ref', 'one'],
+                                  env={'HOME': str(self.root)}, capture_output=True)
+        self.assertEqual(submit('retired').returncode, 1)
+        self.assertEqual(json.loads(submit('mine').stdout)['sha'], queue.digest('private'))
+        (directory / 'mine.py').unlink()
+        install()
+        self.assertEqual(submit('mine').returncode, 1)
+        self.assertNotIn('enable', (self.root / 'calls').read_text())
+
+    def check_activation_retry(self, step):
+        _, _, install = self.installer()
+        (self.root / 'systemctl').write_text(f"""#!/bin/sh
+echo "$@" >> "$HOME/calls"
+if [ "$2" = "{step}" ] && [ ! -f "$HOME/failed" ]; then
+  touch "$HOME/failed"
+  exit 1
+fi
+""")
+        with self.assertRaises(subprocess.CalledProcessError):
+            install()
+        state = self.root / '.local/state/frame-queue'
+        self.assertTrue((state / 'activation-pending').exists())
+        hold = state / 'review-hold'
+        hold.touch()
+        calls = self.root / 'calls'
+        before = calls.read_text().count('enable')
+        install()
+        self.assertEqual(calls.read_text().count('enable'), before)
+        hold.unlink()
+        install()
+        self.assertFalse((state / 'activation-pending').exists())
+        install()
+        self.assertEqual(calls.read_text().count('enable'), before + 1)
+
+    def test_reload_failure_retries_first_activation(self):
+        self.check_activation_retry('daemon-reload')
+
+    def test_enable_failure_retries_first_activation(self):
+        self.check_activation_retry('enable')
 
     def test_bad_diagnostics_never_stall_next_job(self):
         self.check.write_text('import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(3)')

@@ -13,6 +13,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 CHECKS = HERE / 'frame_checks'
+OPERATORS = HERE.parent / 'operator-checks'
 DEFAULT = Path.home() / '.local/state/frame-queue'
 
 
@@ -21,6 +22,11 @@ def source(name):
     if not re.fullmatch('[a-z][a-z0-9_-]{0,63}', name):
         raise ValueError('invalid check name')
     path = CHECKS / (name + '.py')
+    operator = OPERATORS / path.name
+    if operator.exists() or operator.is_symlink():
+        if path.exists() or path.is_symlink():
+            raise ValueError('operator and managed checks have the same name')
+        path = operator
     if path.is_symlink() or not path.is_file():
         raise ValueError('check is not installed')
     code = path.read_text(encoding='utf-8')
