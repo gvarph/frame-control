@@ -310,7 +310,9 @@ Run `automation/install-frame-queue.sh` from a trusted checkout on the Linux
 computer that has the paired `frame` SSH alias and its verified host key. Add
 `~/.local/bin` to PATH. The systemd user timer checks for work every minute,
 including after a reboot if the account has lingering enabled. An empty queue
-makes no SSH connection. Run the installer again to update the worker.
+makes no SSH connection. Rerunning the installer preserves a paused timer
+and removes checks withdrawn from the managed set. Separately installed
+checks stay in place.
 
 A trusted CI step on that computer can submit work and finish immediately.
 Keep the returned job ID with the build. The built-in `status` check verifies
@@ -334,15 +336,18 @@ state or installation to untrusted PR jobs.
 
 The worker tries one job at a time in submission order. It takes the shared
 headset lock and checks standby, proximity, battery and running games before
-and after the check. Offline, busy or unsafe means the job stays queued.
+and after the check. The headset must report at least 20% on its own battery.
+Steam's running list, game processes and active Lepton containers all count
+as activity. Offline, busy or unknown conditions leave the job queued.
 Failures remain visible and the next job gets its turn. A crash can repeat
 a read, so checks must be safe to repeat. A lost lock cannot produce a pass.
 
 To add a check, install a reviewed Python file in
 `automation/frame_checks/` and rerun the installer. Use a lowercase name
 with letters, digits, underscores or hyphens. It runs on the headset with
-isolated Python and a 25-second timeout. Exit zero on success and print a
-short, non-sensitive result. Keep installs, launches, input and account
+isolated Python and a 25-second timeout. Keep subprocesses in the check's
+process group so the worker can stop and reap them before giving up the lock.
+Exit zero on success and print a short, non-sensitive UTF-8 result. Keep installs, launches, input and account
 changes out of this queue. Release qualification still needs the separate
 headset smoke test.
 

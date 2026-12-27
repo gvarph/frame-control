@@ -40,22 +40,33 @@ def smoke_preflight():
     smoke = HERE.parent / 'tests/smoke/frame_smoke.py'
     for node in ast.parse(smoke.read_text(encoding='utf-8')).body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'PREFLIGHT':
-            return ast.literal_eval(node.value)
+            sensors = ast.literal_eval(node.value)
+            ui = HERE.parent / 'ui'
+            status = (ui / 'frame_status.py').read_text(encoding='utf-8')
+            steam = (ui / 'frame_steam.py').read_text(encoding='utf-8')
+            return (HERE / 'frame_idle.py').read_text(encoding='utf-8') + f'''
+status, steam = {{'__name__': 'frame_status'}}, {{'__name__': 'frame_steam'}}
+exec({status!r}, status)
+exec({steam!r}, steam)
+print(json.dumps(sample({sensors!r}, status['battery'], steam['Page'])))
+'''
     raise ValueError('missing smoke preflight')
 
 
 def dispatch(code, preflight=None):
     if preflight is None:
         preflight = smoke_preflight()
-    program = (HERE / 'frame_probe.py').read_text() + f'\nmain({preflight!r}, {code!r})\n'
+    program = (HERE / 'frame_probe.py').read_text(encoding='utf-8') + f'\nmain({preflight!r}, {code!r})\n'
     try:
         result = subprocess.run(
             ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=7', '-o', 'ControlPath=none',
              '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes',
              'frame', 'python3 -I -'],
-            input=program, text=True, capture_output=True, timeout=75)
+            input=program.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=75)
     except subprocess.TimeoutExpired:
         return 'queued', 'connection timed out'
+    except OSError:
+        return 'failed', 'could not start SSH'
     if result.returncode == 255:
         return 'queued', 'Frame unreachable or SSH refused'
     if result.returncode == 0:

@@ -3,6 +3,10 @@ import sandbox  # noqa: F401
 import contextlib
 import io
 import json
+import os
+import shutil
+import signal
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -14,6 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'automation'))
 import frame_queue as queue
 import frame_probe as probe
+import frame_idle as idle
+
+IDLE = """print('{"activity":3,"battery":[70],"proximity":[0],"idle":true}')"""
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux CI worker')
@@ -79,6 +86,51 @@ class Queue(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 queue.source(name)
 
+    def test_upgrade_retires_managed_check_but_preserves_operator_and_pause(self):
+        checkout = self.root / 'repo'
+        for file in ('automation/install-frame-queue.sh', 'automation/frame_probe.py', 'automation/frame_queue.py',
+                     'automation/frame_idle.py', 'automation/systemd/frame-queue.timer',
+                     'automation/systemd/frame-queue.service', 'tests/smoke/frame_smoke.py',
+                     'ui/frame_status.py', 'ui/frame_steam.py'):
+            (checkout / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / file, checkout / file)
+        (checkout / 'automation/frame_checks').mkdir()
+        retired = checkout / 'automation/frame_checks/retired.py'
+        retired.write_text("print('retired')")
+        systemctl = self.root / 'systemctl'
+        systemctl.write_text('#!/bin/sh\necho "$@" >> "$HOME/calls"\n')
+        systemctl.chmod(0o700)
+
+        def install():
+            subprocess.run(['sh', 'automation/install-frame-queue.sh'], cwd=checkout, check=True,
+                           env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'})
+
+        install()
+        directory = self.root / '.local/share/frame-queue/automation/frame_checks'
+        (directory / 'private.py').write_text('print("private")')
+        with patch.object(queue, 'CHECKS', directory), patch.object(queue, 'dispatch') as run:
+            self.cli('enqueue', 'retired', '--ref', 'first')
+            retired.unlink()
+            install()
+            self.assertEqual(self.cli('tick')['state'], 'failed')
+            with self.assertRaises(ValueError):
+                self.cli('enqueue', 'retired', '--ref', 'next')
+            self.assertEqual(queue.source('private'), 'print("private")')
+            self.assertEqual((self.root / 'calls').read_text().count('enable'), 1)
+            run.assert_not_called()
+
+    def test_bad_diagnostics_never_stall_next_job(self):
+        self.check.write_text('import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(3)')
+        self.add()
+        (self.root / 'next.py').write_text('print("ok")')
+        second = self.cli('enqueue', 'next', '--ref', '2')
+        def synthetic(code):
+            return probe.run(self.root / 'lock', IDLE, code)
+        with patch.object(queue, 'dispatch', synthetic), patch.object(probe, 'game_running', return_value=False):
+            self.assertEqual(self.cli('tick')['state'], 'failed')
+            self.assertEqual(self.cli('tick')['id'], second['id'])
+            self.assertEqual(self.cli('result', str(second['id']))['state'], 'passed')
+
 
 class Device(unittest.TestCase):
     def setUp(self):
@@ -105,7 +157,7 @@ class Device(unittest.TestCase):
     def test_in_use_unknown_and_low_battery_defer(self):
         for changes in ({'activity': 1}, {'activity': None}, {'battery': []}, {'battery': [19]},
                         {'proximity': []}, {'proximity': [0, 11]}, {'proximity': [True]}):
-            data = dict(activity=3, battery=[75], proximity=[2.5])
+            data = dict(activity=3, battery=[75], proximity=[2.5], idle=True)
             data.update(changes)
             with self.subTest(changes=changes):
                 self.assertEqual(probe.run(self.lock, f'print({json.dumps(data)!r})', 'raise AssertionError')[0], 'queued')
@@ -148,6 +200,11 @@ class Device(unittest.TestCase):
         with patch.object(Path, 'read_text', return_value='BUILD_ID=123'), contextlib.redirect_stdout(output):
             exec(check, {'api': {'status': status}})
             self.assertEqual(output.getvalue(), 'SteamOS 123, battery 90% (Full)\n')
+            for percent in (None, True, 19, 101):
+                sample['battery']['percent'] = percent
+                with self.assertRaises(SystemExit):
+                    exec(check, {'api': {'status': status}})
+            sample['battery']['percent'] = 90
             sample['os']['build'] = 'different'
             with self.assertRaises(SystemExit):
                 exec(check, {'api': {'status': status}})
@@ -156,11 +213,126 @@ class Device(unittest.TestCase):
         def local(args, **kwargs):
             self.assertIn('StrictHostKeyChecking=yes', args)
             self.assertEqual(args[-1], 'python3 -I -')
-            kwargs['input'] = (kwargs['input'].replace('/tmp/frame-test.lock', str(self.lock))
-                               .replace("Path('/proc')", f'Path({str(self.lock.parent)!r})'))
+            program = self.program(kwargs['input'].decode())
+            # Windows lacks SIGHUP and uses backslashes in the lock path.
+            program = "import signal\nif hasattr(signal, 'SIGHUP'): del signal.SIGHUP\n" + program
+            kwargs['input'] = program.encode()
             return run([sys.executable, '-I', '-'], **kwargs)
         run = subprocess.run
         with patch.object(queue.subprocess, 'run', local):
-            self.assertEqual(queue.dispatch('print("ok")', 'print(\'{"activity":3,"battery":[70],"proximity":[0]}\')'),
-                             ('passed', 'ok'))
+            self.assertEqual(queue.dispatch('print("ok")', IDLE), ('passed', 'ok'))
         self.assertFalse(self.lock.exists())
+
+    def program(self, code):
+        return (code.replace("Path('/tmp/frame-test.lock')", f'Path({str(self.lock)!r})')
+                .replace("Path('/proc')", f'Path({str(self.lock.parent)!r})'))
+
+    def test_game_in_either_sample_defers_without_a_reaper(self):
+        def page():
+            return contextlib.nullcontext(client)
+        client = unittest.mock.Mock()
+        sensors = 'print(\'{"activity":3,"battery":[90],"proximity":[0]}\')'
+        for apps, containers, expected in [
+            ([620], b'', False), (None, b'', False), ([], b'lepton-steamlaunch-2812345678\n', False),
+            ([250820, 1009850], b'', True), ([], b'other\n', True),
+        ]:
+            client.eval.return_value = apps
+            with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, containers)):
+                state = idle.sample(sensors, lambda: {'percent': 72.0}, page)
+                self.assertEqual(state['idle'], expected)
+            sample = f'print({json.dumps(state)!r})'
+            with patch.object(probe, 'game_running', return_value=False):
+                self.assertEqual(probe.ready(sample), expected)
+                if not expected:
+                    with patch.object(probe, 'capture', side_effect=[
+                            subprocess.CompletedProcess([], 0, b'{"activity":3,"battery":[80],"proximity":[0],"idle":true}'),
+                            subprocess.CompletedProcess([], 0, b'ok'),
+                            subprocess.CompletedProcess([], 0, json.dumps(state).encode())]):
+                        self.assertEqual(probe.run(self.lock, '', '')[0], 'queued')
+
+    def test_real_preflight_ignores_peripherals_and_needs_headset_charge(self):
+        root = self.lock.parent
+        gauge = root / 'power/max1720x_bat_7-36'
+        controller = root / 'power/controller'
+        for directory, scope in ((gauge, 'System'), (controller, 'Device')):
+            directory.mkdir(parents=True)
+            (directory / 'type').write_text('Battery')
+            (directory / 'scope').write_text(scope)
+            (directory / 'present').write_text('1')
+        iio = root / 'devices/iio:device0'
+        iio.mkdir(parents=True)
+        (iio / 'in_proximity_raw').write_text('0')
+        # Feed only fixture paths and responses to the real assembled preflight.
+        code = queue.smoke_preflight()
+        stub = """
+class Fake:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def eval(self, js): return []
+steam['Page'] = Fake
+def fake_run(args, **kwargs):
+    if args[0] == 'podman': return subprocess.CompletedProcess(args, 0, b'')
+    assert args[0].endswith('vrcmd')
+    return subprocess.CompletedProcess(args, 0, '[{"operation":"status","activity_level":3}]')
+subprocess.run = fake_run
+"""
+        code = (code.replace('print(json.dumps(sample(', stub + '\nprint(json.dumps(sample(')
+                .replace('/sys/class/power_supply', root.as_posix() + '/power')
+                .replace('/sys/bus/iio/devices', root.as_posix() + '/devices'))
+        with patch.object(probe, 'game_running', return_value=False):
+            (controller / 'capacity').write_text('85')
+            self.assertFalse(probe.ready(code))
+            (controller / 'capacity').write_text('12')
+            (gauge / 'capacity').write_text('90')
+            self.assertTrue(probe.ready(code))
+            (gauge / 'present').write_text('0')
+            self.assertFalse(probe.ready(code))
+
+    def test_non_utf8_diagnostics_and_malformed_output_are_terminal(self):
+        with patch.object(probe, 'ready', return_value=True):
+            bad = 'import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(3)'
+            self.assertEqual(probe.run(self.lock, '', bad), ('failed', 'check exited 3'))
+            self.assertEqual(probe.run(self.lock, '', bad.replace('stderr', 'stdout').replace('exit(3)', 'exit(0)'))[0],
+                             'failed')
+        run = subprocess.run
+        def local(args, **kwargs):
+            return run([sys.executable, '-I', '-c', bad.replace('exit(3)', 'exit(255)')], **kwargs)
+        with patch.object(queue.subprocess, 'run', local):
+            self.assertEqual(queue.dispatch('', IDLE)[0], 'queued')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux file size limits')
+    def test_failed_token_write_leaves_no_lock(self):
+        script = self.program(Path(probe.__file__).read_text()) + """
+import resource
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+""" + f"main({IDLE!r}, 'pass')"
+        result = subprocess.run([sys.executable, '-I', '-'], input=script, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('File too large', result.stderr)
+        self.assertFalse(self.lock.exists())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux process groups')
+    def test_termination_and_timeout_drain_descendants_before_unlock(self):
+        for reason in ('terminate', 'timeout'):
+            with self.subTest(reason=reason):
+                marker = self.lock.parent / reason
+                task = f"""import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(15)'])
+Path({str(marker)!r}).write_text(str(child.pid))
+time.sleep(15)
+"""
+                program = self.program(Path(probe.__file__).read_text()).replace('capture(check, 25)', 'capture(check, 1.5)')
+                program += f'\nmain({IDLE!r}, {task!r})'
+                with subprocess.Popen([sys.executable, '-I', '-c', program], stdout=subprocess.PIPE) as process:
+                    deadline = time.monotonic() + 8
+                    while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists())
+                    if reason == 'terminate':
+                        process.send_signal(signal.SIGTERM)
+                    stdout, _ = process.communicate(timeout=6)
+                    self.assertEqual(json.loads(stdout)[0], 'queued' if reason == 'terminate' else 'failed')
+                self.assertFalse(self.lock.exists())
+                self.assertFalse(Path('/proc', marker.read_text()).exists())
