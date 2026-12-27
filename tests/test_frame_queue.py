@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import runpy
 import shutil
 import signal
 import time
@@ -258,6 +259,97 @@ fi
 
     def test_enable_failure_retries_first_activation(self):
         self.check_activation_retry('enable')
+
+    def installed(self, dest, *args):
+        # Load through the service path to exercise the old and new layouts.
+        module = runpy.run_path(str(dest / 'automation/frame_queue.py'))
+        module['tick'].__globals__['dispatch'] = lambda code: ('passed', 'simulated')
+        state = self.root / '.local/state/frame-queue'
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(module['main'](['--state-dir', str(state), *args]), 0)
+        return json.loads(output.getvalue())
+
+    def test_manual_recovery_then_pause_survives_reinstall(self):
+        for cause in ('review-hold', 'daemon-reload', 'enable'):
+            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as home, \
+                    patch.object(self, 'root', Path(home)):
+                checks, dest, install = self.installer()
+                (checks / 'sample.py').write_text('pass')
+                state = self.root / '.local/state/frame-queue'
+                state.mkdir(parents=True)
+                ctl = self.root / 'systemctl'
+                original = ctl.read_text()
+                if cause == 'review-hold':
+                    (state / cause).touch()
+                    install()
+                    self.assertIsNone(self.installed(dest, 'tick'))
+                    self.assertTrue((state / 'activation-pending').exists())
+                    (state / cause).unlink()
+                else:
+                    ctl.write_text(original + f'if [ "$2" = "{cause}" ]; then exit 1; fi\n')
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        install()
+                    ctl.write_text(original)
+                def manual(action):
+                    subprocess.run([ctl, '--user', action, '--now', 'frame-queue.timer'],
+                                   env={'HOME': home}, check=True)
+                manual('enable')
+                self.installed(dest, 'enqueue', 'sample', '--ref', 'first')
+                marker = state / 'activation-pending'
+                stamp = marker.stat().st_mtime_ns
+                self.assertEqual(self.installed(dest, 'tick')['state'], 'passed')
+                self.assertFalse(marker.exists())
+                if cause == 'review-hold':
+                    # Also cover upgrading an older worker that left the marker behind.
+                    marker.touch()
+                    os.utime(marker, ns=(stamp, stamp))
+                manual('disable')
+                install()
+                calls = (self.root / 'calls').read_text().splitlines()
+                self.assertEqual(calls[-2:], ['--user disable --now frame-queue.timer', '--user daemon-reload'])
+
+    def test_interrupted_migration_preserves_job_and_digest(self):
+        for manifest in (True, False):
+            for command, pattern in [('python3', '*'), ('ln', '*automation/frame_queue.py*'),
+                                     ('mv', '*legacy/status.py*')]:
+                with self.subTest(manifest=manifest, command=command), tempfile.TemporaryDirectory() as home, \
+                        patch.object(self, 'root', Path(home)):
+                    checks, dest, install = self.installer()
+                    original = dest / 'automation/frame_checks'
+                    original.mkdir(parents=True)
+                    (original / 'private.py').write_text('private')
+                    (checks / 'status.py').write_text('print("ok")')
+                    shutil.copyfile(checks / 'status.py', original / 'status.py')
+                    shutil.copyfile(ROOT / 'automation/frame_queue.py', dest / 'automation/frame_queue.py')
+                    (dest / 'ui').mkdir()
+                    shutil.copyfile(ROOT / 'ui/frame_status.py', dest / 'ui/frame_status.py')
+                    if manifest:
+                        (dest / 'managed-checks').write_text('status.py\n')
+                    request = ('enqueue', 'status', '--ref', 'unchanged')
+                    first = self.installed(dest, *request)
+                    stub = self.root / command
+                    stub.write_text(f"""#!/bin/sh
+case "$*" in {pattern}) kill -TERM "$PPID"; exit 1 ;; esac
+exec /usr/bin/{command} "$@"
+""")
+                    stub.chmod(0o700)
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        install()
+                    stub.unlink()
+                    result = self.installed(dest, 'tick')
+                    if command == 'mv':
+                        self.assertIsNone(result)
+                    else:
+                        self.assertEqual(result['state'], 'passed')
+                    install()
+                    current = self.installed(dest, *request)
+                    self.assertEqual((current['id'], current['sha']), (first['id'], first['sha']))
+                    if result is None:
+                        self.assertEqual(current['attempts'], 0)
+                        current = self.installed(dest, 'tick')
+                    self.assertEqual((current['state'], current['attempts']), ('passed', 1))
+                    self.assertEqual((original / 'private.py').read_text(), 'private')
 
     def test_bad_diagnostics_never_stall_next_job(self):
         self.check.write_text('import sys; sys.stderr.buffer.write(bytes([255])); sys.exit(3)')

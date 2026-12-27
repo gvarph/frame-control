@@ -107,6 +107,11 @@ def tick(db, folder):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        if (folder / 'review-hold').exists() or (HERE.parent / 'migration-pending').exists():
+            return None
+        # A manual resume can finish a held or failed first installation.
+        # Even an empty tick proves the worker was started.
+        (folder / 'activation-pending').unlink(missing_ok=True)
         with db:
             db.execute('BEGIN IMMEDIATE')
             job = db.execute("SELECT * FROM jobs WHERE state IN ('queued','running') ORDER BY id LIMIT 1").fetchone()
