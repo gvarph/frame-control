@@ -7,6 +7,7 @@ import os
 import runpy
 import shutil
 import signal
+import sqlite3
 import time
 from pathlib import Path
 import subprocess
@@ -216,6 +217,7 @@ exec /usr/bin/install "$@"
         before = directory.stat().st_ino
         install()
         self.assertEqual(before, directory.stat().st_ino)
+        # Neither the changed nor the withdrawn script is usable by an old tick.
         self.assertEqual(list(directory.iterdir()), [directory / 'mine.py'])
         self.assertNotIn('enable', (self.root / 'calls').read_text())
         cli = self.root / '.local/bin/frame-queue'
@@ -227,7 +229,19 @@ exec /usr/bin/install "$@"
         (directory / 'mine.py').unlink()
         install()
         self.assertEqual(submit('mine').returncode, 1)
+        self.assertEqual(submit('retired').returncode, 1)
+        (directory / 'status.py').write_text('operator replacement')
+        self.assertEqual(submit('status').returncode, 1)
+        with self.assertRaises(subprocess.CalledProcessError):
+            install()
+        self.assertEqual((directory / 'status.py').read_text(), 'operator replacement')
         self.assertNotIn('enable', (self.root / 'calls').read_text())
+
+    def timer(self, action, success=True):
+        cmd = [sys.executable, '-I', self.root / '.local/bin/frame-queue', action]
+        result = subprocess.run(cmd, capture_output=True,
+                                env={'HOME': str(self.root), 'PATH': f'{self.root}:/usr/bin:/bin'})
+        self.assertEqual(result.returncode == 0, success, result.stderr)
 
     def check_activation_retry(self, step):
         _, _, install = self.installer()
@@ -248,8 +262,11 @@ fi
         before = calls.read_text().count('enable')
         install()
         self.assertEqual(calls.read_text().count('enable'), before)
+        self.timer('resume', success=False)
         hold.unlink()
         install()
+        self.assertEqual(calls.read_text().count('enable'), before)
+        self.timer('resume')
         self.assertFalse((state / 'activation-pending').exists())
         install()
         self.assertEqual(calls.read_text().count('enable'), before + 1)
@@ -270,62 +287,105 @@ fi
             self.assertEqual(module['main'](['--state-dir', str(state), *args]), 0)
         return json.loads(output.getvalue())
 
-    def test_manual_recovery_then_pause_survives_reinstall(self):
-        for cause in ('review-hold', 'daemon-reload', 'enable'):
-            with self.subTest(cause=cause), tempfile.TemporaryDirectory() as home, \
+    def test_manual_pause_is_independent_of_first_tick(self):
+        import fcntl
+        for first in ('none', 'busy', 'empty', 'job'):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as home, \
                     patch.object(self, 'root', Path(home)):
                 checks, dest, install = self.installer()
                 (checks / 'sample.py').write_text('pass')
                 state = self.root / '.local/state/frame-queue'
                 state.mkdir(parents=True)
-                ctl = self.root / 'systemctl'
-                original = ctl.read_text()
-                if cause == 'review-hold':
-                    (state / cause).touch()
-                    install()
-                    self.assertIsNone(self.installed(dest, 'tick'))
-                    self.assertTrue((state / 'activation-pending').exists())
-                    (state / cause).unlink()
-                else:
-                    ctl.write_text(original + f'if [ "$2" = "{cause}" ]; then exit 1; fi\n')
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        install()
-                    ctl.write_text(original)
-                def manual(action):
-                    subprocess.run([ctl, '--user', action, '--now', 'frame-queue.timer'],
-                                   env={'HOME': home}, check=True)
-                manual('enable')
-                self.installed(dest, 'enqueue', 'sample', '--ref', 'first')
-                marker = state / 'activation-pending'
-                stamp = marker.stat().st_mtime_ns
-                self.assertEqual(self.installed(dest, 'tick')['state'], 'passed')
-                self.assertFalse(marker.exists())
-                if cause == 'review-hold':
-                    # Also cover upgrading an older worker that left the marker behind.
-                    marker.touch()
-                    os.utime(marker, ns=(stamp, stamp))
-                manual('disable')
+                hold = state / 'review-hold'
+                hold.touch()
                 install()
+                self.assertIsNone(self.installed(dest, 'tick'))
+                hold.unlink()
+                self.timer('resume')
+                if first == 'busy':
+                    with (state / 'worker.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        self.assertIsNone(self.installed(dest, 'tick'))
+                elif first == 'empty':
+                    self.assertIsNone(self.installed(dest, 'tick'))
+                elif first == 'job':
+                    self.installed(dest, 'enqueue', 'sample', '--ref', 'first')
+                    self.assertEqual(self.installed(dest, 'tick')['state'], 'passed')
+                self.timer('pause')
+                self.installed(dest, 'enqueue', 'sample', '--ref', 'second')
+                install()
+                self.assertIsNone(self.installed(dest, 'tick'))
                 calls = (self.root / 'calls').read_text().splitlines()
                 self.assertEqual(calls[-2:], ['--user disable --now frame-queue.timer', '--user daemon-reload'])
+                self.timer('resume')
+                self.assertEqual(self.installed(dest, 'tick')['ref'], 'second')
+
+    def legacy(self, manifest):
+        checks, dest, install = self.installer()
+        original = dest / 'automation/frame_checks'
+        original.mkdir(parents=True)
+        (original / 'private.py').write_text('private')
+        (checks / 'status.py').write_text('print("ok")')
+        shutil.copyfile(checks / 'status.py', original / 'status.py')
+        shutil.copyfile(ROOT / 'automation/frame_queue.py', dest / 'automation/frame_queue.py')
+        (dest / 'ui').mkdir()
+        shutil.copyfile(ROOT / 'ui/frame_status.py', dest / 'ui/frame_status.py')
+        if manifest:
+            (dest / 'managed-checks').write_text('status.py\n')
+        return dest, original, install
+
+    def test_migration_during_a_legacy_sqlite_wait(self):
+        child = """
+import runpy, sqlite3, sys
+module = runpy.run_path(sys.argv[1])
+module['main'].__globals__['dispatch'] = lambda code: ('passed', 'stub')
+connect = sqlite3.connect
+def opened(path):
+    db = connect(path, timeout=30)
+    print('opened', flush=True)
+    return db
+sqlite3.connect = opened
+module['main'](['tick'])
+"""
+        for manifest, withdrawn in ((True, False), (False, False), (True, True)):
+            with self.subTest(manifest=manifest, withdrawn=withdrawn), tempfile.TemporaryDirectory() as home, \
+                    patch.object(self, 'root', Path(home)):
+                dest, original, install = self.legacy(manifest)
+                if withdrawn:
+                    (self.root / 'repo/automation/frame_checks/status.py').unlink()
+                request = ('enqueue', 'status', '--ref', 'first')
+                first = self.installed(dest, *request)
+                db = sqlite3.connect(self.root / '.local/state/frame-queue/jobs.sqlite')
+                with contextlib.closing(db):
+                    db.execute('BEGIN EXCLUSIVE')
+                    cmd = [sys.executable, '-I', '-c', child, dest / 'automation/frame_queue.py']
+                    with subprocess.Popen(cmd, env={'HOME': home}, stdout=subprocess.PIPE, text=True) as old:
+                        try:
+                            self.assertEqual(old.stdout.readline().strip(), 'opened')
+                            install()
+                            self.assertIsNone(old.poll())
+                        finally:
+                            db.rollback()
+                        output, _ = old.communicate(timeout=10)
+                        result = json.loads(output)
+                if withdrawn:
+                    self.assertEqual(result['state'], 'failed')
+                    self.assertIn('missing', result['detail'])
+                    continue
+                self.assertEqual(result['state'], 'passed')
+                current = self.installed(dest, *request)
+                self.assertEqual((current['id'], current['sha']), (first['id'], first['sha']))
+                self.assertEqual((current['state'], current['attempts']), ('passed', 1))
+                self.assertIsNone(self.installed(dest, 'tick'))
+                self.assertEqual((original / 'private.py').read_text(), 'private')
 
     def test_interrupted_migration_preserves_job_and_digest(self):
         for manifest in (True, False):
             for command, pattern in [('python3', '*'), ('ln', '*automation/frame_queue.py*'),
-                                     ('mv', '*legacy/status.py*')]:
+                                     ('ln', '*bin/frame-queue*')]:
                 with self.subTest(manifest=manifest, command=command), tempfile.TemporaryDirectory() as home, \
                         patch.object(self, 'root', Path(home)):
-                    checks, dest, install = self.installer()
-                    original = dest / 'automation/frame_checks'
-                    original.mkdir(parents=True)
-                    (original / 'private.py').write_text('private')
-                    (checks / 'status.py').write_text('print("ok")')
-                    shutil.copyfile(checks / 'status.py', original / 'status.py')
-                    shutil.copyfile(ROOT / 'automation/frame_queue.py', dest / 'automation/frame_queue.py')
-                    (dest / 'ui').mkdir()
-                    shutil.copyfile(ROOT / 'ui/frame_status.py', dest / 'ui/frame_status.py')
-                    if manifest:
-                        (dest / 'managed-checks').write_text('status.py\n')
+                    dest, original, install = self.legacy(manifest)
                     request = ('enqueue', 'status', '--ref', 'unchanged')
                     first = self.installed(dest, *request)
                     stub = self.root / command
@@ -338,16 +398,10 @@ exec /usr/bin/{command} "$@"
                         install()
                     stub.unlink()
                     result = self.installed(dest, 'tick')
-                    if command == 'mv':
-                        self.assertIsNone(result)
-                    else:
-                        self.assertEqual(result['state'], 'passed')
+                    self.assertEqual(result['state'], 'passed')
                     install()
                     current = self.installed(dest, *request)
                     self.assertEqual((current['id'], current['sha']), (first['id'], first['sha']))
-                    if result is None:
-                        self.assertEqual(current['attempts'], 0)
-                        current = self.installed(dest, 'tick')
                     self.assertEqual((current['state'], current['attempts']), ('passed', 1))
                     self.assertEqual((original / 'private.py').read_text(), 'private')
 

@@ -23,7 +23,10 @@ def source(name):
         raise ValueError('invalid check name')
     path = CHECKS / (name + '.py')
     operator = OPERATORS / path.name
-    if operator.exists() or operator.is_symlink():
+    legacy = HERE.parent / 'legacy-checks' / path.name
+    inherited = (legacy.is_file() and operator.is_file() and not operator.is_symlink()
+                 and operator.samefile(legacy))
+    if not inherited and (operator.exists() or operator.is_symlink()):
         if path.exists() or path.is_symlink():
             raise ValueError('operator and managed checks have the same name')
         path = operator
@@ -107,11 +110,8 @@ def tick(db, folder):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
-        if (folder / 'review-hold').exists() or (HERE.parent / 'migration-pending').exists():
+        if (folder / 'review-hold').exists() or (folder / 'paused').exists():
             return None
-        # A manual resume can finish a held or failed first installation.
-        # Even an empty tick proves the worker was started.
-        (folder / 'activation-pending').unlink(missing_ok=True)
         with db:
             db.execute('BEGIN IMMEDIATE')
             job = db.execute("SELECT * FROM jobs WHERE state IN ('queued','running') ORDER BY id LIMIT 1").fetchone()
@@ -140,6 +140,28 @@ def lookup(db, job_id):
     return job
 
 
+def timer(action, folder):
+    """Serialize operator intent with installation, independently of job activity."""
+    import fcntl
+    if folder != DEFAULT:
+        raise ValueError('the timer only operates on the installed queue')
+    paused = folder / 'paused'
+    with (folder / 'timer.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if action == 'pause':
+            paused.touch()
+            command = 'disable'
+        else:
+            if (folder / 'review-hold').exists():
+                raise ValueError('queue is on review hold')
+            command = 'enable'
+            subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
+        subprocess.run(['systemctl', '--user', command, '--now', 'frame-queue.timer'], check=True)
+        if action == 'resume':
+            paused.unlink(missing_ok=True)
+        (folder / 'activation-pending').unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--state-dir', type=Path, default=DEFAULT)
@@ -152,9 +174,14 @@ def main(argv=None):
         commands.add_parser(cmd).add_argument('id', type=int)
     commands.add_parser('list').add_argument('--json', action='store_true')
     commands.add_parser('tick')
+    commands.add_parser('pause')
+    commands.add_parser('resume')
     args = parser.parse_args(argv)
     folder = args.state_dir
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.action in ('pause', 'resume'):
+        timer(args.action, folder)
+        return 0
     with closing(sqlite3.connect(folder / 'jobs.sqlite')) as db:
         db.row_factory = sqlite3.Row
         db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -196,5 +223,5 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (ValueError, OSError, sqlite3.Error) as exc:
+    except (ValueError, OSError, sqlite3.Error, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))

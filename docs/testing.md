@@ -310,19 +310,20 @@ Run `automation/install-frame-queue.sh` from a trusted checkout on the Linux
 computer that has the paired `frame` SSH alias and its verified host key. Add
 `~/.local/bin` to PATH. The systemd user timer checks for work every minute,
 including after a reboot if the account has lingering enabled. An empty queue
-makes no SSH connection. If initial activation fails, rerun the installer.
-The first successful activation or manual worker tick clears the setup
-reminder. Later updates respect a paused timer. A `review-hold` file in the
-queue state directory blocks activation and checks.
+makes no SSH connection. Only a fresh installation starts the timer
+automatically. If initial activation failed or an old installation still has
+an `activation-pending` marker, run `frame-queue resume` when ready. Upgrades
+leave the timer setting alone regardless of job history. A `review-hold`
+file in the queue state directory blocks activation and checks.
 
 Keep operator checks in `~/.local/share/frame-queue/automation/frame_checks/`.
 Upgrades leave that directory in place and swap only the managed worker
 and checks using Linux directory exchange. A busy worker or a name collision
 stops the update. The worker also refuses to run a name present in both
-directories. During migration the old checks remain available until the
-service switches to the new worker. It defers work while old managed files
-move to `~/.local/share/frame-queue/legacy/`. Rerun the installer after an
-interruption to finish the move and continue the same queued jobs.
+directories. A worker already waiting for SQLite can finish an unchanged
+check at its old path. The installed worker ignores those legacy files.
+The installer moves superseded and withdrawn copies out of the old worker's
+search path. Rerun the installer after an interruption.
 
 A trusted CI step on that computer can submit work and finish immediately.
 Keep the returned job ID with the build. The built-in `status` check verifies
@@ -363,10 +364,11 @@ Exit zero on success and print a short, non-sensitive UTF-8 result. Keep install
 changes out of this queue. Release qualification still needs the separate
 headset smoke test.
 
-`frame-queue cancel ID` cancels a queued request. To pause new runs use
-`systemctl --user disable --now frame-queue.timer`. The private SQLite file
-in `~/.local/state/frame-queue/` retains the backlog and results. Resume with
-`systemctl --user enable --now frame-queue.timer`.
+`frame-queue cancel ID` cancels a queued request. Use `frame-queue pause`
+to record a pause and disable the timer. In-flight work can finish.
+`frame-queue resume` reloads the units, enables the timer and clears the
+pause after success. Both commands use the installed queue. Its private
+SQLite file in `~/.local/state/frame-queue/` retains the backlog and results.
 
 ## Headset smoke test
 
