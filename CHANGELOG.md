@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Live video** now says when switching headsets or starting another view
+  interrupts startup. It used to report a 20-second wait even when the stream
+  ended right away.
+
 - **Show Server Log** keeps recent diagnostics without carrying the entire log
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
