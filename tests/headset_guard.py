@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""A test may only reach this computer. sandbox.py puts copies of this file where the tests and the programs they start
-find them: as ssh, scp, sftp and ssh-keyscan, first on PATH (rsync uses ssh too), and as sitecustomize, which Python
-loads. They refuse anything else and note it, and sandbox.py then fails the test that was running. Only Python's
-connections to public addresses are refused without a note: a server the tests start downloads its app lists there.
+"""A test may only reach this computer. sandbox.py installs this guard as sitecustomize for Python and puts
+wrappers for ssh, scp, sftp and ssh-keyscan first on PATH (rsync uses ssh too). They refuse anything else and note
+it, and sandbox.py then fails the test that was running. Only Python's connections to public addresses are refused
+without a note: a server the tests start downloads its app lists there.
 
 It's a safety net. It can't catch isolated Python (-I), a datagram sent over a connected socket, a program called by its
 full path or without this PATH, or one that outlives the run. On Linux, scripts/test-offline.sh stops those too."""
@@ -45,10 +45,22 @@ def on_event(event, args):
             raise ConnectionRefusedError("A test may only reach this computer")
 
 
-def main(name, args):
-    import shutil
+def prints_config(args):
+    """Recognize the option prefixes used by the tests, stopping before a destination or command."""
+    options = iter(args)
+    for flag in options:
+        if flag == "-G":
+            return True
+        if flag in ("-F", "-o"):
+            next(options, None)  # an option value cannot select print mode
+        elif flag not in ("-v", "-vv", "-vvv"):
+            return False
+    return False
+
+
+def main(real, args):
     import subprocess
-    real = shutil.which(name, path=os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if p != HERE))
+    name = os.path.basename(real)
     if name in ("scp", "sftp"):  # they start ssh: this one, which then decides
         os.execv(real, [name, "-S", os.path.join(HERE, "ssh"), *args])
     if name == "ssh-keyscan":
@@ -56,11 +68,13 @@ def main(name, args):
         hosts = ",".join(getopt.getopt(args, "46cDHqvf:O:p:T:t:")[1])
         fine = "-f" not in args and hosts and not any(elsewhere(host) for host in hosts.split(","))
     else:  # ssh says itself where it would go, without this person's settings, in which `frame` has an address
-        prints = args[:1] in (["-G"], ["-V"]) or args[:1] == ["-F"] and args[2:3] == ["-G"]
+        prints = args[:1] == ["-V"] or prints_config(args)
         args = ["-F", "/dev/null", *args]
+        if prints:
+            os.execv(real, [name, *args])
         asked = subprocess.run([real, "-G", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
         says = dict(line.split(" ", 1) for line in asked.stdout.splitlines() if " " in line)
-        fine = prints or "hostname" in says and not elsewhere(says["hostname"]) and not any(
+        fine = not asked.returncode and "hostname" in says and not elsewhere(says["hostname"]) and not any(
             says.get(way, "none") != "none" for way in ("proxyjump", "proxycommand"))
     if fine:
         os.execv(real, [name, *args])
@@ -71,4 +85,4 @@ def main(name, args):
 if __name__ == "sitecustomize":
     sys.addaudithook(on_event)
 elif __name__ == "__main__":
-    main(os.path.basename(sys.argv[0]), sys.argv[1:])
+    main(sys.argv[1], sys.argv[2:])

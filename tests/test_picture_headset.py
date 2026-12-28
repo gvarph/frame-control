@@ -91,7 +91,7 @@ class PicturesAcrossASwitch(HeadsetPair):
         for target, name, value in (
                 (server.frame_host, "run_ssh", run_ssh), (server, "ensure_master", lambda: None),
                 (server, "_headset_view", lambda: run_ssh(["frame", "view"], text=False).stdout),
-                (server, "subprocess", mock.Mock(wraps=server.subprocess, Popen=stream))):
+                (server, "subprocess", mock.Mock(wraps=server.subprocess, Popen=stream, TimeoutExpired=subprocess.TimeoutExpired))):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -145,6 +145,19 @@ class PicturesAcrossASwitch(HeadsetPair):
             self.assertEqual(self.get(STREAM, self.a)[:2], (200, b"video"))
         self.assertEqual(len(paths), 1)
         self.assertFalse(paths[0].exists())
+
+    def test_unpaired_panel_read_leaves_first_contact_to_the_connector(self):
+        device = self.link.reg.add_device("new-headset", hosts=["192.0.2.23"])
+        self.link.use(device["id"])
+        self.assertIn("StrictHostKeyChecking=accept-new", server.SSH)
+        path = "/api/screenshot?view=panel&window=7&display=:0"
+        with mock.patch.object(self.link, "ensure") as ensure:
+            status, body, _ = self.get(path, device["id"])
+        ensure.assert_called_once_with(wait=0)
+        self.assertEqual(status, 502)
+        self.assertIn(b"key", body)
+        self.assertEqual(self.reached, [])
+        self.assertEqual(self.switch(self.b)[0], 200)
 
     def test_after_another_window_switches_nothing_is_read(self):
         self.assertEqual(self.switch(self.b)[0], 200)

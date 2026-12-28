@@ -97,6 +97,73 @@ class Sandbox(unittest.TestCase):
                     started.kill()
         self.assertEqual(sandbox.headset_calls(), "")
 
+    def test_configuration_queries_stop_at_the_destination_or_option_value(self):
+        guard = sandbox.headset_guard
+        options = ["-o", "BatchMode=yes", "-F", "two words/config", "-o", "ControlPath=none",
+                   "-o", 'UserKnownHostsFile="two words/hosts"']
+        for prefix in ([], ["-v"], ["-F", "two words/config", "-v"], options, ["-F", "none", *options]):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(guard.prints_config([*prefix, "-G", "sample"]))
+        for args in (["sample", "id", "-G"], [*options, "sample", "true", "-G"],
+                     ["-F", "-G", "sample"], ["-o", "-G", "sample"], ["-i", "-G", "sample"],
+                     ["--", "-G", "sample"], ["-xUnknown", "-G", "sample"]):
+            with self.subTest(args=args):
+                self.assertFalse(guard.prints_config(args))
+
+    def test_only_configuration_queries_can_avoid_the_destination_check(self):
+        guard = sandbox.headset_guard
+        prefix = ["-o", "BatchMode=yes", "-F", "config file", "-v"]
+        for args, output in (([*prefix, "-G", "sample"], ""),
+                             ([*prefix, "sample", "id", "-G"], "hostname sample"),
+                             (["-F", "-G", "sample"], "hostname sample"),
+                             (["-o", "-G", "sample"], "hostname sample"),
+                             (["--", "sample", "-G"], "hostname sample"),
+                             (["sample"], "hostname localhost\nproxycommand example"),
+                             (["sample"], "hostname localhost\nproxyjump example")):
+            with self.subTest(args=args, output=output), mock.patch.object(guard, "refuse") as refused, \
+                    mock.patch.object(guard, "elsewhere", side_effect=lambda h: h != "localhost"), \
+                    mock.patch.object(os, "execv", side_effect=SystemExit(0)) as execute, \
+                    mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)) as read:
+                with self.assertRaises(SystemExit):
+                    guard.main("/fixture/ssh", args)
+                if output:
+                    execute.assert_not_called()
+                    refused.assert_called_once()
+                    read.assert_called_once()
+                else:
+                    refused.assert_not_called()
+                    read.assert_not_called()
+                    execute.assert_called_once_with("/fixture/ssh", ["ssh", "-F", "/dev/null", *args])
+
+    @unittest.skipUnless(os.name == "posix", "PATH wrappers are POSIX scripts")
+    def test_nested_guards_keep_their_client_and_python_when_a_fixture_prepends_stubs(self):
+        with tempfile.TemporaryDirectory(prefix="two words ") as tmp:
+            root = Path(tmp)
+            client, stubs = root / "client", root / "stubs"
+            client.mkdir()
+            stubs.mkdir()
+            for path, script in ((client / "ssh", 'printf "%s\\n" "$@"'),
+                                 (stubs / "python3", "exit 17"), (stubs / "ssh", "exit 19")):
+                path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+                path.chmod(0o700)
+            # Two fresh imports, as when a test starts another test process.
+            child = """import os, shutil, subprocess, sys, sandbox
+guard = shutil.which("ssh")
+os.environ["PATH"] = os.pathsep.join([sys.argv[1], os.environ["PATH"]])
+sys.exit(subprocess.call([guard, "-F", sys.argv[2], "-v", "-G", "sample"]))
+"""
+            parent = """import sandbox, subprocess, sys
+sys.exit(subprocess.call([sys.executable, "-c", *sys.argv[1:]]))
+"""
+            config = str(root / "config file")
+            env = {**os.environ, "TMPDIR": tmp, "PATH": os.pathsep.join([str(client), str(Path(sys.executable).parent)]),
+                   "PYTHONPATH": str(ROOT / "tests")}
+            done = subprocess.run([sys.executable, "-c", parent, child, str(stubs), config],
+                                  env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(done.stdout.splitlines()[-5:], ["-F", config, "-v", "-G", "sample"])
+            self.assertIn("/dev/null", done.stdout.splitlines())
+
     def test_neither_does_python(self):
         """Pairing, and checking whether a headset answers, need no ssh, and its SSH port may be any."""
         for port in (22, 2222, frame_connect.DEVKIT_PORT, 443):

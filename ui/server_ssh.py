@@ -310,11 +310,18 @@ def fixed_to_headset(meant=None):
     be refused, however slow the headset is."""
     with _get("_work_lock"):
         _still_on(meant, read=True)  # refuse at once, not after waiting for a connection to the other headset
-    _get("ensure_master")()
+        link = _get("LINK")
+        first = link and "StrictHostKeyChecking=accept-new" in _get("SSH")
+    if first:
+        link.ensure(wait=0)  # let the connector establish the pin without waiting for first contact
+    else:
+        _get("ensure_master")()
     with _get("_work_lock"):
         _still_on(meant, read=True)
         link = _get("LINK")
-        return agent_target()["id"], {"route": [*_get("SSH"), _get("FRAME")], "route_gen": link.gen if link else None}
+        # Picture reads need a checked snapshot. Never hold a first-contact writer across transport.
+        return agent_target()["id"], {"route": [*_get("SSH"), _get("FRAME")],
+                                      "route_gen": link.gen if link else None, "first_contact": False}
 
 
 def busy_thread(fn, *args):
@@ -832,9 +839,9 @@ def helper_route(*, script=False):
 frame_android.ssh_route = helper_route
 
 
-def _run_checked_ssh(command, *, copy_target=None, before_send=None, **kwargs):
+def _run_checked_ssh(command, *, copy_target=None, before_send=None, first_contact=True, **kwargs):
     with contextlib.ExitStack() as lifetime:
-        argv = _checked_command(command, lifetime, first_contact=True, copy_target=copy_target)
+        argv = _checked_command(command, lifetime, first_contact=first_contact, copy_target=copy_target)
         if before_send:
             before_send()
         return _get("frame_host").run_ssh(argv, **kwargs)
@@ -883,7 +890,7 @@ def _run_retryable_ssh(command, **kwargs):
 
 
 def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, route_gen=None, retry=False,
-        before_send=None, copy_target=None):
+        before_send=None, copy_target=None, first_contact=True):
     # Long-lived helper delivery/cleanup owns an immutable command prefix. It
     # must not reconnect through the currently selected headset after a switch.
     # `route_gen`: which of the connector's routes that prefix was, so it can be told if it broke.
@@ -899,7 +906,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, route_gen=None
         # Never let ssh inherit our stdin: under the app it's the pipe held open for
         # --exit-on-eof, and Windows' ssh.exe waits on it forever.
         feed = {"input": stdin} if stdin is not None else {"stdin": sub.DEVNULL}
-        run = dict(capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
+        run = dict(first_contact=first_contact, capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
                    errors="replace" if text else None, timeout=timeout)
         if copy_target:
             run["copy_target"] = copy_target
@@ -919,7 +926,7 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, route_gen=None
         err = (r.stderr or r.stdout) if text else (r.stderr or r.stdout).decode(errors="replace")
         if r.returncode == 255 and not before_send and _get("repair_ssh_config")(err):
             return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, route_gen=route_gen,
-                               retry=retry, copy_target=copy_target)
+                               retry=retry, copy_target=copy_target, first_contact=first_contact)
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
         if fh.ssh_failed_exit(r.returncode) and link and route_gen is not None and (

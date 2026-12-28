@@ -8,6 +8,7 @@ inherit them too (they pass {**os.environ, ...}).
 """
 import atexit
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -60,10 +61,15 @@ GUARD = os.path.join(_dir, "headset-guard")
 os.mkdir(GUARD)
 headset_guard.CALLS = os.path.join(GUARD, "calls")
 sys.addaudithook(headset_guard.on_event)
-shutil.copy(headset_guard.__file__, os.path.join(GUARD, "sitecustomize.py"))
+_guard_script = shutil.copyfile(headset_guard.__file__, os.path.join(GUARD, "sitecustomize.py"))
+# Resolve both programs before installing the wrappers. A fixture can later put a
+# failing python3 and an ssh that calls this guard at the front of PATH.
 for _name in ("ssh", "scp", "sftp", "ssh-keyscan"):
-    if os.name == "posix" and shutil.which(_name):
-        shutil.copy(headset_guard.__file__, os.path.join(GUARD, _name))
+    if os.name == "posix" and (_client := shutil.which(_name)):
+        _wrapper = Path(GUARD) / _name
+        _command = shlex.join([sys.executable, _guard_script, os.path.abspath(_client)])
+        _wrapper.write_text(f'#!/bin/sh\nexec {_command} "$@"\n', encoding="utf-8")
+        _wrapper.chmod(0o700)
 for _name in ("PATH", "PYTHONPATH"):
     os.environ[_name] = os.pathsep.join(filter(None, (GUARD, os.environ.get(_name))))
 

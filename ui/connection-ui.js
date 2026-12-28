@@ -257,6 +257,8 @@
     }
 
     function dropStatus(keepDraft = false) {
+      statusGeneration++;  // retire unnamed reads too, even when devGen stays the same
+      clearTimer(shared.volTimer); shared.volTimer = null;
       win.framePhoneCard?.reset(keepDraft);
       win.frameTravelCard?.reset();
       resetComfort(keepDraft);
@@ -268,7 +270,11 @@
       shared.online = null;
       if (refreshing) finishRefresh();
       desktopBattery.invalidate();
-      win.frameControlCenter?.reset();
+      if ($("nowState")) $("nowState").textContent = "Waiting for the Frame…";
+      if ($("services")) $("services").innerHTML = "";
+      renderPerformance(null);
+      renderHome();
+      win.frameControlCenter?.reset(keepDraft);
     }
 
     function invalidateStatus(keepDraft = true) {
@@ -277,7 +283,7 @@
     }
 
     // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
-    function dropLists(name) {
+    function dropLists(name, keepDraft = false) {
       markTabsDirty();
       if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
       if (hooks.ctrlReset) hooks.ctrlReset();
@@ -289,9 +295,14 @@
         if ($(id)) $(id).innerHTML = `<div class="wait">Waiting for ${esc(name)}</div>`;
       });
       const disp = hooks.getDisp ? hooks.getDisp() : null;
-      if (disp) { disp.list = []; disp.port = null; disp.seq++; }
+      if (disp) {
+        disp.list = []; disp.port = null; disp.seq++;
+        if (!keepDraft) disp.draft = null;
+      }
       if ($("dispSel")) { $("dispSel").innerHTML = "<option>Loading…</option>"; $("dispSel").disabled = true; }
-      if ($("dispCtl")) $("dispCtl").hidden = true;
+      if ($("dispReload")) $("dispReload").disabled = false;
+      if ($("dispCtl")) $("dispCtl").hidden = !disp?.draft;
+      hooks.renderDisplay?.();
       if (hooks.resetShots) hooks.resetShots();
       if (hooks.resetClips) hooks.resetClips();
       if (hooks.forgetHeadsetTools) hooks.forgetHeadsetTools();
@@ -348,7 +359,7 @@
           const sample = verify ? result.sample : result;
           shared.state = sample;
           shared.stateReceivedAt = Date.now();
-          shared.stateRead = { valid: true, error: null };
+          shared.stateRead = { valid: true, error: null, device: win.connDevice };
           renderStatus(shared.state);
           win.frameStoreUI?.updateSteamOwnership?.();
           setConn(true, shared.state.hostname);
@@ -865,6 +876,7 @@
     }
 
     function renderHome(sample = shared.state) {
+      hooks.renderHomeAudio?.();
       if (!$("homeTitle")) return;
       const valid = sample && shared.stateRead.valid && shared.online !== false;
       $("homeTitle").textContent = valid ? "Ready when you are" : shared.online === false ? "Reconnect your Frame" : "Let's connect";
@@ -1109,7 +1121,6 @@
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
         if (hooks.padReset) hooks.padReset();
-        clearTimer(shared.volTimer); shared.volTimer = null;
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
         hooks.parkReport?.();
         dropLists(s.device.name);
@@ -1122,7 +1133,7 @@
         // headset's. Preserve drafts, but discard actions that rely on the old lists.
         dropStatus(true);
         if (hooks.dropStoreLists) hooks.dropStoreLists();
-        dropLists(s.device.name);
+        dropLists(s.device.name, true);
       } else if (routeChanged || (refreshing && changed && win.frameSetupWizard?.state?.open)) {
         if (routeChanged) closeTrust();
         invalidateStatus();

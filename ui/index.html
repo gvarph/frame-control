@@ -206,10 +206,10 @@ window.frameStart = (() => {
       <div class="shelf-head"><h2>Right now</h2></div>
       <p class="now-state" id="nowState">Waiting for the Frame…</p>
       <div class="vol">
-        <button class="small" id="muteBtn" aria-label="Mute">
+        <button class="small" id="muteBtn" aria-label="Mute" disabled>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z"/><path id="volWaves" d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2"/></svg>
         </button>
-        <input type="range" id="vol" min="0" max="100" step="1" value="0" aria-label="Volume">
+        <input type="range" id="vol" min="0" max="100" step="1" value="0" aria-label="Volume" disabled>
         <span class="num" id="volNum">—</span>
       </div>
       <div class="now-actions">
@@ -2065,8 +2065,6 @@ function render(s) {
     "SteamVR isn't running, so there's no headset view until it starts.";
   $("services").innerHTML = svc.map(([n, on]) => `<span class="chip"><span class="dot ${on ? "on" : ""}"></span>${esc(n)}</span>`).join("");
 
-  if (s.volume && !volTimer) setVolume(Math.round(s.volume.level * 100), s.volume.muted);
-
   const games = s.games.filter(g => /^\d+$/.test(g.appid));  // appid goes into image URLs
   $("gameCount").textContent = `(${games.length})`;
   $("games").innerHTML = games.length ? games.map(g => `
@@ -2250,20 +2248,49 @@ function setVolume(pct, muted) {
   $("volNum").textContent = pct + "%";
   if (muted !== undefined) $("volWaves").style.display = muted ? "none" : "";
 }
+function audioTargetReady() {
+  // Only a page served by a computer that can switch headsets needs a name.
+  return !window.frameStart?.wentOn || (!!window.connDevice && window.connDevice !== "none");
+}
+function homeAudioReady() {
+  const age = Date.now() - stateReceivedAt, v = state?.volume;
+  return online === true && stateRead.valid && stateRead.device === window.connDevice && audioTargetReady() &&
+    Number.isFinite(stateReceivedAt) && age >= 0 && age <= 90000 &&
+    Number.isFinite(v?.level) && v.level >= 0 && typeof v.muted === "boolean";
+}
+function renderHomeAudio() {
+  const ready = homeAudioReady();
+  $("vol").disabled = $("muteBtn").disabled = !ready;
+  if (!ready) {
+    clearTimeout(volTimer); volTimer = null;
+    setVolume(0, true);
+    $("volNum").textContent = "—";
+  } else if (!volTimer) setVolume(Math.round(state.volume.level * 100), state.volume.muted);
+}
 $("vol").oninput = () => {
+  if (!homeAudioReady()) return renderHomeAudio();
   setVolume(+$("vol").value);
   clearTimeout(volTimer);
   const dev = window.connDevice;  // the headset whose slider this was, even 250 ms later
   const level = $("vol").value / 100;
   const timer = volTimer = setTimeout(async () => {
+    if (volTimer !== timer) return;
+    if (dev !== window.connDevice || !homeAudioReady()) {
+      volTimer = null;
+      return renderHomeAudio();
+    }
     try { await api("/api/volume", { level }, dev); } catch (e) { toast(e.message, true); }
     // A newer input (possibly on another headset) owns its own pending draft.
     if (volTimer === timer) volTimer = null;
   }, 250);
 };
 $("muteBtn").onclick = () => {
-  const muted = !(state?.volume?.muted);
-  act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }), $("muteBtn")).then(refresh);
+  if (!homeAudioReady()) return renderHomeAudio();
+  const muted = !state.volume.muted, device = window.connDevice;
+  act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }, device), $("muteBtn")).then(() => {
+    renderHomeAudio();
+    if (device === window.connDevice) refresh();
+  });
 };
 $("clipSend").onclick = () => {
   const text = $("clipText").value;
@@ -2954,7 +2981,11 @@ $("modRemove").onclick = () => modAction("uninstall", "Remove UEVR", $("modRemov
 $("modClose").onclick = dropMod;
 
 // ---- Android display (wm size / wm density / font_scale per Lepton instance) ----
-const disp = { list: [], port: null, error: null, seq: 0 };
+const disp = { list: [], port: null, error: null, seq: 0, draft: null };
+function displayIdentity(i) {
+  // A port can be reused after the original instance exits.
+  return JSON.stringify([i.port, i.container || null, [...(i.packages || [])].sort()]);
+}
 const DPI = [120, 640];
 const dims = s => { const m = /^(\d+)x(\d+)$/.exec(s || ""); return m ? [+m[1], +m[2]] : null; };
 const clampDpi = d => Math.max(DPI[0], Math.min(DPI[1], Math.round(d)));
@@ -2980,15 +3011,18 @@ async function loadDisplays() {
   const seq = ++disp.seq;  // an older, slower request mustn't overwrite a newer answer
   let list = [], error = null;
   try {
-    list = (await api("/api/android/displays")).instances;
+    const reply = await api("/api/android/displays");
+    if (!Array.isArray(reply?.instances)) throw new Error("Couldn't read Android displays. Refresh to try again.");
+    list = reply.instances;
   } catch (e) {
     error = e;
     if (typeof connUI !== "undefined" && connUI?.tabDirty && seq === disp.seq) connUI.tabDirty.displays = true;
     if (!e.offline) log("Android display: " + e.message, "e");
-  } finally { $("dispReload").disabled = false; }
+  } finally { if (seq === disp.seq) $("dispReload").disabled = false; }
   if (seq !== disp.seq) return;
   disp.list = list; disp.error = error;
-  if (!disp.list.some(i => i.port === disp.port)) disp.port = disp.list.length ? disp.list[0].port : null;
+  if (disp.draft) disp.port = list.find(i => displayIdentity(i) === disp.draft.instance)?.port ?? null;
+  else if (!dispCur()) disp.port = list[0]?.port ?? null;
   const sel = $("dispSel");
   sel.innerHTML = disp.list.length ? disp.list.map(i => `<option value="${i.port}">${esc(dispLabel(i))}</option>`).join("")
                                    : `<option value="">${disp.error ? (disp.error.offline ? "Waiting for the Frame" : "Couldn't read Android's display")
@@ -2998,17 +3032,21 @@ async function loadDisplays() {
   $("dispEmpty").textContent = !disp.error ? "Open an Android app in the headset, then Refresh, to change its resolution, UI scale and text size here."
     : disp.error.offline ? "This fills in when the Frame answers." : disp.error.message;
   $("dispEmpty").hidden = !!disp.list.length;
-  $("dispCtl").hidden = !disp.list.length;
-  if (disp.port) sel.value = String(disp.port);
+  $("dispCtl").hidden = !disp.list.length && !disp.draft;
+  if (disp.draft && !disp.port && list.length) {
+    sel.innerHTML = '<option value="">Choose an instance for this density</option>' + sel.innerHTML;
+    sel.value = "";
+  } else if (disp.port) sel.value = String(disp.port);
   renderDisplay();
 }
 function renderDisplay() {
   const i = dispCur();
   const btns = document.querySelectorAll("#display .seg button, #dispDpiSet, #dispReset, #dispDpi");
-  btns.forEach(b => b.disabled = !i || !!i.error);
+  btns.forEach(b => b.disabled = (!i || !!i.error) && !(b === $("dispDpi") && disp.draft));
   document.querySelectorAll("#display .seg button").forEach(b => b.classList.remove("on"));
   const set = (id, v, d) => { $(id).textContent = v; $(id + "D").textContent = d || " "; };
   if (!i || i.error) {
+    if (!disp.draft) $("dispDpi").value = "";
     set("dispSize", "—", i ? i.error : ""); set("dispDens", "—"); set("dispFont", "—");
     return;
   }
@@ -3017,19 +3055,34 @@ function renderDisplay() {
   set("dispDens", `${c.curD ?? "—"} dpi`, i.overrideDensity ? `default ${i.physicalDensity}` : "default");
   const fs = i.fontScale ?? 1;
   set("dispFont", `${fs === 1 ? "1.0" : fs}×`, i.fontScale == null ? "default" : "custom");
-  $("dispDpi").value = c.curD ?? "";
+  if (!disp.draft) $("dispDpi").value = c.curD ?? "";
   const res = c.factor === 1 ? "native" : c.size && c.size[0] === 2560 && c.size[1] === 1440 ? "sharp" : "";
   document.querySelectorAll("[data-res]").forEach(b => b.classList.toggle("on", b.dataset.res === res));
   document.querySelectorAll("[data-scale]").forEach(b => b.classList.toggle("on", c.baseD && clampDpi(c.baseD * +b.dataset.scale) === c.curD));
   document.querySelectorAll("[data-font]").forEach(b => b.classList.toggle("on", Math.abs(+b.dataset.font - fs) < 0.001));
 }
 async function applyDisplay(label, change, btn) {
-  const i = dispCur(); if (!i) return;
+  const i = dispCur(), draft = disp.draft;
+  if (!i || i.error) return;
   const res = await act(`${label} (port ${i.port})`, () => api("/api/android/display", { port: i.port, ...change }), btn);
-  if (res && res.display) { Object.assign(i, res.display); renderDisplay(); }
+  if (i === dispCur() && res?.display) {
+    if ("density" in change && draft === disp.draft) disp.draft = null;
+    Object.assign(i, res.display);
+  }
+  renderDisplay();  // act also releases the button after a switch
 }
 $("dispReload").onclick = loadDisplays;
-$("dispSel").onchange = e => { disp.port = +e.target.value || null; renderDisplay(); };
+$("dispDpi").oninput = () => {
+  const i = dispCur();
+  if (i) disp.draft = { instance: displayIdentity(i) };
+};
+$("dispSel").onchange = e => {
+  // Only an explicit choice can attach an unmatched draft to another instance.
+  const unmatched = disp.draft && !disp.port;
+  disp.port = +e.target.value || null;
+  disp.draft = unmatched && dispCur() ? { instance: displayIdentity(dispCur()) } : null;
+  renderDisplay();
+};
 $("dispRes").onclick = e => {
   const b = e.target.closest("[data-res]"), i = dispCur(); if (!b || !i) return;
   const c = dispCalc(i); if (!c.phys || !c.physD) return toast("Unknown panel size", true);
@@ -4721,7 +4774,7 @@ connUI = FrameConnectionUI.mount({
     getAndroidApps: () => storeUI?.androidApps || [],
     parkReport,
     getGm: () => storeUI?.gm || null,
-    getDisp: () => disp,
+    getDisp: () => disp, renderDisplay, renderHomeAudio,
     getWi: () => wi,
     getLive: () => !!captureUI?.live,
     toggleLive: on => captureUI?.toggleLive(on),
@@ -4864,7 +4917,8 @@ window.frameCustomArtwork = FrameCustomArtwork.mount({
 <script src="/control-center.js"></script>
 <script>
 window.frameControlCenter = FrameControlCenter.mount({document, api, refresh, refreshAudio: refreshAfterAudio,
-  getContext: () => ({sample: state, online, generation: devGen, device: window.connDevice}),
+  getContext: () => ({sample: state, online, generation: devGen, device: window.connDevice,
+    targetReady: audioTargetReady()}),
   openConnection: () => $("conn").click(), platform: window.frameApp?.platform || "", confirm: text => confirm(text)});
 window.frameControlCenter.host(HOST);
 if (state) window.frameControlCenter.status(state, stateReceivedAt, stateRead);

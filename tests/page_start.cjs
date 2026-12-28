@@ -1020,3 +1020,55 @@ for (const installed of [true, false]) test(`late Steam details keep the pending
   pending.disabled = false;
   assert.equal(button.disabled, false);
 });
+
+for (const changed of [false, true]) test(`late identification keeps the density draft ${changed ? 'without retargeting it' : 'and focus on the matching instance'}`, async () => {
+  const p = latePage(), {c, els} = p, reads = [], posts = [];
+  const $ = id => els[id] ??= { addEventListener() {}, classList: {remove() {}} };
+  Object.assign(c, { $, esc: String, log() {}, toast() {}, act: (_, run) => run() });
+  const field = $('dispDpi');
+  field.value = '';
+  c.document.activeElement = field;
+  for (const [node, prop] of [[$('dispCtl'), 'hidden'], [field, 'disabled']])
+    Object.defineProperty(node, prop, {set(value) { if (value) c.document.activeElement = c.document.body; }});
+  c.document.querySelectorAll = sel => sel.includes('#dispDpiSet') ? [field, $('dispDpiSet')] : [];
+  const api = c.api;
+  c.api = (url,body,...rest) => {
+    if (url === '/api/android/displays') return new Promise(resolve => reads.push(resolve));
+    if (url === '/api/android/display') { posts.push(body); return Promise.resolve({}); }
+    return api(url,body,...rest);
+  };
+  vm.runInContext(cut('const disp = ', '// ---- compatibility reports:'), c);
+  p.hooks.getDisp = () => vm.runInContext('disp', c);
+  p.hooks.renderDisplay = c.renderDisplay;
+  const instance = {port:5555, container:'example', physicalDensity:240};
+  const first = c.loadDisplays();
+  reads.shift()({instances:[instance]});
+  await first;
+  c.document.activeElement = field;
+  field.value = '315';
+  field.oninput?.();
+  const stale = c.loadDisplays();
+  p.on('A');
+  $('dispDpiSet').onclick();
+  const latest = c.loadDisplays();
+  reads.pop()({instances:[{...instance, port:5556}, {...instance, container:changed ? 'other' : 'example'}]});
+  await latest;
+  reads.shift()({instances:[{...instance,physicalDensity:300}]});
+  await stale;
+  assert.equal(field.value,'315');
+  assert.equal(c.document.activeElement,field);
+  assert.equal(posts.length,0);
+  if (changed) {
+    assert.equal($('dispSel').value,'');
+    $('dispDpiSet').onclick();
+    assert.equal(posts.length,0);
+    $('dispSel').onchange({target:{value:'5556'}});
+  }
+  $('dispDpiSet').onclick();
+  assert.deepEqual(posts.map(b=>[b.port,b.density]),[[changed ? 5556 : 5555,315]]);
+  p.on('B');
+  const other = c.loadDisplays();
+  reads.shift()({instances:[instance]});
+  await other;
+  assert.equal(String(field.value),'240');
+});

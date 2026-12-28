@@ -105,6 +105,12 @@
   loading, and after a few seconds it goes on without waiting. Tested with
   simulated headsets.
 
+- **Home** clears the old headset's status and VR readings on a switch.
+  Volume and mute wait for a fresh audio reading. If the headset name
+  arrives late, Control Center keeps your unapplied volume and Android
+  display keeps the density you typed. If the instance changed, choose
+  which one to use before applying the density.
+
 - **Live view and screenshots** only show the headset the page is on. If another
   window had just switched headsets, a picture could come from the other one. Now
   it's refused. Live isn't covered while it shares the picture of a running OBS

@@ -16,7 +16,7 @@ function fixture() {
   const elements = new Map();
   function element(id) {
     if (!elements.has(id)) elements.set(id, {id,hidden:false,disabled:false,textContent:'',innerHTML:'',value:'',dataset:{},
-      classList:{toggle(){}},querySelectorAll(){return [];},close(){this.open=false;},setAttribute(key,value){this[key]=value;},addEventListener(key,callback){this[key]=callback;},focus(){this.focused=true;}});
+      style:{setProperty(){}},classList:{toggle(){}},querySelectorAll(){return [];},close(){this.open=false;},setAttribute(key,value){this[key]=value;},addEventListener(key,callback){this[key]=callback;},focus(){this.focused=true;}});
     return elements.get(id);
   }
   const cards = cc.catalog.map(item=>{const e=element(item.id);e.dataset.ccCard=item.id;return e;});
@@ -53,6 +53,7 @@ function sharedPage({productionApi=false} = {}) {
     runJob(title,id){installing.add(id);return job.promise;},
     api:(path,body,device)=>{
       if(path==='/api/host')return host.promise;
+      if(path==='/api/devices')return Promise.resolve({devices:[],networks:[]});
       if(path==='/api/status'){const request=deferred();requests.push(request);return request.promise;}
       writes.push({path,body,device});return Promise.resolve({message:'Volume updated'});
     },renderPerformance(){},log(){},failed(){}};
@@ -88,7 +89,8 @@ function sharedPage({productionApi=false} = {}) {
     clearTimeout() {},
     api: (...a) => context.api(...a),
     render: s => context.render(s),
-    renderPerformance: () => context.renderPerformance(),
+    renderPerformance: s => context.renderPerformance(s),
+    hooks: {renderHomeAudio: () => context.renderHomeAudio?.()},
     shared,
     startPolling: false,
   });
@@ -125,6 +127,9 @@ function sharedPage({productionApi=false} = {}) {
     renderFirstDay: s => storeUI.renderFirstDay(s),
     installFlatpak: id => storeUI.installFlatpak(id),
   });
+  context.act = (_, run) => run();
+  vm.runInContext(pageSource.slice(pageSource.indexOf('function renderPerformance('),pageSource.indexOf('$("hudStart").onclick')) +
+                  pageSource.slice(pageSource.indexOf('function setVolume('),pageSource.indexOf('$("clipSend").onclick')),context);
   const renderStart=pageSource.indexOf('function render(s) {'),renderEnd=pageSource.indexOf('// ---- controls ----',renderStart);
   vm.runInContext(pageSource.slice(renderStart,renderEnd),context);
   const hostStart=pageSource.lastIndexOf('api("/api/host").then(h =>'),hostEnd=pageSource.indexOf('</script>',hostStart);
@@ -136,6 +141,96 @@ function sharedPage({productionApi=false} = {}) {
     mount(){vm.runInContext(pageSource.slice(bootstrapStart,bootstrapEnd),context);return context.window.frameControlCenter;}};
 }
 const response = data => ({ok:true,status:200,json:async()=>data});
+for (const late of [true, false]) test(`Home clears old readings and audio actions on ${late ? 'late identification' : 'switch'}`, async t => {
+  const f = sharedPage(), {context:c, element:$} = f;
+  t.after(() => f.connUI.destroy());
+  if (late) {
+    f.connUI.link.device = null;
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+  }
+  const initial = f.refresh(), old = sample();
+  old.volume.level = .89;
+  f.requests[0].resolve(old);
+  await initial;
+  assert.match($('nowState').textContent, /is running/);
+  assert.match($('vrMetrics').innerHTML, /90\.0/);
+  const pending = f.refresh();
+  f.switchHeadset();
+  assert.doesNotMatch($('nowState').textContent, /is running/);
+  assert.doesNotMatch($('vrMetrics').innerHTML, /90\.0/);
+  assert.equal($('volNum').textContent, '—');
+  f.requests[1].resolve(old);
+  await pending;
+  for (const reading of [undefined, null, {}, {level:NaN, muted:false}]) {
+    if (reading !== undefined) {
+      const read = f.refresh();
+      f.requests.at(-1).resolve({...sample(),volume:reading});
+      await read;
+    }
+    assert.ok($('vol').disabled && $('muteBtn').disabled);
+    $('vol').value = 88;
+    $('vol').oninput();
+    $('muteBtn').onclick();
+    assert.equal(f.writes.filter(w => w.path === '/api/volume').length, 0);
+    assert.equal(vm.runInContext('volTimer', c), null);
+    assert.equal($('volNum').textContent, '—');
+  }
+  const good = f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await good;
+  assert.equal($('volNum').textContent,'40%');
+  assert.ok(!$('vol').disabled && !$('muteBtn').disabled);
+  let send;
+  c.setTimeout = fn => {send = fn; return 1;};
+  $('vol').value = 88;
+  $('vol').oninput();
+  vm.runInContext('stateReceivedAt -= 91000', c);
+  await send();
+  assert.equal(f.writes.filter(w => w.path === '/api/volume').length, 0);
+  assert.ok($('vol').disabled && $('muteBtn').disabled);
+  const renewed = f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await renewed;
+  $('muteBtn').onclick();
+  assert.equal(f.writes.filter(w => w.path === '/api/volume').at(-1).device,'frame-b');
+});
+
+test('late identification preserves a volume draft, but only a current named reading permits Apply', async t => {
+  const f = sharedPage(), ui = f.mount(), $ = f.element, win = f.context.window;
+  t.after(() => {ui.destroy(); f.connUI.destroy();});
+  f.connUI.link.device = null;
+  win.connDevice = undefined;
+  win.frameStart = {wentOn:true};
+  const first = f.refresh();
+  f.requests[0].resolve(sample());
+  await first;
+  assert.equal($('ccVolume').disabled,false);
+  assert.ok($('ccApplyVolume').disabled && $('ccMute').disabled);
+  $('ccVolume').value='23';
+  $('ccVolume').oninput();
+  f.connUI.onConnection({now:1,phase:'connected',device:{id:'frame-a',name:'A'},devices_rev:0});
+  assert.equal($('ccVolume').value,'23');
+  assert.ok($('ccApplyVolume').disabled);
+  await $('ccApplyVolume').onclick();
+  assert.ok(!f.writes.some(w=>w.path==='/api/volume'));
+  const read=f.refresh();
+  f.requests.at(-1).resolve({...sample(),volume:null});
+  await read;
+  assert.ok($('ccApplyVolume').disabled);
+  const verified=f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await verified;
+  assert.equal($('ccVolume').value,'23');
+  assert.equal($('ccApplyVolume').disabled,false);
+  f.switchHeadset();
+  assert.ok($('ccApplyVolume').disabled);
+  const next=f.refresh();
+  f.requests.at(-1).resolve(sample());
+  await next;
+  assert.equal($('ccVolume').value,40);
+});
+
 test('production refresh confirms desktop alerts and failures interrupt confirmation', async () => {
   const f=sharedPage({productionApi:true});
   const low=sample();low.battery={percent:15,status:'Discharging',watts:-4};

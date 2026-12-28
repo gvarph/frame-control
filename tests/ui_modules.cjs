@@ -31,7 +31,7 @@ function mockDom() {
     if (!elements.has(id)) {
       elements.set(id, {
         id, hidden: false, disabled: false, open: false, innerHTML: '', textContent: '', value: '', checked: false,
-        dataset: {}, style: {}, classList: makeClassList(), children: [],
+        dataset: {}, style: {setProperty() {}}, classList: makeClassList(), children: [],
         setAttribute(k, v) { this[k] = v; },
         removeAttribute(k) { delete this[k]; },
         querySelector() { return null; },
