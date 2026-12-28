@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Phone notifications** now show new messages in a chat that already has a
+  notification on the phone. Before, only the first message in a chat could show,
+  and none if the chat's notification was there when the phone connected. If phone
+  notifications are already on, restart the headset after updating, then open
+  **Tools → Phone notifications** in the updated app. Tested with a simulated
+  phone and KDE Connect 24.02 on a PC, not yet with a real phone or on a Frame.
+
 - **Copy to this computer** checks its settings again if you switch headsets
   while they load. An earlier reply can no longer undo what the checkboxes
   show after you save a change. Copy and Resume commands run only once.
