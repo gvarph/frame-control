@@ -70,3 +70,226 @@ test('one failed migration does not hide another native preference', async () =>
   assert.equal(page.element.checked,false);
   assert.equal(vm.runInContext("clientPreferences.get('padUsed')",page.context),'1');
 });
+
+const privacyState = { usage: false, compat: false, diagnostics: false, problem: null, blocked: null,
+  noticeShown: true, undeleted: false, queued: 0, id: 'abcdefghij', sent: [] };
+
+test('privacy choices that cannot be read: the page says so, and neither shows the notice nor saves anything', () => {
+  const start = html.indexOf('const telemetry = {'), end = html.indexOf('async function loadTelemetry', start);
+  assert.ok(start > 0 && end > start);
+  const seen = (problem, blocked = null, undeleted = false) => {
+    const elements = {}, calls = [];
+    const context = vm.createContext({ telemetryReady: false, flushPendingTabs() {}, setRepHint() {}, $: id => elements[id] ??= {},
+      api: async (...args) => { calls.push(args); } });
+    vm.runInContext(html.slice(start, end), context);
+    context.renderTelemetry({ problem, undeleted, usage: !problem, compat: false, diagnostics: false, noticeShown: false, blocked, queued: 0, id: 'abcdefghij', sent: [] });
+    return { hidden: elements.privacyNotice.hidden, status: elements.tStatus.textContent, calls: calls.length, none: elements.tNone.hidden,
+      again: elements.tAgain.hidden, off: ["tUsage", "tCompat", "tDiag"].map(id => elements[id].disabled).join() };
+  };
+  assert.deepEqual({ ...seen("it's damaged") }, { hidden: true, calls: 0, none: false, again: true, off: "false,false,false",
+    status: "The file with your choices is damaged, so nothing is sent until you choose again. Tick what you want to share, or keep everything off." });
+  assert.deepEqual({ ...seen('Permission denied') }, { hidden: true, calls: 0, none: true, again: false, off: "true,true,true",  // no claim that would be wrong once it can be read
+    status: "Frame Control couldn't read the file with your choices (Permission denied). As soon as it can, the choices you saved count again. Check again to see them." });
+  assert.equal(seen(null, null, true).status, "What's turned off isn't sent. Events that were already waiting for it may not be deleted yet.");
+  assert.equal(seen("it's damaged", 'turned off here').status, "Nothing is being sent: turned off here. The file with your choices is damaged, so nothing is sent until you choose again. Tick what you want to share, or keep everything off.");
+  assert.equal(seen(null, 'turned off here').status, 'Nothing is being sent: turned off here.');
+  assert.deepEqual(["it's damaged", 'Permission denied', null].map(problem => seen(problem).none), [false, true, true]);
+  const first = seen(null);
+  assert.deepEqual([first.hidden, first.calls], [false, 1]);
+});
+
+test('sharing more says thanks only if it was saved', async () => {
+  const start = html.indexOf('const telemetry = {'), end = html.indexOf('const telemetryLoaded');
+  assert.ok(start > 0 && end > start);
+  for (const fails of [false, true]) {
+    let problem = null;
+    const elements = {}, toasts = [], sent = [];
+    const context = vm.createContext({ document: {}, $: id => elements[id] ??= {}, toast: text => toasts.push(text), location: {}, telemetryReady: true,
+      api: async (path, body) => {
+        sent.push(body);
+        if (fails && body) throw Object.assign(new Error('disk full'), { status: 409 });
+        return { ...privacyState, ...body, problem };
+      } });
+    vm.runInContext(html.slice(start, end), context);
+    context.renderTelemetry = () => {};
+    await elements.noticeMore.onclick();
+    assert.equal(toasts.length, 1);
+    assert.match(toasts[0], fails ? /^Couldn't save: disk full/ : /^Thanks!/);
+    problem = 'Permission denied';  // still
+    elements.tAgain.hidden = false;
+    await elements.tAgain.onclick();
+    assert.equal(sent.at(-1), undefined);  // it only looks
+    assert.equal(toasts.at(-1), "Your choices still can't be read.");
+    problem = null;
+    await elements.tAgain.onclick();
+    assert.equal(toasts.length, 2);
+    await elements.tNone.onclick();
+    assert.deepEqual({ ...sent.filter(Boolean).at(-1) }, { usage: false, compat: false, diagnostics: false });
+  }
+});
+
+test('one privacy choice at a time, and an older answer never replaces a newer one', async () => {
+  const start = html.indexOf('const telemetry = {'), end = html.indexOf('const telemetryLoaded');
+  const boxes = ['tUsage', 'tCompat', 'tDiag'], all = [...boxes, 'tNone', 'noticeMore'];
+  const page = () => {
+    const body = { focus() {} }, document = { activeElement: body, body }, asked = [], elements = {}, toasts = [];
+    const $ = id => elements[id] ??= { focus() { document.activeElement = this; } };
+    const context = vm.createContext({ document, $, toast: text => toasts.push(text), location: {}, telemetryReady: false, flushPendingTabs() {}, setRepHint() {},
+      api: (path, change) => new Promise((resolve, reject) => asked.push({ change, reject,
+        answer: s => resolve({ ...privacyState, ...s }) })) });
+    vm.runInContext(html.slice(start, end), context);
+    return { $, asked, document, toasts, off: () => all.filter(id => $(id).disabled).join(), settled: () => new Promise(resolve => setImmediate(resolve)) };
+  };
+  // A choice, and then "Keep everything off" before the first one is saved.
+  for (const fails of [false, true]) {
+    const { $, asked, document, off, settled } = page();
+    $('tDiag').focus();
+    $('tDiag').onchange({ target: { checked: true } });
+    assert.equal(off(), all.join());
+    document.activeElement = document.body;  // as browsers do when it's disabled
+    $('tNone').onclick();
+    $('noticeMore').onclick();
+    assert.deepEqual(asked.map(({ change }) => ({ ...change })), [{ diagnostics: true }]);
+    if (fails) asked[0].reject(Object.assign(new Error('disk full'), { status: 409 })); else asked[0].answer({ diagnostics: true });
+    await settled();
+    assert.equal(off(), '');
+    assert.equal(document.activeElement, $('tDiag'));
+    if (fails) {  // the box goes back to what's saved, also if nobody answers any more
+      assert.ok(!$('tDiag').checked);
+      assert.equal(asked[1].change, undefined);
+      asked[1].answer({});
+      await settled();
+    }
+    assert.equal($('tDiag').checked, !fails);
+    $('tNone').onclick();
+    assert.deepEqual({ ...asked.at(-1).change }, { usage: false, compat: false, diagnostics: false });
+  }
+  // Asked before the choice, or while it was being saved, and answered afterwards. Also two questions.
+  for (const when of ['before', 'while']) {
+    const { $, asked, settled } = page();
+    if (when === 'before') $('tAgain').onclick();
+    $('tDiag').onchange({ target: { checked: true } });
+    if (when === 'while') $('tAgain').onclick();  // or "Show what's been sent"
+    const [question, choice] = when === 'before' ? asked : [...asked].reverse();
+    choice.answer({ diagnostics: true });
+    await settled();
+    question.answer({});
+    await settled();
+    assert.equal($('tDiag').checked, true, when);
+  }
+  // "Check again" once: it says so if there's still no answer, and not if the panel says something else now.
+  for (const [then, says] of [[null, 1], [{ problem: 'Permission denied' }, 1], [{ problem: "it's damaged" }, 0], [{}, 0]]) {
+    const { $, asked, toasts, settled } = page();
+    $('tAgain').onclick();
+    asked[0].answer({ problem: 'Permission denied' });
+    await settled();
+    toasts.length = 0;
+    $('tAgain').onclick();
+    if (then) asked[1].answer(then); else asked[1].reject(new Error('gone'));
+    await settled();
+    assert.equal(toasts.length, says, JSON.stringify(then));
+  }
+  // "Check again" twice: whichever answer comes last, or if the second one never comes.
+  for (const order of [[0, 1], [1, 0], [0]]) {
+    const { $, asked, toasts, settled } = page();
+    $('tAgain').onclick();
+    $('tAgain').onclick();
+    for (const n of order) {
+      asked[n].answer(order[0] === 1 && n === 0 ? { problem: 'Permission denied' } : { usage: true });
+      await settled();
+    }
+    if (order.length === 1) asked[1].reject(new Error('gone'));
+    await settled();
+    assert.deepEqual([$('tUsage').checked, $('tUsage').disabled, toasts], [true, false, []]);
+  }
+});
+
+function privacyPage(initial) {
+  const elements = {}, calls = [], toasts = [];
+  const $ = id => elements[id] ??= {};
+  const context = vm.createContext({ window: {}, document: {}, UI_KEY: 'test', $, telemetryReady: false,
+    setRepHint() {}, flushPendingTabs() {}, toast: (text, error) => toasts.push({ text, error }),
+    fetch: (path, opts) => new Promise(resolve => calls.push({ path, body: opts.body && JSON.parse(opts.body), resolve })) });
+  vm.runInContext(html.slice(html.indexOf('let devGen ='), html.indexOf('function failed(el, e)')), context);
+  vm.runInContext(html.slice(html.indexOf('const telemetry = {'), html.indexOf('const telemetryLoaded')), context);
+  context.renderTelemetry({ ...privacyState, ...initial });
+  return { $, calls, toasts, settled: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+function unconfirmed($) {
+  assert.match($('tStatus').textContent, /confirm/i);
+  assert.doesNotMatch($('tStatus').textContent, /nothing is sent/i);
+  assert.equal($('tAgain').hidden, false);
+  assert.equal($('tNone').hidden, true);
+  assert.equal($('privacyNotice').hidden, true);
+  for (const id of ['tUsage', 'tCompat', 'tDiag']) assert.ok($(id).indeterminate && $(id).disabled);
+}
+
+test('truncated privacy saves read back the actual choices once in either direction, including damage recovery', async () => {
+  for (const [id, key] of [['tDiag', 'diagnostics'], ['tCompat', 'compat'], ['tUsage', 'usage']]) {
+    for (const initial of [{}, { [key]: true }, { problem: "it's damaged", noticeShown: false }]) {
+      const { $, calls, toasts, settled } = privacyPage(initial);
+      const value = !initial[key];
+      $(id).checked = value;
+      const saving = $(id).onchange({ target: $(id) });
+      calls[0].resolve(new Response('{"diagnostics":', { status: 200 }));
+      assert.equal(await saving, false);
+      unconfirmed($);
+      assert.ok(toasts.length && toasts.every(t => t.error));
+      assert.deepEqual(calls.map(c => c.body), [{ [key]: value }, undefined]);
+      calls[1].resolve(Response.json({ ...privacyState, [key]: value, noticeShown: initial.noticeShown ?? true }));
+      await settled();
+      assert.equal($(id).checked, value);
+      assert.ok(!$(id).indeterminate && !$(id).disabled && $('tAgain').hidden);
+      assert.deepEqual(calls.map(c => c.path), ['/api/telemetry', '/api/telemetry']);
+      if (key === 'usage' && initial.problem) {
+        assert.equal($('privacyNotice').hidden, false);
+        $('noticeOk').onclick();
+        assert.deepEqual(calls[2].body, { noticeShown: true });
+        calls[2].resolve(Response.json(privacyState));
+      }
+    }
+  }
+});
+
+test('malformed privacy answers never confirm sharing, and failed reads leave Check again usable', async () => {
+  const shared = { ...privacyState, compat: true, diagnostics: true };
+  for (const bad of [null, {}, { ...shared, id: 7 }, { ...shared, sent: [null] }, { ...shared, usage: 'false' },
+    { ...shared, noticeShown: undefined }, { ...shared, problem: 'unreadable' }, { ...shared, diagnostics: false }]) {
+    const { $, calls, toasts, settled } = privacyPage({});
+    const older = $('tAgain').onclick();
+    const saving = $('noticeMore').onclick();
+    calls[1].resolve(Response.json(bad));
+    await saving;
+    unconfirmed($);
+    assert.ok(toasts.length && toasts.every(t => t.error));
+    calls[2].resolve(new Response('{'));
+    await settled();
+    calls[0].resolve(Response.json(privacyState));
+    await older;
+    unconfirmed($);
+    const retry = $('tAgain').onclick();
+    calls[3].resolve(new Response('{}', { status: 503 }));
+    await retry;
+    unconfirmed($);
+    const recovered = $('tAgain').onclick();
+    calls[4].resolve(Response.json(shared));
+    await recovered;
+    assert.ok($('tDiag').checked && $('tCompat').checked && !$('tDiag').disabled && !$('tDiag').indeterminate);
+    assert.deepEqual(calls.map(c => c.body), [undefined, { compat: true, diagnostics: true }, undefined, undefined, undefined]);
+  }
+});
+
+test('a late read after an interrupted save cannot replace a newer privacy answer', async () => {
+  const { $, calls, settled } = privacyPage({});
+  const saving = $('tNone').onclick();
+  calls[0].resolve(new Response(''));
+  assert.equal(await saving, false);
+  const newer = $('tAgain').onclick();
+  calls[2].resolve(Response.json({ ...privacyState, diagnostics: true }));
+  await newer;
+  calls[1].resolve(Response.json(privacyState));
+  await settled();
+  assert.ok($('tDiag').checked && !$('tDiag').disabled);
+  assert.deepEqual(calls.map(c => c.body), [{ usage: false, compat: false, diagnostics: false }, undefined, undefined]);
+});

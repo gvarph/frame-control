@@ -841,6 +841,13 @@ window.frameStart = (() => {
 
     <section class="panel" id="media">
       <div class="shelf-head"><h2>Media player</h2><span class="count">Preview</span></div>
+      <div class="row desk-only">
+        <div style="flex:1 1 240px"><strong>Online VR video</strong>
+          <div class="sub">DeoVR Classic is a separate, free Steam app. Open it from your Steam library after installation.
+            Some sites may not play on the Frame.</div></div>
+        <button class="small" id="mediaInstallDeoVR">Install DeoVR Classic…</button>
+      </div>
+      <h3 class="desk-only">Your files</h3>
       <p class="sub">Watch your own films and stereo photos on a big screen in the headset.</p>
       <div class="row"><button class="small" id="mediaChoose">Send media…</button>
         <button class="small" id="mediaRefresh">Refresh</button></div>
@@ -1044,7 +1051,9 @@ window.frameStart = (() => {
       <label class="popt"><input type="checkbox" id="tDiag"><b>Send error details</b>
         <span class="sub">Error messages and where in Frame Control they happened, with your home
           folder, user name, addresses and keys removed.</span></label>
-      <div class="hint" id="tStatus"></div>
+      <div class="hint" id="tStatus" role="status"></div>
+      <button type="button" class="small" id="tNone" hidden>Keep everything off</button>
+      <button type="button" class="small" id="tAgain" hidden>Check again</button>
       <p id="privacyPending" role="status" hidden>Saving privacy changes… Keep this window open until saving finishes.</p>
       <h3 style="margin-top:22px">Contact email (optional)</h3>
       <form id="contactForm">
@@ -1199,8 +1208,9 @@ window.frameStart = (() => {
 </dialog>
 
 <dialog id="repDlg" aria-labelledby="repTitle">
-  <form method="dialog" id="repForm">
+  <form method="dialog" id="repForm" autocomplete="off">
     <h2 id="repTitle">Report an APK</h2>
+    <select id="repDraft" aria-label="Resume an unfinished report" style="max-width:100%" hidden></select>
     <div class="rep-file"><button type="button" class="small" id="repPick">Read details from an .apk file…</button>
       <input type="file" id="repFile" accept=".apk" hidden><span class="sub" id="repFileNote"></span></div>
     <label>App name<input type="text" id="repLabel" placeholder="e.g. AntennaPod" maxlength="120"></label>
@@ -1900,7 +1910,8 @@ async function api(path, body, device, statusId) {
     err.offline = !!data.offline;
     err.frame = data.frame || null;
     err.retryable = !!data.retryable;
-    if (err.offline) setOnline(false, err.message);
+    // Status reads check that the connection is still current before showing an error.
+    if (err.offline && path !== "/api/status") setOnline(false, err.message);
     throw err;
   }
   return data;
@@ -2167,6 +2178,7 @@ async function runJob(label, key, start, onProgress = () => {}, onError = () => 
   } finally { installing.delete(key); queued.delete(key); jobsRunning--; showJobs(); }
 }
 async function runTransferJob(label, key, start, ui) {
+  ui ||= { prog: "prog", row: "transferProgressRow", text: "transferProgressText", cancel: "transferCancel" };
   const prog = $(ui.prog), bar = prog.firstElementChild;
   const row = $(ui.row), text = $(ui.text), cancelBtn = $(ui.cancel);
   prog.style.display = "block";
@@ -2178,9 +2190,10 @@ async function runTransferJob(label, key, start, ui) {
   try {
     return await runJob(label, key, start, j => {
       if (j.percent != null) bar.style.width = `${Math.min(100, Math.max(0, j.percent))}%`;
-      text.textContent = j.cancelling
+      const status = j.cancelling
         ? `Cancelling ${label}…`
         : `${j.stage || label}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`;
+      if (text.textContent !== status) text.textContent = status;
     }, () => {}, started => {
       if (started.cancellable && started.job) {
         cancelBtn.disabled = false;
@@ -2354,11 +2367,10 @@ function upload(file, mode, dev = window.connDevice, backupToken = null, progres
     xhr.send(file);
   });
 }
-function copyToDownloads(file, path, dev, replace = false) {
+function copyToDownloads(file, path, dev, replace = false, selection) {
   const label = `Copy ${file.name} to ~/Downloads`;
   return path
-    ? runTransferJob(label, `transfer:${file.name}`, () => api("/api/transfer", { action: "copy-local", path, replace }, dev),
-                     { prog: "prog", row: "transferProgressRow", text: "transferProgressText", cancel: "transferCancel" })
+    ? runTransferJob(label, `transfer:${file.name}`, () => api("/api/transfer", { action: "copy-local", path, replace, selection }, dev))
     : act(label, () => upload(file, replace ? "push-replace" : "push", dev));
 }
 function sendMedia(file, path, dev = window.connDevice) {
@@ -2398,6 +2410,16 @@ async function refreshMedia(selectId) {
   $("mediaState").textContent = p.error || `${p.state}${p.file ? ": " + p.file : ""}`;
   return data;
 }
+$("mediaInstallDeoVR").onclick = () => {
+  const device = window.connDevice, gen = devGen;
+  const stillSelected = () => gen === devGen && device === window.connDevice &&
+    (!$("devSel").value || $("devSel").value === device);
+  if (!device || device === "none" || !stillSelected()) return toast("Connect to the headset you want to use first.", true);
+  if (!confirm(`Install DeoVR Classic on ${window.connName || device} through Steam?\n\nCheck the headset for any license prompts.`)) return;
+  if (!stillSelected()) return toast("The headset changed. Choose Install again.", true);
+  return act("Install DeoVR Classic", () => api("/api/steam", {action: "install", appid: 837380}, device),
+    $("mediaInstallDeoVR"));
+};
 $("mediaChoose").onclick = () => $("mediaInput").click();
 $("mediaInput").onchange = async () => {
   const file = $("mediaInput").files[0];
@@ -2496,18 +2518,54 @@ document.addEventListener("click", async e => {
 $("aboutClose").onclick = () => $("aboutDlg").close();
 
 const TITLE_EXT = /\.(zip|exe)$/i;
-let fileSendQueue = Promise.resolve();
+const ANDROID_EXT = /\.(apk|obb|xapk|apks|apkm)$/i;
+async function recoverTransfers() {
+  if (!window.frameApp?.pathForFile) return;
+  const { jobs } = await api("/api/job/transfers");
+  for (const started of jobs) {
+    await runTransferJob(started.label, `transfer:${started.job}`, () => started);
+  }
+}
+async function prepareDownloads(files, dev) {
+  if (!files.some(Boolean)) return { selections: files };
+  const body = { action: "prepare", files };
+  // Match api()'s JSON encoding and the server's 1 MiB request limit, including escaped paths.
+  if (new TextEncoder().encode(JSON.stringify(body)).byteLength > 1024 ** 2) {
+    if (files.length === 1) return { selections: [{ error: "Choose a shorter file path." }] };
+    const mid = Math.floor(files.length / 2);
+    const [left, right] = await Promise.all([
+      prepareDownloads(files.slice(0, mid), dev), prepareDownloads(files.slice(mid), dev),
+    ]);
+    return { selections: left.selections.concat(right.selections) };
+  }
+  const { selections } = await api("/api/transfer", body, dev);
+  if (!Array.isArray(selections) || selections.length !== files.length) throw new Error("Choose the files again.");
+  return { selections };
+}
+let fileSendQueue = recoverTransfers().catch(e => toast(e.message, true));
 function sendFiles(files, dirs = new Set()) {
+  $("fileInput").value = "";
   const dev = window.connDevice;
   const replace = $("fileConflict").value === "replace";
   $("fileConflict").value = "keep";
   window.frameWhatNext?.acted();
-  const run = fileSendQueue.then(() => sendFilesOne(files, dirs, dev, replace));
+  // Capture the whole drop now, even if a previous copy is waiting for the headset.
+  const paths = files.map(f => window.frameApp?.pathForFile?.(f) || "");
+  const downloads = files.map((f, i) => {
+    if (!paths[i] || dirs.has(i) || !f.size || ANDROID_EXT.test(f.name)) return null;
+    return { path: paths[i], size: f.size, modified: f.lastModified };
+  });
+  const prepared = prepareDownloads(downloads, dev).catch(error => ({ error }));
+  const run = fileSendQueue.then(async () => {
+    const { selections, error } = await prepared;
+    if (error) throw error;
+    await sendFilesOne(files, dirs, dev, replace, paths, selections);
+  });
   fileSendQueue = run.catch(e => toast(e.message, true));
   return fileSendQueue;
 }
-async function sendFilesOne(files, dirs, dev, replace = false) {
-  const androidFiles = files.filter((f, i) => !dirs.has(i) && /\.(apk|obb|xapk|apks|apkm)$/i.test(f.name));
+async function sendFilesOne(files, dirs, dev, replace, paths, selections) {
+  const androidFiles = files.filter((f, i) => !dirs.has(i) && ANDROID_EXT.test(f.name));
   const grouped = androidFiles.length > 1 || androidFiles.some(f => /\.(obb|xapk|apks|apkm)$/i.test(f.name));
   if (grouped && window.connDevice === dev) await importAndroidFiles(androidFiles, dev);
   for (const [i, f] of files.entries()) {
@@ -2516,7 +2574,7 @@ async function sendFilesOne(files, dirs, dev, replace = false) {
       break;
     }
     if (grouped && androidFiles.includes(f)) continue;
-    const path = window.frameApp?.pathForFile ? window.frameApp.pathForFile(f) : "";
+    const path = paths[i];
     if (dirs.has(i)) {
       if (path) {
         if (!await importAndroidFiles([f], dev, true)) await sideload(f, path, true);
@@ -2525,12 +2583,16 @@ async function sendFilesOne(files, dirs, dev, replace = false) {
       continue;
     }
     if (!f.size) { toast(`${f.name}: empty files aren't supported`, true); continue; }
-    if (TITLE_EXT.test(f.name)) { await sideload(f, path, false, replace); continue; }
-    const apk = f.name.toLowerCase().endsWith(".apk");
-    if (apk) await importAndroidFiles([f], dev);
-    else await copyToDownloads(f, path, dev, replace);
+    if (f.name.toLowerCase().endsWith(".apk")) { await importAndroidFiles([f], dev); continue; }
+    const selection = selections?.[i];
+    if (path && (typeof selection !== "string" || !selection)) {
+      const message = `Skipped ${f.name}. ${selection?.error || "Choose the file again."}`;
+      log(message, "e"); toast(message, true);
+      continue;
+    }
+    if (TITLE_EXT.test(f.name)) await sideload(f, path, false, replace, selection);
+    else await copyToDownloads(f, path, dev, replace, selection);
   }
-  $("fileInput").value = "";
   refresh();
 }
 
@@ -2647,24 +2709,24 @@ function candLabel(c) {
 // Inspect (upload, or the local path in the app), confirm in the dialog, then install with progress.
 // One at a time, so a second drop doesn't take over the dialog of the first.
 let sideloadQueue = Promise.resolve();
-function sideload(file, path, isDir = false, replace = false) {
+function sideload(file, path, isDir = false, replace = false, selection) {
   const dev = window.connDevice;  // for the headset it was dropped on, even if it waits its turn
   const run = sideloadQueue.then(() => {
     if (window.connDevice !== dev) return toast(`Switched headsets: didn't add ${file.name}`, true);
-    return sideloadOne(file, path, isDir, dev, replace);
+    return sideloadOne(file, path, isDir, dev, replace, selection);
   });
   sideloadQueue = run.catch(() => {});
   return run;
 }
-async function sideloadOne(file, path, isDir = false, dev = window.connDevice, replace = false) {
-  const canPush = !isDir && file.size > 0;
+async function sideloadOne(file, path, isDir = false, dev = window.connDevice, replace = false, selection) {
+  const canPush = !isDir && file.size > 0 && !(path && file.name.startsWith("."));
   log(`Reading ${file.name}…`);
   let r;
-  try { r = path ? await api("/api/titles", { action: "inspect", path }) : await upload(file, "title", dev); }
+  try { r = path ? await api("/api/titles", { action: "inspect", path, selection }, dev) : await upload(file, "title", dev); }
   catch (e) {
     log(`${file.name}: ${e.message}`, "e");
     if (canPush && confirm(`${file.name}: ${e.message}\n\nCopy it to ~/Downloads instead?`))
-      await copyToDownloads(file, path, dev, replace);
+      await copyToDownloads(file, path, dev, replace, selection);
     return;
   }
   // Its own fresh list, so the dialog can say whether this replaces an installed title.
@@ -2673,7 +2735,7 @@ async function sideloadOne(file, path, isDir = false, dev = window.connDevice, r
   const choice = await confirmTitle(r.plan, canPush, installed);
   if (choice === "push") {
     api("/api/titles", { action: "discard", token: r.token }).catch(() => {});
-    await copyToDownloads(file, path, dev, replace);
+    await copyToDownloads(file, path, dev, replace, selection);
     return;
   }
   if (!choice) { api("/api/titles", { action: "discard", token: r.token }).catch(() => {}); return; }
@@ -3005,7 +3067,9 @@ const RLABEL = { works: "Works", issues: "Problems", broken: "Doesn't work", run
 const RCLASS = { works: "works", runs: "works", issues: "maybe" };
 let repShared = false;
 function setRepHint() {
-  $("repHint").textContent = repShared
+  $("repHint").textContent = telemetryUnconfirmed
+    ? "Check your sharing choices in Privacy settings before reporting."
+    : repShared
     ? "Reports go to Frame Control's shared compatibility database and change the verdicts in the catalogue. Any APK can be reported, including ones not on F-Droid."
     : telemetry.compat && !telemetry.blocked
     ? "Reports change the verdicts you see and are shared with Frame Control's compatibility database (Privacy settings). Any APK can be reported, including ones not on F-Droid."
@@ -3031,16 +3095,62 @@ async function loadReports() {
       <span class="vbadge v-${RCLASS[k] || "no"}">${esc(RLABEL[k] || k || "")}</span></div>`;
   }).join("") : `<div class="sub">No reports yet.</div>`;
 }
-function openReport(p = {}) {
-  const f = $("repForm");
+const reportDrafts = new Set();
+let reportEditor = null;
+function reportFields() {
+  const { repRating, repRuntime } = $("repForm").elements;
+  return { package: $("repPkg").value, version: $("repVer").value, label: $("repLabel").value,
+    source: $("repSrc").value, notes: $("repNotes").value, rating: repRating.value, runtime: repRuntime.value };
+}
+function parkReport() {
+  if (!$("repDlg").open || !reportEditor) return;
+  const { draft, initial } = reportEditor;
+  const fields = reportFields();
+  if (draft.device && draft.device !== "none" && JSON.stringify(fields) !== initial) {
+    draft.fields = fields;
+    reportDrafts.add(draft);
+  }
+  reportEditor = null;
+  $("repForm").reset();
+  $("repDraft").innerHTML = "";
+}
+function showReportChoices() {
+  const resume = $("repDraft");
+  const choices = reportEditor.choices.filter(draft => reportDrafts.has(draft));
+  resume.hidden = !choices.length;
+  resume.innerHTML = '<option value="">Resume an unfinished report…</option>' + choices.map(({fields}, index) =>
+    `<option value="${index}">${esc(fields.package || fields.label || "Unnamed APK")} · ${esc(fields.version || "No version")}</option>`).join("");
+  resume.onchange = () => {
+    const choice = choices[resume.value];
+    if (choice && choice.device === window.connDevice && reportDrafts.has(choice)) openReport(null, choice);
+  };
+}
+function openReport(app, selected) {
+  const f = $("repForm"), device = window.connDevice;
   f.reset();
+  const choices = [...reportDrafts].filter(draft => draft.device === device && (!app ||
+    (app.package && app.version && draft.fields.package === app.package && draft.fields.version === app.version)));
+  const draft = selected || (app && choices.length === 1 ? choices[0] : null);
+  if (draft) reportDrafts.delete(draft);
+  const p = draft?.fields || app || {};
   $("repPkg").value = p.package || ""; $("repVer").value = p.version || "";
   $("repLabel").value = p.label || ""; $("repSrc").value = p.source || "";
+  if (draft) {
+    $("repNotes").value = p.notes;
+    f.elements.repRating.value = p.rating;
+    f.elements.repRuntime.value = p.runtime;
+  }
+  reportEditor = {
+    draft: draft || { device }, initial: draft ? null : JSON.stringify(reportFields()), choices: draft ? [] : choices,
+  };
+  showReportChoices();
+  f.oninput = event => { if (event.target !== $("repDraft")) $("repDraft").hidden = true; };
+  $("repSave").disabled = !!draft?.saving;
   $("repMsg").textContent = ""; $("repFileNote").textContent = "";
   const known = new Map();
   (storeUI?.androidApps || []).forEach(a => known.set(a.package, a.label));
   $("repPkgs").innerHTML = [...known].map(([p, n]) => `<option value="${esc(p)}">${esc(n)}</option>`).join("");
-  $("repDlg").showModal();
+  if (!$("repDlg").open) $("repDlg").showModal();
   (p.package ? document.querySelector('input[name="repRating"]') : $("repPkg")).focus();
 }
 $("repNew").onclick = () => openReport();
@@ -3054,31 +3164,50 @@ $("repPkg").onchange = () => {
 $("repPick").onclick = () => $("repFile").click();
 $("repFile").onchange = async () => {
   const file = $("repFile").files[0]; if (!file) return;
+  const editor = reportEditor;
   $("repFileNote").textContent = "Reading…";
   try {
     const { apk } = await upload(file, "apkinfo");
+    if (editor !== reportEditor || !$("repDlg").open) return;
     $("repPkg").value = apk.package; $("repVer").value = apk.version; $("repLabel").value = apk.label;
     if (!$("repSrc").value) $("repSrc").value = file.name;
     if (apk.blocker) checkApkAlternatives(apk);
     $("repFileNote").textContent = apk.blocker ? `Note: ${apk.blocker}` : `${apk.package} ${apk.version}`;
-  } catch (e) { $("repFileNote").textContent = e.message; }
+  } catch (e) {
+    if (editor !== reportEditor || !$("repDlg").open) return;
+    $("repFileNote").textContent = e.message;
+  }
   $("repFile").value = "";
 };
+function retireSavedReport(draft, submitted) {
+  const active = reportEditor?.draft === draft && $("repDlg").open;
+  if (JSON.stringify(active ? reportFields() : draft.fields) !== JSON.stringify(submitted)) return;
+  if (active) return $("repDlg").close();
+  if (reportDrafts.delete(draft) && reportEditor?.choices.includes(draft) && !$("repDraft").hidden) showReportChoices();
+}
 $("repForm").onsubmit = async e => {
   e.preventDefault();
-  const rating = document.querySelector('input[name="repRating"]:checked');
+  const { draft } = reportEditor, fields = reportFields();
+  if (draft.saving) return;
   if (!$("repPkg").checkValidity()) return ($("repMsg").textContent = "Enter the package name, e.g. org.example.app");
-  if (!rating) return ($("repMsg").textContent = "Choose whether it worked");
-  const body = { action: "report", package: $("repPkg").value.trim(), version: $("repVer").value.trim(),
-    label: $("repLabel").value.trim(), source: $("repSrc").value.trim(), notes: $("repNotes").value.trim(),
-    rating: rating.value, runtime: document.querySelector('input[name="repRuntime"]:checked').value };
-  $("repSave").disabled = true;
+  if (!fields.rating) return ($("repMsg").textContent = "Choose whether it worked");
+  const body = { action: "report", package: fields.package.trim(), version: fields.version.trim(),
+    label: fields.label.trim(), source: fields.source.trim(), notes: fields.notes.trim(),
+    rating: fields.rating, runtime: fields.runtime };
+  draft.saving = $("repSave").disabled = true;
   try {
     const res = await api("/api/android", body);
-    $("repDlg").close(); toast(res.message); log(res.message, "ok");
+    retireSavedReport(draft, fields);
+    if (reportEditor?.draft !== draft) return;
+    toast(res.message); log(res.message, "ok");
     loadReports();
-  } catch (err) { $("repMsg").textContent = err.message; }
-  finally { $("repSave").disabled = false; }
+  } catch (err) {
+    if (err.stale && err.status >= 200 && err.status < 300) retireSavedReport(draft, fields);
+    else if (reportEditor?.draft === draft) $("repMsg").textContent = err.message;
+  } finally {
+    draft.saving = false;
+    if (reportEditor?.draft === draft) $("repSave").disabled = false;
+  }
 };
 loadReports();
 api("/api/host").then(applyHostWording).catch(() => {});
@@ -3699,8 +3828,9 @@ function mvHealth(st) {
   return bits.length ? " · " + esc(bits.join(" · ")) : "";
 }
 function mvRow(src, title, sub, w, h, streaming, st) {
+  const status = st ? 'in the headset' : 'reconnecting…';
   return `<div class="item"><div class="grow"><div class="t">${esc(title)}</div>
-      <div class="s">${esc(sub)}${streaming ? ' · <span class="mv-live">in the headset</span>' + mvHealth(st) : ""}</div></div>
+      <div class="s">${esc(sub)}${streaming ? ` · <span class="mv-live">${status}</span>` + mvHealth(st) : ""}</div></div>
     ${streaming ? `<button class="small" data-mv="stop" data-src="${esc(streaming)}">Stop</button>`
                 : `<button class="small action" data-mv="show" data-src="${esc(src)}" data-title="${esc(title)}" data-w="${w}" data-h="${h}">Show</button>`}
   </div>`;
@@ -3743,7 +3873,12 @@ async function loadMacView(restart) {
     <span class="sub">Then press Refresh. macOS may ask you to reopen Frame Control.</span></div>`;
   if (pc) $("mvPerm").hidden = true;  // Windows asks for no permission; elevated apps just refuse input
   const liveAs = src => live.has(src) ? src : src.startsWith("window:") && live.has("separate:" + src.slice(7)) ? "separate:" + src.slice(7) : "";
-  $("mvDisplays").innerHTML = (s.displays || []).map(d =>
+  const displays = s.displays || [], group = displays.find(d => d.src === "display:all");
+  const sharing = group?.authorized || live.has("display:all");
+  const switchRow = group || sharing ?
+    mvRow("display:all", "Switch screens in VR", "Share all connected PC screens, one at a time. Includes screens you connect later.",
+      group?.w, group?.h, sharing ? "display:all" : "", byStream("display:all")) : "";
+  $("mvDisplays").innerHTML = switchRow + displays.filter(d => d !== group).map(d =>
     mvRow(d.src, `Whole screen: ${d.name}`, `${d.w}×${d.h}${d.main ? " · main display" : ""}`, d.w, d.h, liveAs(d.src), byStream(liveAs(d.src)))).join("");
   const wins = s.windows || [];
   $("mvWinCount").textContent = wins.length ? `${wins.length}` : "";
@@ -3753,7 +3888,7 @@ async function loadMacView(restart) {
   // Keep the numbers fresh while something is in the headset and the card is on screen.
   clearTimeout(mvTimer);
   const tick = () => { mvTimer = document.hidden || !box.offsetParent ? setTimeout(tick, 3000) : (loadMacView(), 0); };
-  if (live.size) mvTimer = setTimeout(tick, 3000);
+  if (live.size || sharing) mvTimer = setTimeout(tick, 3000);
 }
 $("mvRefresh").onclick = () => loadMacView(true);
 // The choice is remembered on this computer; the server starts with it off.
@@ -3873,64 +4008,69 @@ document.addEventListener("keydown", e => {
 
 // ---- privacy: anonymous analytics levels (ui/frame_telemetry.py, docs/privacy.md) ----
 const telemetry = { usage: false, compat: false, blocked: "not loaded" };
+let telemetryTurn = 0, telemetryShown = 0;  // questions and choices in order, and the one that the page shows: nothing older replaces it
+let telemetrySaving = false, telemetryFocus, telemetryWrites = Promise.resolve();
 let privacyNoticeShown = false;  // this visit: then the contact prompt waits for another one
+let telemetryUnconfirmed = false, noticeNeedsAck = false;
+function isTelemetryState(s) {
+  return s && typeof s === "object" && !("error" in s) && typeof s.id === "string" && s.id.length > 0
+    && ["usage", "compat", "diagnostics", "noticeShown", "undeleted"].every(k => typeof s[k] === "boolean")
+    && [s.problem, s.blocked].every(v => v === null || (typeof v === "string" && v.length > 0))
+    && Number.isSafeInteger(s.queued) && s.queued >= 0
+    && Array.isArray(s.sent) && s.sent.every(e => e && typeof e === "object" && !Array.isArray(e));
+}
+function unconfirmedTelemetry() {
+  telemetryUnconfirmed = true;
+  setRepHint();
+  lockTelemetry();
+  $("tStatus").textContent = "Couldn't confirm your saved privacy choices. Check again to see what's on.";
+  $("tSent").textContent = "Couldn't check what's been sent.";
+  $("privacyNotice").hidden = $("tNone").hidden = true;
+  $("tAgain").hidden = false;
+}
 function renderTelemetry(s) {
+  const recovering = telemetryUnconfirmed;
+  telemetryUnconfirmed = false;
   Object.assign(telemetry, s);
   telemetryReady = true;
   flushPendingTabs();
   setRepHint();
-  $("tUsage").checked = s.usage; $("tCompat").checked = s.compat; $("tDiag").checked = s.diagnostics;
-  $("tStatus").textContent = s.blocked ? `Nothing is being sent: ${s.blocked}.`
-    : `${s.queued ? s.queued + " waiting to send. " : ""}Your anonymous id is ${s.id.slice(0, 8)}…; it isn't linked to you or this computer.`;
+  tickTelemetry();
+  const damaged = s.problem === "it's damaged", unread = Boolean(s.problem) && !damaged;
+  lockTelemetry();
+  const trouble = damaged ? "The file with your choices is damaged, so nothing is sent until you choose again. Tick what you want to share, or keep everything off."
+    : unread ? `Frame Control couldn't read the file with your choices (${s.problem}). As soon as it can, the choices you saved count again. Check again to see them.`
+    : s.undeleted ? "What's turned off isn't sent. Events that were already waiting for it may not be deleted yet." : "";
+  $("tStatus").textContent = s.blocked ? `Nothing is being sent: ${s.blocked}. ${trouble}`.trim() : trouble || `${s.queued ? s.queued + " waiting to send. " : ""}Your anonymous id is ${s.id.slice(0, 8)}…; it isn't linked to you or this computer.`;
   $("tSent").textContent = s.sent.length ? s.sent.map(e => JSON.stringify({ event: e.event, time: e.timestamp, ...e.properties })).join("\n\n")
                                          : "Nothing sent yet.";
+  $("tNone").hidden = !damaged; $("tAgain").hidden = !unread;
   const showNotice = !s.blocked && !s.noticeShown && s.usage;
   $("privacyNotice").hidden = !showNotice;
   if (showNotice) privacyNoticeShown = true;
-  if (showNotice) api("/api/telemetry", { noticeShown: true }).catch(() => {});
+  // Recovery is read-only. If it reveals a new notice, acknowledge it on dismissal.
+  noticeNeedsAck = showNotice && recovering;
+  if (showNotice && !recovering) acknowledgePrivacyNotice();
 }
-// The server handles requests concurrently. Send each change only after the previous one settles.
-let telemetryRevision = 0, telemetryWrites = Promise.resolve();
-async function loadTelemetry() {
-  const revision = telemetryRevision;
-  await telemetryWrites;
-  if (revision !== telemetryRevision) return;
-  try {
-    const s = await api("/api/telemetry");
-    if (revision === telemetryRevision) renderTelemetry(s);
-  } catch {}
+function acknowledgePrivacyNotice() {
+  noticeNeedsAck = false;
+  api("/api/telemetry", { noticeShown: true }).catch(() => {});
 }
-async function setTelemetry(change) {
-  const revision = ++telemetryRevision;
-  try {
-    const write = trackPrivacyWrite(telemetryWrites.then(() => api("/api/telemetry", change)));
-    telemetryWrites = write.catch(() => {});
-    const s = await write;
-    if (revision === telemetryRevision) {
-      telemetryRevision++;  // discard reads started while this save was in flight
-      renderTelemetry(s);
-      return true;
-    }
-  } catch (e) {
-    toast(`Couldn't save: ${e.message}`, true);
-    if (revision === telemetryRevision) loadTelemetry();
-  }
-}
-$("tUsage").onchange = e => setTelemetry({ usage: e.target.checked });
-$("tCompat").onchange = e => setTelemetry({ compat: e.target.checked });
-$("tDiag").onchange = e => setTelemetry({ diagnostics: e.target.checked });
-$("tSentBox").ontoggle = () => { if ($("tSentBox").open) loadTelemetry(); };
-$("noticeOk").onclick = () => { $("privacyNotice").hidden = true; };
-$("noticeMore").onclick = async () => {
+function dismissPrivacyNotice() {
   $("privacyNotice").hidden = true;
-  if (await setTelemetry({ compat: true, diagnostics: true })) toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
-};
-$("noticeSettings").onclick = () => { $("privacyNotice").hidden = true; location.hash = "#privacy"; };
-// Once the page can be used: the first answer may bring a one-time notice, and the other notices wait for it.
-const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelemetry())));
-
-// ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
-const contact = { email: "", updates: false, followup: false };
+  if (noticeNeedsAck) acknowledgePrivacyNotice();
+}
+function tickTelemetry() {
+  $("tUsage").checked = telemetry.usage; $("tCompat").checked = telemetry.compat; $("tDiag").checked = telemetry.diagnostics;
+}
+function lockTelemetry() {
+  const unread = Boolean(telemetry.problem) && telemetry.problem !== "it's damaged";  // the boxes don't show the saved choices then
+  for (const box of ["tUsage", "tCompat", "tDiag"]) {
+    $(box).indeterminate = telemetryUnconfirmed || unread;
+    $(box).disabled = telemetrySaving || $(box).indeterminate;
+  }
+  $("tNone").disabled = $("noticeMore").disabled = telemetrySaving;
+}
 // Count queued changes too. Reloading would discard them before the server could see them.
 let privacyPending = 0;
 function trackPrivacyWrite(write) {
@@ -3940,6 +4080,80 @@ function trackPrivacyWrite(write) {
     if (!--privacyPending) $("privacyPending").hidden = true;
   });
 }
+async function loadTelemetry() {
+  const turn = ++telemetryTurn;
+  try {
+    const s = await api("/api/telemetry");
+    if (turn < telemetryShown || telemetrySaving) return;
+    if (!isTelemetryState(s)) throw new Error("Incomplete privacy choices");
+    telemetryShown = turn;
+    renderTelemetry(s);
+    return s;
+  } catch {
+    if (turn < telemetryShown || telemetrySaving) return;
+    if (!telemetryReady) unconfirmedTelemetry();
+    return { problem: "no answer" };
+  }
+}
+async function setTelemetry(change) {
+  // Disable the controls immediately, but serialize choices from other parts of the app too.
+  const queued = telemetrySaving;
+  if (!queued) telemetryFocus = document.activeElement;
+  telemetrySaving = true;
+  const turn = ++telemetryTurn;
+  telemetryShown = turn;
+  lockTelemetry();
+  const save = () => api("/api/telemetry", change);
+  const write = trackPrivacyWrite(queued ? telemetryWrites.then(save) : save());
+  telemetryWrites = write.catch(() => {});
+  let saved, error;
+  try { saved = await write; } catch (e) { error = e; }
+  const confirmed = isTelemetryState(saved) && !saved.problem && Object.keys(change).every(k => saved[k] === change[k]);
+  if (turn !== telemetryShown) {
+    if (!confirmed) toast("Couldn't confirm an earlier privacy choice. Check your settings after saving.", true);
+    return false;
+  }
+  telemetrySaving = false;
+  telemetryShown = ++telemetryTurn;  // reads started during the save may predate it
+  if (confirmed) renderTelemetry(saved);
+  else {
+    // A queued change may follow a committed save we haven't shown yet.
+    if (!queued && !error?.stale && (error?.status === 400 || error?.status === 409)) {
+      tickTelemetry();
+      lockTelemetry();
+      toast(`Couldn't save: ${error.message}`, true);
+    } else {
+      unconfirmedTelemetry();
+      toast("Couldn't confirm your privacy choices. Checking again.", true);
+    }
+    loadTelemetry();
+  }
+  if (document.activeElement === document.body && telemetryFocus) {
+    // The checkboxes stay disabled if the readback is still pending.
+    const next = telemetryUnconfirmed ? $("tAgain") : telemetryFocus;
+    next.focus({ preventScroll: true });
+  }
+  telemetryFocus = null;
+  return Boolean(confirmed);
+}
+$("tUsage").onchange = e => setTelemetry({ usage: e.target.checked });
+$("tCompat").onchange = e => setTelemetry({ compat: e.target.checked });
+$("tDiag").onchange = e => setTelemetry({ diagnostics: e.target.checked });
+$("tNone").onclick = () => !telemetrySaving && setTelemetry({ usage: false, compat: false, diagnostics: false });
+$("tAgain").onclick = async () => { const s = await loadTelemetry(); if (s?.problem && !$("tAgain").hidden) toast("Your choices still can't be read.", true); };
+$("tSentBox").ontoggle = () => { if ($("tSentBox").open) loadTelemetry(); };
+$("noticeOk").onclick = dismissPrivacyNotice;
+$("noticeMore").onclick = async () => {
+  if (telemetrySaving) return;
+  dismissPrivacyNotice();
+  if (await setTelemetry({ compat: true, diagnostics: true })) toast("Thanks! Compatibility results and error details will be shared too. Change it any time in Privacy.");
+};
+$("noticeSettings").onclick = () => { dismissPrivacyNotice(); location.hash = "#privacy"; };
+// Once the page can be used: the first answer may bring a one-time notice, and the other notices wait for it.
+const telemetryLoaded = new Promise(done => frameStart.then(() => done(loadTelemetry())));
+
+// ---- contact email: two separate opt-ins (ui/frame_contact.py, docs/privacy.md) ----
+const contact = { email: "", updates: false, followup: false };
 window.addEventListener("beforeunload", event => {
   if (!privacyPending) return;
   event.preventDefault();
@@ -4050,7 +4264,7 @@ $("cRemove").onclick = async () => {
 };
 loadContact();
 function pageEvent(event, properties) {
-  if (telemetry.usage && !telemetry.blocked) api("/api/telemetry/event", { event, properties }).catch(() => {});
+  if (!telemetryUnconfirmed && telemetry.usage && !telemetry.blocked) api("/api/telemetry/event", { event, properties }).catch(() => {});
 }
 // Tab views are emitted centrally from showPage() via recordTabViewed() (deduplicated per session in tabsSeen).
 
@@ -4505,6 +4719,7 @@ connUI = FrameConnectionUI.mount({
   hooks: {
     onOnline: () => window.frameWhatNext?.connected(),  // the headset answers: maybe the first time ever
     getAndroidApps: () => storeUI?.androidApps || [],
+    parkReport,
     getGm: () => storeUI?.gm || null,
     getDisp: () => disp,
     getWi: () => wi,
@@ -4600,7 +4815,7 @@ if (frameStart.waiting) {
   frameStart.asking();
   // The events may have named a newer one by the time this is answered. Without an answer, or with one that broke off,
   // there's nothing to wait for.
-  api("/api/connection").then(s => { if (!connUI.link.s?.device) s.device?.id ? connUI.onConnection(s) : frameStart.go(); }).catch(frameStart.go);
+  api("/api/connection").then(s => s.device?.id ? connUI.onConnection(s, true) : frameStart.go()).catch(frameStart.go);
 }
 api("/api/host").then(h => {
   Object.assign(HOST, h);

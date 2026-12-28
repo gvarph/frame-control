@@ -4,6 +4,7 @@ import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import http.client
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -57,6 +58,13 @@ class PicturesAcrossASwitch(HeadsetPair):
     def setUp(self):
         super().setUp()
         self.reply, self.connections = None, []
+        # Use a saved identity for each managed route, including the video channel.
+        pins = mock.patch.dict(os.environ, {"FRAME_CONTROL_SSH_DIR": str(self.link.reg.path.parent)})
+        pins.start()
+        self.addCleanup(pins.stop)
+        with mock.patch.object(server.frame_host, "make_private"):
+            for device, blob in ((self.a, "QUFBQQ=="), (self.b, "QkJCQg==")):
+                server.frame_devices.pin_key(device, "ssh-ed25519", blob)
         # The connector's own routing. Only its thread is missing, so nothing here opens a connection.
         self.addCleanup(server.route, server.FRAME, list(server.HOST_OPTS))
         self.link._apply, self.link.work_lock, self.link.work = server.route, server._work_lock, lambda: server._work[0]
@@ -114,6 +122,29 @@ class PicturesAcrossASwitch(HeadsetPair):
         self.assertEqual(self.get(STREAM, self.a)[:2], (200, b"video"))
         self.assertEqual(json.loads(self.get("/api/panels", self.a)[1]), {"panels": []})
         self.assertEqual([s["file"] for s in json.loads(self.get("/api/shots", self.a)[1])["shots"]], [SHOT])
+
+    def test_video_keeps_the_checked_key_for_the_fixed_route_until_exit(self):
+        original = server.fixed_to_headset
+        paths = []
+
+        def switch_after_selection(meant):
+            fixed = original(meant)
+            self.assertEqual(self.switch(self.b)[0], 200)
+            return fixed
+
+        def stream(command, **kwargs):
+            self.assertEqual(command[-2], "frame")
+            key = Path(next(arg.split("=", 1)[1].strip('"') for arg in command if arg.startswith("UserKnownHostsFile=")))
+            paths.append(key)
+            self.assertNotEqual(key, server.frame_devices.known_hosts(self.a))
+            self.assertIn(b"QUFBQQ==", key.read_bytes())
+            return Video(io.BytesIO(b"video"))
+
+        with mock.patch.object(server, "fixed_to_headset", switch_after_selection), \
+                mock.patch.object(server.subprocess, "Popen", stream):
+            self.assertEqual(self.get(STREAM, self.a)[:2], (200, b"video"))
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
 
     def test_after_another_window_switches_nothing_is_read(self):
         self.assertEqual(self.switch(self.b)[0], 200)

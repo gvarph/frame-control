@@ -238,6 +238,25 @@ test('an answer that arrives after newer news changes nothing', async () => {
   assert.equal(nameless.c.window.connDevice, 'A');
 });
 
+for (const initialFirst of [true, false]) test(`startup and connection fallback keep the newer answer (initial first: ${initialFirst})`, async () => {
+  let answer;
+  const p = page({ answer: () => new Promise(done => { answer = done; }) });
+  p.begin();
+  await tick();
+  const older = { ...state('A'), version: 7, now: 100 };
+  const newer = { ...state('B'), version: 8, now: 101 };
+  if (!initialFirst) p.c.connUI.onConnection(older);
+  answer(newer);
+  await tick();
+  if (initialFirst) p.c.connUI.onConnection(older);
+  await p.c.api('/api/status');
+  assert.equal(p.c.window.connDevice, 'B');
+  assert.equal(p.sent.at(-1)[2], 'B');
+  // Restarting the local server resets the version counter.
+  p.c.connUI.onConnection({ ...state('C'), version: 1, now: 102 });
+  assert.equal(p.c.window.connDevice, 'C');
+});
+
 test('no shortcut works while the page waits, except in a dialog that is already open', () => {
   const p = page(), press = (type, dialog) => {
     let stopped = false;
@@ -532,6 +551,9 @@ test('already loaded media and panel names are cleared as soon as the headset is
   assert.match(p.els.panelList.innerHTML, /Waiting for Frame B/);
 });
 
+const privacyState = { usage: false, compat: false, diagnostics: false, noticeShown: true, sent: [],
+  id: 'user', problem: null, blocked: null, queued: 0, undeleted: false };
+
 function privacyPage() {
   const p = page();
   p.on('A');
@@ -546,14 +568,14 @@ test('a delayed privacy read cannot undo a saved diagnostics choice after a swit
   const p = privacyPage();
   let release;
   const fetch = p.c.fetch;
-  p.c.fetch = async (path, opts) => path !== '/api/telemetry' ? fetch(path, opts) : ({ ok: true, json: async () => opts.body ? { diagnostics: true, sent: [], id: 'user' }
+  p.c.fetch = async (path, opts) => path !== '/api/telemetry' ? fetch(path, opts) : ({ ok: true, json: async () => opts.body ? { ...privacyState, diagnostics: true }
     : new Promise(done => { release = done; }) });
   const loading = p.c.loadTelemetry();
   await tick();
   p.on('B');
   await p.c.setTelemetry({ diagnostics: true });
   assert.equal(p.els.tDiag.checked, true);
-  release({ diagnostics: false, sent: [], id: 'user' });
+  release(privacyState);
   await loading;
   assert.equal(p.els.tDiag.checked, true);
 });
@@ -586,7 +608,7 @@ test('a later opt-out commits after an earlier opt-in even across a switch', asy
     writes.push(change.diagnostics);
     if (change.diagnostics) await delayed;
     saved = change.diagnostics;
-    return { diagnostics: saved, sent: [], id: 'user' };
+    return { ...privacyState, diagnostics: saved };
   };
   const enable = p.c.setTelemetry({ diagnostics: true });
   await tick();
@@ -598,6 +620,46 @@ test('a later opt-out commits after an earlier opt-in even across a switch', asy
   assert.deepEqual(writes, [true, false]);
   assert.equal(saved, false);
   assert.equal(p.els.tDiag.checked, false);
+});
+
+test('a queued privacy change with a lost reply stays unconfirmed across switches until read back', async () => {
+  const p = privacyPage(), requests = [], messages = [];
+  const { $, document } = p.c;
+  const focused = $('tDiag');
+  const again = $('tAgain');
+  focused.focus = () => { if (!focused.disabled) document.activeElement = focused; };
+  again.focus = () => { if (!again.hidden) document.activeElement = again; };
+  focused.focus();
+  p.c.toast = (message, error) => messages.push({ message, error });
+  const fetch = p.c.fetch;
+  p.c.fetch = (path, opts) => path !== '/api/telemetry' ? fetch(path, opts)
+    : new Promise(resolve => requests.push({ body: opts.body && JSON.parse(opts.body), resolve }));
+  const enable = p.c.setTelemetry({ diagnostics: true });
+  document.activeElement = document.body;
+  p.on('B');
+  const disable = p.c.setTelemetry({ diagnostics: false });
+  const drained = p.c.window.waitForPrivacySaves();
+  assert.equal(requests.length, 1);
+  requests[0].resolve(Response.json({ ...privacyState, diagnostics: true }));
+  await tick();
+  assert.equal(await enable, false);
+  assert.ok(focused.disabled && !$('privacyPending').hidden);
+  assert.equal(requests.length, 2);
+  requests[1].resolve(new Response('{"diagnostics":'));
+  assert.equal(await disable, false);
+  await drained;
+  assert.ok($('privacyPending').hidden && focused.indeterminate && focused.disabled);
+  assert.equal(document.activeElement, again);
+  assert.ok(messages.length && messages.every(m => m.error));
+  p.on('A');
+  requests[2].resolve(new Response('{}', { status: 503 }));
+  await tick();
+  assert.ok(focused.indeterminate && !$('tAgain').hidden);
+  const check = $('tAgain').onclick();
+  requests[3].resolve(Response.json(privacyState));
+  await check;
+  assert.ok(!focused.indeterminate && !focused.disabled && !focused.checked);
+  assert.deepEqual(requests.map(r => r.body), [{ diagnostics: true }, { diagnostics: false }, undefined, undefined]);
 });
 
 const address = email => ({ email, updates: !!email, followup: false });
@@ -654,7 +716,7 @@ test('a report refreshes clean contact fields and keeps edits made during a save
 
 test('reload warns until both queued removal and opt-out have settled', async () => {
   const p = privacyPage(), waiting = [];
-  p.c.api = (path, body) => new Promise(resolve => waiting.push(() => resolve({ sent: [], id: 'user', ...body })));
+  p.c.api = (path, body) => new Promise(resolve => waiting.push(() => resolve(path === '/api/telemetry' ? { ...privacyState, ...body } : body)));
   const pending = () => {
     let blocked = false;
     p.keys.beforeunload?.[0]({ preventDefault() { blocked = true; } });
@@ -730,7 +792,7 @@ test('desktop restart drains both privacy queues including changes made during t
   const p = privacyPage(), replies = [], sent = [];
   p.c.api = (path, body) => new Promise(resolve => {
     sent.push(body.email ?? body.diagnostics);
-    replies.push(() => resolve({ sent: [], id: 'user', ...body }));
+    replies.push(() => resolve(path === '/api/telemetry' ? { ...privacyState, ...body } : body));
   });
   p.c.setTelemetry({ diagnostics: true });
   p.c.saveContact(address('first@example.org'));

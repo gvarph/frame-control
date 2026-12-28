@@ -665,8 +665,12 @@ SHOT_ROOT = ".local/share/Steam/userdata"
 SHOT_ID = re.compile(r"(\d{1,12})/(\d{1,20})/(\d{14}_\d{1,4}\.(?:jpg|png))", re.ASCII)
 SHOTS_DIR = Path.home() / "Pictures" / "SteamFrame"
 _shots_copy_lock = threading.Lock()
+# At depth two, descend only into each account's 760 folder. Otherwise every
+# poll walks unrelated game saves and recording chunks too.
 LIST_SHOTS = f"""cd ~/{SHOT_ROOT} 2>/dev/null || exit 0
-find . -mindepth 6 -maxdepth 6 -path './*/760/remote/*/screenshots/*' -type f \\
+find . -mindepth 2 -maxdepth 6 \\
+  -type d ! -name 760 ! -path './*/760/*' -prune -o \\
+  -path './*/760/remote/*/screenshots/*' -type f \\
   \\( -name '*.jpg' -o -name '*.png' \\) -printf '%P\\t%s\\t%T@\\n'"""
 
 
@@ -832,13 +836,13 @@ def stream_command(query):
 
 def _record_channel(command, stderr):
     ensure_master()
-    proc = subprocess.Popen([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+    proc = server_ssh.open_channel([*SSH, FRAME, command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
     _live_tunnels.add(proc)  # killed if the server stops: the Frame then finishes the file
     return proc
 
 
 recorder = frame_clips.Recorder(_record_channel, lambda cmd, timeout: ssh(cmd, timeout=timeout), fetch_file,
-                                lambda fn: busy_thread(fn).start(), release=lambda proc: _live_tunnels.discard(proc))
+                                lambda fn: busy_thread(fn).start(), release=server_ssh.release_channel)
 
 
 def _headset_record_run(command, timeout):
@@ -1033,9 +1037,10 @@ def auto_sync(body):
     if action == "settings":
         return autosync.update({k: body[k] for k in ("screenshots", "clips") if isinstance(body.get(k), bool)})
     if action == "now":
-        if not _sync_device():
+        device = _sync_device()
+        if not device:
             raise Failure("Connect a headset first", 409)
-        return dict(autosync.copy_all(), message="Copying everything that isn't on this computer yet…")
+        return dict(autosync.copy_all(device), message="Copying everything that isn't on this computer yet…")
     if action == "resume":
         return dict(autosync.resume(), message="Copying again")
     raise Failure("action must be settings, now or resume", 400)
@@ -1375,17 +1380,17 @@ def open_thing(body):
         raise Failure("No headset address to use: add one on the Devices tab", 400)
     try:
         if what == "terminal":
-            return {"message": f"Opened an SSH session in {terminal(['ssh', *opts, alias])}"}
+            return {"message": f"Opened an SSH session in {server_ssh.open_session(['ssh', *opts, alias])}"}
         if what in ("reboot", "poweroff", "suspend"):
             # logind answers "challenge" over SSH, so sudo (and the password) is needed.
-            where = terminal(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
+            where = server_ssh.open_session(["ssh", "-t", *opts, alias, "sudo", "systemctl", what])
             return {"message": f"Confirm with the Developer Mode password in {where} to {what}"}
         if what == "steamlink":
             return {"message": frame_host.open_steam_link()}
         if what == "rdp":
             return {"message": frame_host.open_rdp(alias, host)}
         if what == "sftp":
-            return {"message": f"Opened an SFTP session in {terminal(['sftp', *opts, alias])}"}
+            return {"message": f"Opened an SFTP session in {server_ssh.open_session(['sftp', *opts, alias])}"}
         if what == "shots":
             SHOTS_DIR.mkdir(parents=True, exist_ok=True)
             frame_host.open_path(SHOTS_DIR)
@@ -1397,10 +1402,15 @@ def open_thing(body):
         if what == "shot":
             saved = shot_local_path(body.get("id"))
             if not saved.exists():
-                raise Failure("That screenshot isn't saved on this computer yet", 404)
+                raise Failure("That screenshot isn't on this computer. Save it again, then try Open.", 404)
             frame_host.reveal_path(saved)
             return {"message": f"Showed {saved.name} in {frame_host.FILE_MANAGER}"}
-    except (frame_host.Unreachable, frame_host.MissingRdpClient) as e:
+    except FileNotFoundError:
+        if what not in ("shots", "videos", "shot"):
+            raise
+        folder = frame_clips.VIDEOS_DIR if what == "videos" else SHOTS_DIR
+        raise Failure(f"Can't find the capture folder. Check that {folder} is available, then try again.", 404) from None
+    except (frame_host.Unreachable, frame_host.MissingTool) as e:
         raise Failure(str(e), 400)  # a prerequisite to fix, not an unexpected failure
     except frame_host.HostError as e:
         raise Failure(str(e), 500)
@@ -1481,9 +1491,9 @@ def _active_device_id():
 def imported_list(query=""):
     refresh = parse_qs(query).get("refresh") == ["1"]
     dev_id = _active_device_id()
-    if refresh or frame_existing.needs_headset_lookup(device_id=dev_id):
-        ensure_master()
     try:
+        if refresh or frame_existing.needs_headset_lookup(device_id=dev_id):
+            ensure_master()
         return frame_existing.list_imported(device_id=dev_id, force_probe=refresh)
     except frame_existing.ConflictError as e:
         raise Failure(str(e), 409) from e
@@ -1889,6 +1899,8 @@ def titles(body):
         path = str(body.get("path") or "")
         if "\x00" in path or not os.path.isabs(path) or not os.path.exists(path):
             raise Failure("inspect needs the absolute path of a .zip, folder or program", 400)
+        if "selection" in body:
+            _validate_local_file(body, allow_title=True)
         return stage_title(path, name=body.get("name") or None)
     if action in ("install", "discard"):
         token = str(body.get("token") or "")
@@ -2354,7 +2366,8 @@ def _tmp_places():
     """Where each kind of staging folder goes, and its name before the server's PID."""
     tmp = Path(tempfile.gettempdir())
     return [(tmp, WEB_TMP_PREFIX), (tmp, ANDROID_BACKUP_TMP), (tmp, frame_titles.TMP_PREFIX), (tmp, frame_android.TMP_PREFIX),
-            (tmp, frame_agent.TMP_PREFIX), (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
+            (tmp, frame_agent.TMP_PREFIX), (tmp, frame_link.SSH_TMP_PREFIX),
+            (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
             (frame_host.cache_dir(), server_ssh.LOCAL_BIN_PREFIX)]
 
 
@@ -2711,12 +2724,37 @@ def steam_pipewire_action(body):
 
 # ---- Mac in the headset (frame_macview.py), PC in the headset (frame_pcview.py) ----
 
+def _open_view_tunnel(command, **kwargs):
+    """A tunnel may outlive its viewer or be replaced while it is still closing."""
+    try:
+        proc = server_ssh.open_channel(command, **kwargs)
+    except (Failure, OSError) as exc:
+        raise frame_macview.MacViewError(str(exc)) from exc
+
+    def reap():
+        try:
+            proc.wait()
+        finally:
+            server_ssh.release_channel(proc)
+
+    _live_tunnels.add(proc)
+    try:
+        threading.Thread(target=reap, daemon=True).start()
+    except (OSError, RuntimeError) as exc:
+        try:
+            proc.kill()
+        finally:
+            reap()
+        raise frame_macview.MacViewError(str(exc)) from exc
+    return proc
+
+
 # The tunnel gets its own connection: the shared master's options would win
 # over anything added after them.
 macview = frame_pcview.host_view(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"],
                                 lambda remote, stdin=None, timeout=30: ssh(remote, stdin=stdin.encode("utf-8") if stdin is not None else None,
                                                                            timeout=timeout, text=False).decode("utf-8", errors="replace"),
-                                FRAME, track=_live_tunnels.add)
+                                FRAME, track=_live_tunnels.add, open_tunnel=_open_view_tunnel)
 
 
 def macview_state(query=None):
@@ -2934,11 +2972,22 @@ def power_action(body):
     if action != 'start':
         raise Failure('Unknown observation action', 400)
     with _route_lock:
-        headset = {'alias': FRAME, 'deviceId': LINK.active_device()['id'] if LINK else None}
-        try:
-            return _power.start(body.get('preset'), tuple([*SSH, FRAME]), headset)
-        except ValueError as exc:
-            raise Failure(str(exc), 409) from exc
+        link, route = LINK, [*SSH, FRAME]
+    headset = {'alias': route[-1], 'deviceId': link.active_device()['id'] if link else None}
+    # The worker owns the checked key once started. Never wait for the key writer
+    # under the route lock, and don't miss a switch while preparing the observation.
+    with contextlib.ExitStack() as pending:
+        lifetime = pending.enter_context(contextlib.ExitStack())
+        command = server_ssh._checked_command(route, lifetime)
+        with _route_lock:
+            if link is not LINK or route != [*SSH, FRAME]:
+                raise Failure('The headset changed. Start the observation again.', 409)
+            try:
+                state = _power.start(body.get('preset'), command, headset, release=lifetime.close)
+            except ValueError as exc:
+                raise Failure(str(exc), 409) from exc
+            pending.pop_all()
+            return state
 
 
 POST = {
@@ -3414,6 +3463,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path == "/api/input":
                         result = pad_status(result)
                 self.send_json(result)
+            elif path == "/api/job/transfers":
+                self.send_json(server_ssh.active_transfers())
             elif path == "/api/job":
                 self.send_json(job_status(url.query))
             elif path == "/api/queue":
@@ -3593,6 +3644,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error_json(str(e), e.status, e.apk, e.extra)
         except (ValueError, TypeError) as e:
             self.send_json({"error": f"bad request: {e}"}, 400)
+        except frame_host.CantReplace as e:  # a file on this computer, which the message names
+            self.send_error_json(str(e), 409)
         except frame_android.FrameError as e:
             frame_telemetry.diagnostic(f"POST {path} {action_of(body)}", e)
             self.send_error_json(str(e), 502)
@@ -3629,14 +3682,15 @@ class Handler(BaseHTTPRequestHandler):
         the headset the page is showing. The stream stays on that one, and neither starting nor
         watching it holds up a switch (fixed_to_headset)."""
         global _stream_proc
+        generation = LINK.gen if LINK else None
         remote = stream_command(query)
         _, fixed = fixed_to_headset(meant)
         # stderr goes to a file: nothing reads it while streaming, and a full
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
         errors = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen([*fixed["route"], remote], stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=errors)
+            proc = server_ssh.open_channel([*fixed["route"], remote], stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE, stderr=errors)
         except BaseException:
             errors.close()
             raise
@@ -3655,6 +3709,11 @@ class Handler(BaseHTTPRequestHandler):
             # start still comes back as a JSON error.
             first = _next_chunk(chunks, 20)
             if not first:
+                if LINK and LINK.gen != generation:
+                    raise Failure("The headset connection changed. Start video again.", 409)
+                with _stream_lock:
+                    if _stream_proc is not proc:
+                        raise Failure("Video started in another view. Start it again to watch here.", 409)
                 try:
                     proc.kill()
                 except OSError:
@@ -3665,7 +3724,11 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 errors.seek(0)
                 err = strip_ansi(errors.read().decode(errors="replace")).strip()
-                raise Failure(err or "The Frame sent no video for 20 s")
+                if err:
+                    raise Failure(err)
+                if first is None:
+                    raise Failure("The Frame sent no video for 20 s")
+                raise Failure("The stream ended before video arrived. Try again.")
             chunk = first
             try:
                 self.send_response(200)
@@ -3708,7 +3771,7 @@ class Handler(BaseHTTPRequestHandler):
                         f.close()
                     except OSError:
                         pass
-            _live_tunnels.discard(proc)
+            server_ssh.release_channel(proc)
 
     def upload(self):
         """Raw file body. X-Filename names it; X-Mode is 'push', 'push-replace', 'apk' (install), 'apkinfo' (read only)
@@ -3826,6 +3889,40 @@ class LoopbackServer(ThreadingHTTPServer):
 _ONE_SERVER = None
 
 
+def trim_desktop_log():
+    """Keep recent diagnostics on restart, after taking the server lock and before starting workers."""
+    path = os.environ.get("FRAME_CONTROL_LOG")
+    if os.environ.get("FRAME_CONTROL_APP") != "1" or not path or os.path.basename(path) != "server.log":
+        return
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size <= 1024 * 1024:
+            return
+        # Only the file the desktop app handed us for both output streams. Keep its
+        # inode so those inherited descriptors and Show Server Log stay together.
+        if not all(os.path.samestat(info, os.fstat(fd)) for fd in (1, 2)):
+            return
+        keep = 256 * 1024  # reports read the last 64 KiB
+        with open(path, "r+b", buffering=0) as log:
+            current = os.fstat(log.fileno())
+            if not os.path.samestat(info, current) or current.st_nlink != 1 or current.st_size != info.st_size:
+                return
+            log.seek(-keep, os.SEEK_END)
+            tail = log.read(keep)
+            if len(tail) != keep or log.seek(0, os.SEEK_END) != info.st_size:
+                return
+            log.seek(0)
+            if log.write(tail) != keep:
+                return
+            if os.fstat(log.fileno()).st_size != info.st_size:
+                return  # another writer appended meanwhile
+            log.truncate(keep)
+            for fd in (1, 2):
+                os.lseek(fd, 0, os.SEEK_END)
+    except (OSError, ValueError):
+        pass  # log maintenance must never prevent startup
+
+
 def one_server():
     """Only one Frame Control server per user: two would each connect, reconnect and
     edit the headsets on their own, and could move each other's installs to another
@@ -3853,6 +3950,7 @@ def main():
         # Refuse before starting daemon workers: the losing process exits through
         # Python teardown, which can race TLS work and crash instead of exit 1.
         _ONE_SERVER = one_server()
+        trim_desktop_log()
     httpd = LoopbackServer(("127.0.0.1", args.port), Handler)
     sweep_tmp()
     if os.environ.get('FRAME_COMPAT_SEARCH_REPORTS') != '0':

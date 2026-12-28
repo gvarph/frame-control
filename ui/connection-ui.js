@@ -165,7 +165,7 @@
     const cd = { editing: null, editDev: null, session: 0, sig: "", phase: null };
     let devicesSeq = 0;
 
-    let refreshing = null, pollTimer = null;
+    let refreshing = null, pollTimer = null, statusGeneration = 0;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
     let comfortRevision = 0, comfortChanging = 0, comfortEpoch = 0;
     let comfortGeneration = null;
@@ -321,9 +321,14 @@
       invalidateStatus();
     }
 
+    function statusGuard() {
+      const device = shared.devGen, connection = statusGeneration;
+      return () => device === shared.devGen && connection === statusGeneration;
+    }
+
     function refresh() {
       if (refreshing) return refreshing;
-      const generation = shared.devGen;
+      const current = statusGuard();
       const route = link.s;
       const setup = win.frameSetupWizard?.state;
       const verify = setup?.open && setup.connection?.generation != null && route?.phase === 'connected';
@@ -334,7 +339,7 @@
           const result = verify
             ? await api("/api/status", undefined, route.device.id, route.status_id)
             : await api("/api/status");
-          if (generation !== shared.devGen) return;
+          if (!current()) return;
           if (verify && (!route.status_id || result?.status_id !== route.status_id ||
               link.s?.status_id !== route.status_id || !result.sample)) {
             win.frameSetupWizard?.connectionChanged(route, null);
@@ -353,7 +358,8 @@
           }
           syncComfortPolling(shared.state);
         } catch (e) {
-          if (generation !== shared.devGen || e.stale) return;
+          if (!current() || e.stale) return;
+          if (e.offline) setOnline(false, e.message);
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
@@ -363,7 +369,7 @@
           if (!e.offline) { setConn(false, "Error"); log("Status failed: " + e.message, "e"); }
           if (!shared.state) ["games", "flatpaks"].forEach(id => { if ($(id)) failed($(id), e); });
         } finally {
-          if (generation === shared.devGen) finishRefresh();
+          if (current()) finishRefresh();
         }
       })();
       return refreshing;
@@ -1075,15 +1081,23 @@
       $("connRetry").textContent = left != null ? `Trying again in ${left} s` : s.finished && s.phase === "connected" ? `Connected ${ago(s.finished)}` : "";
     }
 
-    function onConnection(s) {
+    function onConnection(s, initial = false) {
       const prev = link.s;
+      // The startup read can overlap both the event stream and its fallback.
+      // A restarted server can have a smaller version but a later sample time.
+      if (prev?.device?.id && !s.local) {
+        if (!s.device?.id || (s.version < prev.version && s.now <= prev.now)) return;
+        if (initial && !(s.version > prev.version && s.now >= prev.now)) return;
+      }
       link.s = s; link.live = !s.local; link.lastData = Date.now();
       link.offset = Date.now() / 1000 - s.now;
       if (!link.live) return;
       const devId = s.device && s.device.id;
       const routeChanged = prev && s.route_generation !== prev.route_generation;
       const newAttempt = win.frameSetupWizard?.state?.open && (s.attempt !== prev?.attempt || s.status_id !== prev?.status_id);
-      const changed = routeChanged || newAttempt || s.phase !== link.phase || devId !== link.device;
+      // A restarted server can reconnect on the same attempt number between updates.
+      const reconnected = s.phase === "connected" && s.status_id && s.status_id !== prev?.status_id;
+      const changed = routeChanged || newAttempt || reconnected || s.phase !== link.phase || devId !== link.device;
       win.connDevice = devId || null;
       win.connName = s.device ? s.device.name : null;
       if (link.device !== null && devId !== link.device) {
@@ -1097,6 +1111,7 @@
         if (hooks.padReset) hooks.padReset();
         clearTimer(shared.volTimer); shared.volTimer = null;
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
+        hooks.parkReport?.();
         dropLists(s.device.name);
         ["titleDlg", "apkAltDlg", "pwDlg", "repDlg"].forEach(id => { if ($(id) && $(id).open) $(id).close(); });
         const wi = hooks.getWi ? hooks.getWi() : null;
@@ -1112,6 +1127,12 @@
         if (routeChanged) closeTrust();
         invalidateStatus();
       }
+      // Retire only status work on a reconnect. Other reads and drafts still belong to this headset.
+      const disconnected = prev?.phase === "connected" && prev.status_id && s.phase !== "connected";
+      if (disconnected || (prev && reconnected)) {
+        statusGeneration++;
+        if (refreshing) finishRefresh();
+      }
       // After the other headset's status is cleared: the dialog's offer reads it.
       renderPill(); renderConnDlg();
       win.frameSetupWizard?.connectionChanged(s);
@@ -1120,12 +1141,12 @@
           log(`Connected to ${s.device.name} via ${viaText(s.via)} on ${netLabel(s)}`, "ok");
           if ($("offline")) $("offline").hidden = true;
           const reload = link.reload;
-          link.reload = false;
           if (link.readTool && hooks.readHeadsetTool) hooks.readHeadsetTool(workspace.tool);
           link.readTool = false;
-          const generation = shared.devGen;
+          const current = statusGuard();
           refresh().then(() => {
-            if (generation !== shared.devGen) return;
+            if (!current()) return;
+            link.reload = false;
             if (reload) reloadAll();
             checkContactPrompt();
           });
@@ -1258,13 +1279,16 @@
       const focusedAction = focus?.dataset.devDetails ? "data-dev-details" : "data-use";
       if ($("devCount")) $("devCount").textContent = dv.list.length;
       if ($("devList")) {
-        $("devList").innerHTML = dv.list.map(d => {
+        const problem = dv.data.problem;
+        $("devList").innerHTML = (problem ? `<div class="sub" role="alert">${problem === "it's damaged" ? "The file with your headsets is damaged. A copy of it is kept when a new one is saved."
+          : `Frame Control can't read the file with your headsets (${esc(problem)}). Nothing is changed in it until it can.`}</div>`
+          : dv.data.damagedCopy ? `<div class="sub" role="status">The file with your headsets was damaged. A copy of it is kept: ${esc(dv.data.damagedCopy)}</div>` : "") + (dv.list.map(d => {
           const [dot, text, full] = deviceStatus(d);
           return `<div class="item dev-item${d.id === dv.sel ? " sel" : ""}" data-dev="${esc(d.id)}">
             <button class="dev-details grow" data-dev-details="${esc(d.id)}" aria-pressed="${d.id === dv.sel}" aria-label="Details for ${esc(d.name)}"><span class="dot ${dot}"></span><span><span class="t">${esc(d.name)} ${d.active ? '<span class="tag">In use</span>' : ''}</span>
             <span class="s"${full ? ` title="${esc(full)}"` : ''}>${esc(text)}</span></span></button>
             ${d.active ? "" : `<button class="small" data-use="${esc(d.id)}">Use this headset</button>`}</div>`;
-        }).join("") || `<div class="sub">No headsets yet. Add one to get started.</div>`;
+        }).join("") || `<div class="sub">No headsets yet. Add one to get started.</div>`);
         $("devList").querySelectorAll("[data-dev]").forEach(el => el.onclick = e => {
           if (e.target.closest("[data-use]")) return useDevice(e.target.closest("[data-use]").dataset.use);
           if (e.target.closest("[data-dev-details]")) {

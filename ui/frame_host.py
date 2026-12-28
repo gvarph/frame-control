@@ -8,6 +8,7 @@ CLI (used by the Electron app, so terminal handling lives in one place):
 import base64
 import hashlib
 import io
+import json
 import os
 import re
 import shlex
@@ -17,6 +18,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 MAC = sys.platform == "darwin"
@@ -92,7 +94,11 @@ class Unreachable(HostError):
     """The Frame, or a service on it, didn't answer: the person's to sort out, not a fault here."""
 
 
-class MissingRdpClient(HostError):
+class MissingTool(HostError):
+    """An app or system tool the person can install or restore."""
+
+
+class MissingRdpClient(MissingTool):
     """Remote desktop needs a client installed on this computer."""
 
 
@@ -143,6 +149,98 @@ def data_dir(*parts):
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "frame-control"
     return base.joinpath(*parts)
+
+
+class CantReplace(HostError):
+    """A file of the app's own mustn't be written over: nobody knows what it said, and it can't be kept."""
+
+
+DAMAGED = "it's damaged"
+
+
+def load_saved(path, valid=lambda data: isinstance(data, dict)):
+    """What a JSON file of the app's own says. -> (data, problem). (None, None): there isn't one yet, so the defaults
+    count. With a problem (DAMAGED, or why it can't be read) nobody knows what it said, which isn't the same."""
+    for wait in (0.05, 0.1, 0.2, None) if WINDOWS else (None,):  # there, a file that's being replaced can't be read for a moment
+        try:
+            raw = Path(path).read_bytes()
+            break
+        except FileNotFoundError:
+            return None, "it's a link to a file that isn't there" if os.path.lexists(path) else None
+        except OSError as e:
+            if wait is None or not isinstance(e, PermissionError):
+                return None, e.strerror or str(e)
+            time.sleep(wait)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, DAMAGED
+    return (data, None) if _depth(data) < 100 and valid(data) else (None, DAMAGED)
+
+
+def _depth(data):
+    """How deep lists and objects are nested, without recursion. No version writes more than a few levels, and code that
+    walks through them couldn't take hundreds."""
+    depth, level = 0, [data]
+    while level and depth < 100:
+        level = [v for x in level if isinstance(x, (dict, list)) for v in (x.values() if isinstance(x, dict) else x)]
+        depth += 1
+    return depth
+
+
+def loses(before, after):
+    """Whether something of `before` is missing or different in `after`: what an app that doesn't know it would drop. What
+    was added, or stands for nothing (None, False, "", an empty list), doesn't count."""
+    if not before:
+        return False
+    if isinstance(before, dict):
+        return not isinstance(after, dict) or any(v and (k not in after or loses(v, after[k])) for k, v in before.items())
+    if isinstance(before, list):
+        return not isinstance(after, list) or len(before) != len(after) or any(map(loses, before, after))
+    return before != after
+
+
+def damaged_copies(path):
+    """The copies that before_saving() has kept."""
+    path = Path(path)
+    return [p for p in path.parent.glob("*.damaged-*") if p.name.startswith(f"{path.name}.damaged-")]
+
+
+def before_saving(path, problem):
+    """Before a change is written over a file that load_saved() had a problem with. Of a damaged one, a copy is kept
+    beside it. One that can't be read stays as it is: raises CantReplace, as if there can't be a copy.
+    -> the copy, or None."""
+    if not problem:
+        return None
+    path = Path(path)
+    if problem != DAMAGED:
+        raise CantReplace(f"{path} can't be read, so nothing was changed in it ({problem})")
+    try:
+        raw = path.read_bytes()
+        for copy in damaged_copies(path):
+            try:
+                if copy.read_bytes() == raw:
+                    return copy
+            except OSError:
+                pass  # so there will be one that can be read
+        name = f"{path.name}.damaged-{time.strftime('%Y%m%d-%H%M%S')}"
+        for n in range(1, 1000):
+            copy = path.with_name(name if n == 1 else f"{name}-{n}")
+            try:
+                f = os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb")
+            except FileExistsError:
+                continue
+            try:
+                with f:
+                    f.write(raw)
+                shutil.copymode(path, copy)
+                return copy
+            except BaseException:
+                copy.unlink()
+                raise
+        raise OSError("too many copies already")
+    except OSError as e:
+        raise CantReplace(f"{path} is damaged and couldn't be copied, so nothing was changed in it ({e.strerror or e})") from e
 
 
 def cache_dir(*parts):
@@ -243,13 +341,17 @@ def open_path(path):
     """Show a folder or file in the file manager."""
     path = str(path)
     if WINDOWS:
-        os.startfile(path)  # noqa: pylint only on Windows
+        try:
+            os.startfile(path)  # noqa: pylint only on Windows
+        except FileNotFoundError:
+            if path.startswith(("https://", "http://")):
+                raise MissingTool("Windows couldn't find a browser. Set a default browser in Settings.") from None
+            raise MissingTool(f"Windows couldn't open {path}. Check the folder in File Explorer and try again.") from None
         return
     opener = "open" if MAC else which("xdg-open")
     if not opener:
-        raise HostError("xdg-open isn't installed, so the folder can't be opened")
-    subprocess.Popen([opener, path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+        raise MissingTool("Can't find xdg-open. Install xdg-utils and try again.")
+    _spawn([opener, path])
 
 
 def reveal_path(path):
@@ -264,16 +366,26 @@ def reveal_path(path):
         cmd = f'explorer /select,"{raw}"'  # as one string: Explorer wants the quotes after the comma
     else:
         return open_path(path.parent)
-    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+    _spawn(cmd)
 
 
 open_url = open_path  # the same openers hand URLs to the default browser
 
 
 def _spawn(argv):
-    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, **DETACHED)
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, **DETACHED)
+    except FileNotFoundError:
+        # Windows often omits the filename. Explorer alone takes a single command line.
+        tool = "explorer.exe" if isinstance(argv, str) else Path(argv[0]).name
+        if tool == "mstsc.exe":
+            raise MissingTool("Can't find Remote Desktop Connection (mstsc.exe). Reinstall it in Windows.") from None
+        if tool == "explorer.exe":
+            raise MissingTool("Can't find File Explorer (explorer.exe). Check your Windows installation.") from None
+        if tool == "open":
+            raise MissingTool("Can't find the macOS open command. Check that /usr/bin is on your PATH.") from None
+        raise MissingTool(f"Can't find {tool}. Reinstall it and try again.") from None
 
 
 def open_terminal(argv, title="Frame Control"):
@@ -292,6 +404,8 @@ def open_terminal(argv, title="Frame Control"):
             r = subprocess.run(["osascript", "-e", 'tell application "Terminal"',
                                 "-e", f'do script "{command}"', "-e", "activate", "-e", "end tell"],
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+        except FileNotFoundError:
+            raise MissingTool("Can't find osascript to open Terminal. Check that /usr/bin is on your PATH.") from None
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HostError(f"Couldn't open Terminal: {exc}") from None
         if r.returncode != 0:
@@ -314,8 +428,13 @@ def open_terminal(argv, title="Frame Control"):
         if any(c in a for a in (*argv, title) for c in '"%\r\n\0'):
             raise HostError("Can't pass quotes or % to a Windows terminal")
         inner = " ".join(f'"{a}"' for a in argv)
-        subprocess.Popen(f'cmd.exe /c start "{title}" cmd.exe /k "{inner}"', **DETACHED)
+        try:
+            subprocess.Popen(f'cmd.exe /c start "{title}" cmd.exe /k "{inner}"', **DETACHED)
+        except FileNotFoundError:
+            raise MissingTool("Can't find Command Prompt (cmd.exe). Check your Windows installation.") from None
         return "a terminal window"
+    if not which("bash"):
+        raise MissingTool("Can't find bash. Install Bash to run commands in the terminal.")
     script = f'{shlex.join(argv)}; echo; read -r -p "Press Enter to close. " _'
     # flags=None: the terminal takes the whole command as one string after -e.
     for name, flags in (("x-terminal-emulator", ["-e"]), ("gnome-terminal", ["--"]), ("ptyxis", ["--"]),
@@ -332,7 +451,7 @@ def open_terminal(argv, title="Frame Control"):
         else:
             _spawn([exe, *flags, "bash", "-c", script])
         return name
-    raise HostError("No terminal program found (tried gnome-terminal, konsole, xterm and others)")
+    raise MissingTool("No terminal program found. Install a terminal such as Konsole or xterm.")
 
 
 def clipboard_text():
@@ -433,6 +552,8 @@ def ssh_hostname(alias):
     try:
         out = run_ssh(["ssh", "-G", alias], capture_output=True, stdin=subprocess.DEVNULL, text=True,
                       encoding="utf-8", errors="replace", timeout=10).stdout
+    except FileNotFoundError:
+        raise MissingTool("Can't find ssh to look up the headset. Install the OpenSSH client.") from None
     except (OSError, subprocess.TimeoutExpired):
         return alias
     for line in out.splitlines():
@@ -461,8 +582,9 @@ def open_steam_link():
                 _spawn([exe])
                 return "Opened Steam Link"
     else:
-        if which("steamlink"):
-            _spawn([which("steamlink")])
+        exe = which("steamlink")
+        if exe:
+            _spawn([exe])
             return "Opened Steam Link"
         if which("flatpak") and _probe_ok(["flatpak", "info", "com.valvesoftware.SteamLink"]):
             _spawn(["flatpak", "run", "com.valvesoftware.SteamLink"])
@@ -527,7 +649,11 @@ def open_rdp(alias, host=None):
         open_url("https://apps.apple.com/app/windows-app/id1295203466")
         return "Windows App isn't installed; opened its App Store page"
     if WINDOWS:
-        _spawn(["mstsc.exe", str(rdp_file(host))])
+        try:
+            connection = rdp_file(host)
+        except FileNotFoundError:
+            raise MissingTool("Can't save the Remote Desktop connection file. Check the app's cache folder.") from None
+        _spawn(["mstsc.exe", str(connection)])
         # Windows asks about the unsigned connection file first.
         return f"Opened Remote Desktop to {host}: choose Connect, {RDP_LOGIN}"
     if which("remmina"):
@@ -541,7 +667,23 @@ def open_rdp(alias, host=None):
     raise MissingRdpClient("No RDP client found: install Remmina or FreeRDP")
 
 
+def _session(path, program, *args):
+    """The terminal owns this single-use known_hosts file until its SSH client exits."""
+    pin = Path(path)
+    if (program not in ("ssh", "sftp") or pin.name != "known_hosts" or not pin.parent.name.startswith("frame-session-")
+            or not pin.is_file()):
+        sys.exit("This terminal session is unavailable. Open a new one from Frame Control.")
+    option = 'UserKnownHostsFile="%s"' % pin.as_posix().replace("%", "%%")
+    try:
+        return subprocess.call([program, "-o", option, *args])
+    finally:
+        pin.unlink(missing_ok=True)
+        pin.parent.rmdir()
+
+
 def main(argv):
+    if len(argv) >= 4 and argv[0] == "session":
+        sys.exit(_session(*argv[1:]))
     if len(argv) >= 3 and argv[0] == "terminal" and argv[1] == "--":
         try:
             print(f"Opened {open_terminal(argv[2:])}")
