@@ -5,7 +5,9 @@ record what they were asked to copy. No SSH, no headset.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import errno
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -172,6 +174,33 @@ class AutoSyncTest(unittest.TestCase):
                 self.assertEqual(self.frame.saved, [("frame-a", shots)])
                 self.assertEqual(self.frame.exported, [("frame-a", c) for c in clips])
 
+    def test_enabled_copy_needs_a_valid_start_date_at_load_and_refresh(self):
+        for kind in ("shots", "clips"):
+            for cutoff in (None, False, "", 0, -1, 10**400, "missing", "no dates"):
+                with self.subTest(kind=kind, cutoff=cutoff):
+                    path = self.dir / f"dates-{kind}.json"
+                    path.unlink(missing_ok=True)
+                    self.frame = FakeFrame()
+                    self.frame.shots = [shot(1, NOW - 10)]
+                    self.frame.clips = [clip(1, NOW - 10)]
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    settings = json.loads(path.read_bytes())
+                    if cutoff == "no dates":
+                        del settings["sinceByKind"], settings["since"]
+                    elif cutoff == "missing":
+                        del settings["sinceByKind"][kind]
+                    else:
+                        settings["sinceByKind"][kind] = cutoff
+                    damaged = json.dumps(settings).encode()
+                    path.write_bytes(damaged)
+                    for worker in (sync, self.make(path)):
+                        worker.tick()
+                        self.assertEqual(self.frame.calls, [])
+                        self.assertEqual(worker.state()["problem"], fa.frame_host.DAMAGED)
+                        self.assertFalse(worker.enabled())
+                        self.assertEqual(path.read_bytes(), damaged)
+
     def test_legacy_settings_keep_the_start_date_of_enabled_kinds(self):
         path = self.dir / "legacy.json"
         path.write_text(json.dumps({"screenshots": True, "clips": True, "since": NOW - 1000}))
@@ -246,6 +275,213 @@ class AutoSyncTest(unittest.TestCase):
         self.frame.shots[0]["saved"] = False
         self.sync.tick()
         self.assertEqual(self.frame.saved, [])
+
+    def test_saved_by_hand_survives_a_peer_check_and_restart_after_deletion(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            with self.subTest(kind=kind):
+                self.frame = FakeFrame()
+                path = self.dir / f"{kind}.json"
+                sync = self.make(path)
+                sync.update({key: True})
+                saved = item(1, NOW + 5, saved=True)
+                setattr(self.frame, kind, [saved])
+                peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                   lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 10)
+                sync.clock = lambda: NOW + 20
+                self._during_stage(sync, peer.tick, sync.tick)
+                self.assertEqual(sync.state()["checked"], NOW + 10)
+                saved["saved"] = False  # deleted here after the check
+                fresh = self.make(path)
+                fresh.tick()
+                self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                self.assertFalse(saved["saved"])
+                self.assertEqual(fresh._synced("frame-a", kind), {saved["id"]})
+                self.assertEqual(fresh._synced("frame-b", kind), set())
+
+    def test_peer_check_during_listing_keeps_hand_saves_and_uses_current_history(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for history in (False, True):
+                with self.subTest(kind=kind, history=history):
+                    self.frame = FakeFrame()
+                    path = self.dir / f"{kind}-{history}.json"
+                    sync = self.make(path)
+                    sync.update({key: True})
+                    peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                       lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 10)
+                    saved, elsewhere, new = [item(i, NOW + i) for i in (1, 2, 3)]
+                    saved["saved"] = True
+                    setattr(self.frame, kind, [saved, elsewhere, new] if history else [saved])
+                    original = getattr(sync, "list_" + kind)
+
+                    def listing(device):
+                        result = original(device)
+                        peer.tick()
+                        if history:
+                            peer._mark(device, kind, [elsewhere["id"]])
+                            peer._mark("frame-b", kind, [new["id"]])
+                        return result
+
+                    sync.clock = lambda: NOW + 20
+                    with mock.patch.object(sync, "list_" + kind, listing):
+                        sync.tick()
+                    self.assertEqual(new["saved"], history)
+                    self.assertFalse(elsewhere["saved"])
+                    saved["saved"] = new["saved"] = False  # delete local copies and restart
+                    fresh = self.make(path)
+                    fresh.clock = lambda: NOW + 80
+                    fresh.tick()
+                    self.assertFalse(any(i["saved"] for i in (saved, elsewhere, new)))
+                    self.assertEqual(len(self.frame.saved) + len(self.frame.exported), int(history))
+                    self.assertEqual(fresh._synced("frame-b", kind), {new["id"]} if history else set())
+
+    def test_other_switch_during_listing_keeps_hand_saves_but_stops_transfers(self):
+        for kind, key, other, item in (("shots", "screenshots", "clips", shot),
+                                       ("clips", "clips", "screenshots", clip)):
+            for change in ("enable", "disable", "restart"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True, other: change != "enable"})
+                    peer = self.make(sync.path)
+                    peer.clock = lambda: NOW + 10
+                    sync.clock = lambda: NOW + 20
+                    saved, pending = item(1, NOW + 5, saved=True), item(2, NOW + 6)
+                    latest = {}
+
+                    def listing(device):
+                        if change != "enable":
+                            peer.update({other: False})
+                        if change != "disable":
+                            peer.update({other: True})
+                        peer._mark(device, kind, ["from peer"])
+                        peer._mark("frame-b", kind, ["another headset"])
+                        latest.update(json.loads(sync.path.read_bytes()))
+                        return {kind: [saved, pending]}
+
+                    with mock.patch.object(sync, "list_" + kind, side_effect=listing) as listed:
+                        sync.tick()
+                    listed.assert_called_once_with("frame-a")
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertEqual(latest[other], change != "disable")
+                    latest["synced"]["frame-a"][kind].append(saved["id"])
+                    self.assertEqual(json.loads(sync.path.read_bytes()), latest)
+                    saved["saved"] = False
+                    setattr(self.frame, kind, [saved, pending])
+                    fresh = self.make(sync.path)
+                    fresh.clock = lambda: NOW + 80
+                    fresh.tick()
+                    self.assertFalse(saved["saved"])
+                    self.assertTrue(pending["saved"])
+                    self.assertEqual(len(self.frame.saved) + len(self.frame.exported), 1)
+
+    def test_other_switch_does_not_validate_a_stale_listing(self):
+        for kind, key, other, item in (("shots", "screenshots", "clips", shot),
+                                       ("clips", "clips", "screenshots", clip)):
+            for change in ("disable", "restart", "pause", "damage", "device", "request", "replace"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True})
+                    if change == "replace":
+                        sync.copy_all()
+                    peer = self.make(sync.path)
+
+                    def listing(device):
+                        peer.update({other: True})
+                        if change in ("disable", "restart"):
+                            peer.update({key: False})
+                            if change == "restart":
+                                peer.update({key: True})  # same date, new period
+                        elif change == "pause":
+                            setattr(self.frame, kind, [item(3, NOW + 7)])
+                            with mock.patch.object(peer, "space", return_value=0):
+                                peer.tick()
+                        elif change == "damage":
+                            sync.path.write_bytes(b"{")
+                        elif change == "device":
+                            self.frame.device = "frame-b"
+                        else:
+                            sync.copy_all(device)
+                        return {kind: [item(1, NOW + 5, saved=True), item(2, NOW + 6)]}
+
+                    with mock.patch.object(sync, "list_" + kind, side_effect=listing) as listed:
+                        sync.tick()
+                    listed.assert_called_once_with("frame-a")
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertFalse(sync._synced("frame-a", kind))
+                    self.assertFalse(self.make(sync.path)._synced("frame-a", kind))
+                    self.assertEqual(sync.state()["pending"], change in ("request", "replace"))
+                    if change == "damage":
+                        self.assertEqual(sync.path.read_bytes(), b"{")
+
+    def test_peer_restart_or_pause_during_listing_retires_the_old_pass(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for change in ("restart", "pause"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True})
+                    peer = self.make(sync.path)
+                    setattr(self.frame, kind, [item(1, NOW + 5)])
+
+                    def listing(device):
+                        if change == "restart":
+                            peer.update({key: False})
+                            peer.update({key: True})  # same clock, different enabled period
+                        else:
+                            with mock.patch.object(peer, "space", return_value=0):
+                                peer.tick()
+                        return {kind: [item(2, NOW + 6, saved=True), item(3, NOW + 7)]}
+
+                    with mock.patch.object(sync, "list_" + kind, listing):
+                        sync.tick()
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertFalse(self.make(sync.path)._synced("frame-a", kind))
+                    self.assertEqual(bool(sync.state()["paused"]), change == "pause")
+
+    def test_observed_history_keeps_peer_choices_pause_and_other_captures(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        self.frame.shots = [shot(1, NOW + 5, saved=True), shot(2, NOW + 6)]
+        peer = self.make()
+        peer.clock = lambda: NOW + 10
+        peer_state = {}
+
+        def save_in_other_window():
+            peer._mark("frame-a", "shots", ["other"])
+            peer._mark("frame-b", "shots", ["different headset"])
+            peer.update({"screenshots": False})
+            peer.tick()  # record the other window's check time
+            self.frame.clips = [clip(1, NOW + 7)]
+            with mock.patch.object(peer, "space", return_value=0):
+                peer.tick()
+            peer_state.update(json.loads(peer.path.read_bytes()))
+
+        self._during_stage(self.sync, save_in_other_window, self.sync.tick)
+        self.assertTrue(peer_state["paused"])
+        self.assertEqual(peer_state["checked"], NOW + 10)
+        self.assertFalse(peer_state["screenshots"])
+        peer_state["synced"]["frame-a"]["shots"].append(self.frame.shots[0]["id"])
+        self.assertEqual(json.loads(self.sync.path.read_bytes()), peer_state)
+        self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+
+    def test_same_observation_in_two_windows_needs_only_one_publication(self):
+        self.sync.update({"screenshots": True})
+        self.frame.shots = [shot(1, NOW + 5, saved=True)]
+        peer = self.make()
+        with mock.patch.object(os, "replace", wraps=os.replace) as publish:
+            self._during_stage(self.sync, lambda: peer._mark("frame-a", "shots", [self.frame.shots[0]["id"]]),
+                               self.sync.tick)
+        publish.assert_called_once()
+        self.assertEqual(self.make()._synced("frame-a", "shots"), {self.frame.shots[0]["id"]})
+
+    def test_history_merge_does_not_restore_ids_evicted_by_the_peer(self):
+        with mock.patch.object(fa, "KEEP", 3):
+            self.sync._mark("frame-a", "shots", ["oldest", "older", "old"])
+            peer = self.make()
+            self._during_stage(self.sync, lambda: peer._mark("frame-a", "shots", ["peer1", "peer2", "peer3"]),
+                               lambda: self.sync._mark("frame-a", "shots", ["local"]))
+            self.assertEqual(json.loads(self.sync.path.read_bytes())["synced"]["frame-a"]["shots"],
+                             ["peer2", "peer3", "local"])
 
     def test_remembered_per_headset(self):
         self.sync.update({"screenshots": True})
@@ -446,6 +682,112 @@ class AutoSyncTest(unittest.TestCase):
         self.assertEqual(len(self.frame.exported), 1)
         self.assertFalse(self.sync.state()["pending"])
 
+    def test_manual_copy_finishes_when_another_window_checks_for_new_captures(self):
+        for kind in ("shots", "clips"):
+            with self.subTest(kind=kind):
+                path = self.dir / (kind + ".json")
+                self.frame = FakeFrame()
+                self.frame.shots = [shot(1, NOW - 10)]
+                sync = self.make(path)
+                sync.update({"screenshots": True})
+                other = FakeFrame()
+                other.device = "frame-b"
+                other.shots = [shot(2, NOW - 10)]
+                peer = fa.AutoSync(other.list_shots, other.save_shots, other.list_clips, other.export_clip,
+                                   lambda: other.device, lambda: False, path=path, clock=lambda: NOW + 5)
+                listing = getattr(sync, "list_" + kind)
+
+                def check_during_listing(device):
+                    peer.tick()
+                    return listing(device)
+
+                sync.copy_all()
+                with mock.patch.object(sync, "list_" + kind, check_during_listing):
+                    delay = sync.tick()
+                self.assertEqual(other.calls, ["list_shots"])
+                self.assertEqual(delay, fa.INTERVAL)
+                self.assertFalse(sync.state()["pending"])
+                self.frame.device, self.frame.shots = other.device, other.shots
+                sync.tick()
+                self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
+
+    def test_queued_manual_copy_waits_for_original_headset_with_both_settings_off(self):
+        sync, frame = self.sync, self.frame
+        self.assertFalse(sync.state()["screenshots"] or sync.state()["clips"])
+        sync.copy_all()
+        frame.device = "frame-b"
+        frame.shots, frame.clips = [shot(1, NOW - 20)], [clip(1, NOW - 20)]
+        sync.tick()
+        self.assertEqual(frame.calls, [])
+        self.assertFalse(sync.state()["pending"])
+        frame.device = "frame-a"
+        frame.shots, frame.clips = [shot(2, NOW - 20)], [clip(2, NOW - 20)]
+        self.assertTrue(sync.state()["pending"])
+        sync.tick()
+        sync.tick()
+        self.assertEqual(frame.saved, [("frame-a", [frame.shots[0]["id"]])])
+        self.assertEqual(frame.exported, [("frame-a", frame.clips[0]["id"])])
+        self.assertFalse(sync.state()["pending"])
+
+    def test_manual_copy_and_retries_wait_for_the_requested_headset(self):
+        for when in ("queued", "listing", "failed", "resume", "unsettled"):
+            with self.subTest(when=when):
+                self.frame = f = FakeFrame()
+                sync = self.make(self.dir / (when + ".json"))
+                sync.update({"screenshots": True})
+                old, new = shot(1, NOW - 10), shot(2, NOW + 10)
+                f.shots = [old]
+                sync.copy_all()
+                if when == "listing":
+                    def switch_during_listing(device):
+                        f.device = "frame-b"
+                        return {"shots": [old]}
+
+                    with mock.patch.object(sync, "list_shots", switch_during_listing):
+                        self.assertEqual(sync.tick(), fa.BUSY_WAIT)
+                    self.assertEqual(f.saved, [])
+                elif when == "unsettled":
+                    f.clips = [clip(1, NOW - 10, idle=0)]
+                    sync.tick()
+                elif when != "queued":
+                    f.save_error = RuntimeError("try again")
+                    for _ in range(fa.TRIES if when == "resume" else 1):
+                        sync.tick()
+                    f.save_error = None
+                f.device, f.shots, f.clips = "frame-b", [shot(1, NOW - 10), new], [clip(1, NOW - 10)]
+                if when == "resume":
+                    sync.resume()
+                sync.tick()
+                self.assertFalse(sync.state()["pending"])
+                self.assertEqual(f.saved[-1], ("frame-b", [new["id"]]))
+                self.assertEqual(f.exported, [])
+                f.device, f.shots, f.clips = "frame-a", [old], [clip(1, NOW - 10)]
+                self.assertTrue(sync.state()["pending"])
+                sync.tick()
+                self.assertEqual(f.saved.count(("frame-a", [old["id"]])), 1)
+                self.assertEqual(f.exported, [("frame-a", f.clips[0]["id"])])
+                self.assertFalse(sync.state()["pending"])
+
+    def test_unreadable_settings_during_manual_listing_cancel_the_request(self):
+        self.sync.copy_all()
+        path = self.sync.path
+        saved = path.with_suffix(".saved")
+
+        def listing(device):
+            path.rename(saved)
+            path.mkdir()
+            return {"shots": [shot(1, NOW - 10)]}
+
+        with mock.patch.object(self.sync, "list_shots", listing):
+            self.sync.tick()
+        self.assertTrue(self.sync.state()["problem"])
+        self.assertFalse(self.sync.state()["pending"])
+        path.rmdir()
+        saved.rename(path)
+        self.frame.shots = [shot(1, NOW - 10)]
+        self.sync.tick()
+        self.assertEqual(self.frame.saved, [])
+
     def test_backs_off_while_unreachable(self):
         self.sync.update({"screenshots": True})
         self.frame.down = True
@@ -476,6 +818,403 @@ class AutoSyncTest(unittest.TestCase):
         self.sync.tick()
         self.assertEqual(len(self.frame.saved), 1)
         self.assertIsNone(self.sync.state()["paused"])
+
+    def test_peer_check_during_transfer_keeps_disk_pause_until_resume(self):
+        for kind, transfer, item in (("shots", "save_shots", shot), ("clips", "export_clip", clip)):
+            for manual in (False, True):
+                with self.subTest(kind=kind, manual=manual):
+                    path = self.dir / f"pause-{kind}-{manual}.json"
+                    self.frame = FakeFrame()
+                    setattr(self.frame, kind, [item(1, NOW - 10 if manual else NOW + 10)])
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    if manual:
+                        sync.copy_all()
+                    other = FakeFrame()
+                    other.device = "frame-b"
+                    peer = fa.AutoSync(other.list_shots, other.save_shots, other.list_clips, other.export_clip,
+                                       lambda: other.device, lambda: False, path=path, clock=lambda: NOW + 5)
+
+                    def full(device, items):
+                        peer.tick()  # no new captures in the other window
+                        raise OSError(errno.ENOSPC, "No space left on device")
+
+                    with mock.patch.object(sync, transfer, side_effect=full) as attempt:
+                        sync.tick()
+                        sync.tick()
+                        attempt.assert_called_once()
+                    for state in (sync.state(), self.make(path).state()):
+                        self.assertEqual(state["checked"], NOW + 5)
+                        self.assertIn("ran out of space", state["paused"])
+                        self.assertEqual(state["error"], state["paused"])
+                    sync.resume()
+                    sync.tick()
+                    self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def test_unsaved_disk_pause_survives_peer_checks_and_retries_before_copying(self):
+        for kind, transfer, item in (("shots", "save_shots", shot), ("clips", "export_clip", clip)):
+            for manual in (False, True):
+                with self.subTest(kind=kind, manual=manual):
+                    path = self.dir / f"retry-{kind}-{manual}.json"
+                    self.frame = FakeFrame()
+                    setattr(self.frame, kind, [item(1, NOW - 10 if manual else NOW + 10)])
+                    sync = self.make(path)
+                    sync.update({"screenshots": True, "clips": True})
+                    if manual:
+                        sync.copy_all()
+                    peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                       lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 5)
+                    write = Path.write_text
+
+                    def no_room(tmp, text, **kwargs):
+                        if tmp.name == path.with_suffix(".tmp").name and json.loads(text)["paused"]:
+                            raise OSError(errno.ENOSPC, "No space left on device")
+                        return write(tmp, text, **kwargs)
+
+                    with mock.patch.object(Path, "write_text", no_room):
+                        with mock.patch.object(sync, transfer, side_effect=OSError(errno.ENOSPC, "disk full")):
+                            sync.tick()
+                        self.assertTrue(sync.state()["paused"])
+                        self.assertIsNone(self.make(path).state()["paused"])
+                        peer.tick()
+                        sync.tick()  # still cannot save the pause
+                        self.assertFalse(getattr(self.frame, kind)[0]["saved"])
+                        self.assertTrue(sync.state()["paused"])
+
+                    def late_check(tmp, text, **kwargs):
+                        # Another check lands after staging, before the final locked read.
+                        if tmp.name == path.with_suffix(".tmp").name and json.loads(text)["checked"] == NOW + 5:
+                            peer.tick()
+                        return write(tmp, text, **kwargs)
+
+                    peer.clock = lambda: NOW + 10
+                    with mock.patch.object(Path, "write_text", late_check):
+                        sync.tick()  # writable again, but nobody pressed Resume
+                    self.assertFalse(getattr(self.frame, kind)[0]["saved"])
+                    saved = self.make(path).state()
+                    self.assertEqual(saved["checked"], NOW + 10)
+                    self.assertIn("ran out of space", saved["paused"])
+                    self.assertEqual(saved["error"], saved["paused"])
+                    sync.resume()
+                    sync.tick()
+                    self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def _post_settings(self, sync, changes):
+        import server
+        handler = server.Handler.__new__(server.Handler)
+        body = json.dumps({"action": "settings", **changes}).encode()
+        handler.path, handler.rfile = "/api/autosync", io.BytesIO(body)
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.local_request = lambda: True
+        replies = []
+        handler.send_json = lambda data, status=200: replies.append((status, data))
+        with mock.patch.object(server, "LOCAL", False), mock.patch.object(server, "autosync", sync):
+            handler.do_POST()
+        self.assertEqual(len(replies), 1)
+        return replies[0]
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid(), "needs directory permission denial")
+    def test_failed_enable_at_rename_reports_failure_and_needs_an_explicit_retry(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for other_on in (False, True):
+                with self.subTest(kind=kind, other_on=other_on):
+                    self.frame, self.now[0] = FakeFrame(), NOW
+                    other = "clips" if key == "screenshots" else "screenshots"
+                    sync = self.make(self.dir / f"{kind}-{other_on}" / "auto-sync.json")
+                    sync.update({key: False, other: other_on})
+                    replace = os.replace
+
+                    def deny(tmp, path):
+                        if path == sync.path:
+                            path.parent.chmod(0)
+                        replace(tmp, path)
+
+                    try:
+                        with mock.patch.object(os, "replace", deny):
+                            status, reply = self._post_settings(sync, {key: True})
+                        self.frame.device = None
+                        sync.tick()
+                        self.assertTrue(sync.state()["problem"])
+                    finally:
+                        sync.path.parent.chmod(0o700)
+                    self.assertEqual(status, 409)
+                    self.assertIn("Couldn't save", reply["error"])
+                    self.frame.device = "frame-a"
+                    setattr(self.frame, kind, [item(1, NOW + 15)])
+                    self.now[0] += 60
+                    sync.tick()
+                    for state in (sync.state(), self.make(sync.path).state()):
+                        self.assertFalse(state[key])
+                        self.assertEqual(state[other], other_on)
+                        self.assertIsNone(state["sinceByKind"][kind])
+                    status, retry = self._post_settings(sync, {key: True})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(retry["sinceByKind"][kind], NOW + 60)
+                    getattr(self.frame, kind).append(item(2, NOW + 70))
+                    sync.tick()
+                    self.assertEqual([i["saved"] for i in getattr(self.frame, kind)], [False, True])
+
+    def test_failed_enable_cannot_leak_into_a_later_history_save(self):
+        for key, other in (("screenshots", "clips"), ("clips", "screenshots")):
+            for failure in ("write", "lock", "replace"):
+                with self.subTest(key=key, failure=failure):
+                    sync = self.make(self.dir / f"{key}-{failure}.json")
+                    before = sync.update({other: True})
+                    peer = self.make(sync.path)
+                    target, name = {"write": (Path, "write_text"), "lock": (fa.frame_devices, "file_lock"),
+                                    "replace": (fa.os, "replace")}[failure]
+                    with mock.patch.object(target, name, side_effect=OSError(errno.ENOSPC, "disk full")):
+                        status, reply = self._post_settings(sync, {key: True})
+                    self.assertEqual(status, 409)
+                    self.assertIn("disk full", reply["error"])
+                    self.assertFalse(sync.state()[key])
+                    self.assertEqual(sync.state()["sinceByKind"], before["sinceByKind"])
+                    peer.tick()
+                    sync.tick()
+                    self.assertTrue(sync.state()[other])
+                    self.assertFalse(self.make(sync.path).state()[key])
+
+    def test_failed_enable_reports_unreadable_history_at_the_locked_recheck(self):
+        self.sync.update({"clips": True})
+        status, _ = self._during_stage(self.sync, lambda: self.sync.path.write_bytes(b"{"),
+                                       lambda: self._post_settings(self.sync, {"screenshots": True}))
+        self.assertEqual(status, 409)
+        self.assertFalse(self.sync.enabled())
+        self.assertEqual(self.sync.path.read_bytes(), b"{")
+
+    def test_failed_enable_preserves_an_unsaved_disable(self):
+        for key in ("screenshots", "clips"):
+            with self.subTest(key=key):
+                sync = self.make(self.dir / f"{key}.json")
+                before = sync.update({key: True})
+                self.now[0] += 10
+                with mock.patch.object(fa.os, "replace", side_effect=PermissionError(13, "Denied")):
+                    sync.update({key: False})
+                    status, _ = self._post_settings(sync, {key: True})
+                self.assertEqual(status, 409)
+                self.assertFalse(sync.state()[key])
+                self.assertIn("off here", sync.state()["error"])
+                self.assertEqual(sync.state()["sinceByKind"], before["sinceByKind"])
+                sync.tick()
+                self.assertFalse(self.make(sync.path).state()[key])
+
+    def test_failed_disable_expires_when_a_peer_restarts_that_kind(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for failure in ("full", "unreadable"):
+                for late in (False, True):
+                    with self.subTest(kind=kind, failure=failure, late=late):
+                        self.frame, self.now[0] = FakeFrame(), NOW
+                        first = self.make(self.dir / f"{kind}-{failure}-{late}.json")
+                        first.update({key: True})
+                        peer = self.make(first.path)
+                        if failure == "full":
+                            with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+                                self.assertIn("Couldn't save", first.update({key: False})["error"])
+                        else:
+                            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Denied")):
+                                with self.assertRaises(fa.frame_host.CantReplace):  # HTTP 409
+                                    first.update({key: False})
+
+                        def restart():
+                            self.now[0] = NOW + 5
+                            peer.update({key: False})
+                            self.now[0] = NOW + 10
+                            peer.update({key: True})
+                            self.now[0] = NOW + 60
+
+                        if late:
+                            self._during_stage(first, restart, first.tick)
+                        else:
+                            restart()
+                            first.tick()
+                        for state in (first.state(), self.make(first.path).state()):
+                            self.assertTrue(state[key])
+                            self.assertEqual(state["sinceByKind"][kind], NOW + 10)
+                            self.assertIsNone(state["error"])
+                        setattr(self.frame, kind, [item(1, NOW + 7), item(2, NOW + 55)])
+                        peer.tick()
+                        self.assertEqual([i["saved"] for i in getattr(self.frame, kind)], [False, True])
+
+    def test_restart_with_the_same_timestamp_still_replaces_a_failed_disable(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                path = self.dir / f"same-time-{legacy}.json"
+                if legacy:
+                    path.write_text(json.dumps({"screenshots": True, "since": NOW}), encoding="utf-8")
+                first = self.make(path)
+                if not legacy:
+                    first.update({"screenshots": True})
+                peer = self.make(path)
+                with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+                    first.update({"screenshots": False})
+                peer.update({"screenshots": False})
+                peer.update({"screenshots": True})
+                first.tick()
+                self.assertTrue(self.make(path).state()["screenshots"])
+                self.assertEqual(first.state()["sinceByKind"]["shots"], NOW)
+
+    def test_unreadable_disable_survives_history_but_retires_on_peer_disable(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        peer = self.make()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Denied")):
+            with self.assertRaises(fa.frame_host.CantReplace):
+                self.sync.update({"screenshots": False, "clips": False})
+        peer.update({"clips": False})
+        peer._mark("frame-b", "shots", ["saved"])
+        with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.sync.tick()
+        self.assertIn("screenshots", self.sync.state()["error"])
+        self.assertNotIn("clips", self.sync.state()["error"])
+        self.sync.tick()
+        fresh = self.make()
+        self.assertFalse(fresh.enabled())
+        self.assertEqual(fresh._synced("frame-b", "shots"), {"saved"})
+
+    def test_only_the_superseded_disable_expires_during_retry(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        peer = self.make()
+        with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.sync.update({"screenshots": False, "clips": False})
+
+        def change():
+            peer.update({"clips": False})
+            self.now[0] += 10
+            peer.update({"clips": True})
+            peer._mark("frame-b", "shots", ["saved"])
+
+        self._during_stage(self.sync, change, self.sync.tick)
+        fresh = self.make()
+        self.assertFalse(fresh.state()["screenshots"])
+        self.assertTrue(fresh.state()["clips"])
+        self.assertEqual(fresh._synced("frame-b", "shots"), {"saved"})
+        self.assertIsNone(self.sync.state()["error"])
+
+    def _during_stage(self, sync, intervene, run):
+        write = Path.write_text
+        staged = False
+
+        def stage(tmp, text, **kwargs):
+            nonlocal staged
+            result = write(tmp, text, **kwargs)
+            if not staged and tmp.name == sync.path.with_suffix(".tmp").name:
+                staged = True
+                intervene()
+            return result
+
+        with mock.patch.object(Path, "write_text", stage):
+            result = run()
+        self.assertTrue(staged)
+        return result
+
+    def _during_unpause(self, sync, action, intervene):
+        import server
+        with mock.patch.object(server, "LOCAL", False), mock.patch.object(server, "autosync", sync), \
+                mock.patch.object(server, "_sync_device", sync.device):
+            return self._during_stage(sync, intervene, lambda: server.auto_sync({"action": action}))
+
+    def test_unpause_preserves_a_late_disable_and_history(self):
+        for kind, item, error, other in (("shots", shot, "save_error", "clips"),
+                                        ("clips", clip, "export_error", "screenshots")):
+            for action in ("resume", "now"):
+                for retry in (False, True):
+                    with self.subTest(kind=kind, action=action, retry=retry):
+                        self.frame = FakeFrame()
+                        sync = self.make(self.dir / f"{kind}-{action}-{retry}.json")
+                        sync.update({"screenshots": True, "clips": True})
+                        peer = self.make(sync.path)
+                        peer._mark("frame-b", kind, ["earlier"])
+                        setattr(self.frame, kind, [item(1, NOW + 10)])
+                        full = OSError(errno.ENOSPC, "No space left on device")
+                        setattr(self.frame, error, full)
+                        if retry:
+                            with mock.patch.object(fa.os, "replace", side_effect=full):
+                                peer.update({other: False})
+                                sync.tick()
+                        sync.tick()
+                        self.assertTrue(self.make(sync.path).state()["paused"])
+                        setattr(self.frame, error, None)
+
+                        def disable():
+                            if retry:
+                                peer.tick()  # publish the previously unsaved disable
+                            else:
+                                peer.update({other: False})
+                                peer._mark("frame-b", kind, ["later"])
+
+                        result = self._during_unpause(sync, action, disable)
+                        for state in (result, self.make(sync.path).state()):
+                            self.assertFalse(state[other])
+                            self.assertEqual(state["sinceByKind"][kind], NOW)
+                            self.assertIsNone(state["paused"])
+                            self.assertIsNone(state["error"])
+                        sync.tick()
+                        sync.tick()
+                        self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+                        expected = {"earlier"} if retry else {"earlier", "later"}
+                        self.assertEqual(self.make(sync.path)._synced("frame-b", kind), expected)
+
+    def test_unpause_refuses_a_new_pause_even_with_the_same_message(self):
+        for action, unsaved in (("resume", False), ("now", False), ("resume", True), ("now", True)):
+            with self.subTest(action=action, unsaved=unsaved):
+                sync = self.make(self.dir / f"{action}-{unsaved}.json")
+                sync.update({"screenshots": True})
+                self.frame.shots = [shot(1, NOW + 10)]
+                self.frame.save_error = OSError(errno.ENOSPC, "No space left on device")
+                if unsaved:  # an unsaved local pause mustn't overwrite the new one on retry
+                    with mock.patch.object(fa.os, "replace", side_effect=self.frame.save_error):
+                        sync.tick()
+                else:
+                    sync.tick()
+                peer = self.make(sync.path)
+                pause = sync.state()["paused"]
+                self.assertTrue(pause)
+                self.assertEqual(peer.state()["paused"], None if unsaved else pause)
+
+                def pause_again():
+                    peer.resume()
+                    peer.tick()
+                    self.assertEqual(peer.state()["paused"], pause)
+
+                with self.assertRaisesRegex(fa.frame_host.CantReplace, "paused"):
+                    self._during_unpause(sync, action, pause_again)
+                saved = sync.path.read_bytes()
+                self.frame.save_error = None
+                sync.tick()
+                self.assertEqual(sync.path.read_bytes(), saved)
+                self.assertFalse(sync.state()["pending"])
+                self.assertEqual(self.make(sync.path).state()["paused"], pause)
+                self.assertFalse(self.frame.saved)
+
+    def test_late_disk_failure_does_not_pause_a_replacement_request(self):
+        self.frame.shots = [shot(1, NOW - 10)]
+        self.sync.copy_all()
+
+        def replace_request(device, ids):
+            self.sync.copy_all()  # same headset, new request
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(self.sync, "save_shots", replace_request):
+            self.sync.tick()
+        self.assertTrue(self.sync.state()["pending"])
+        self.assertIsNone(self.sync.state()["paused"])
+        self.sync.tick()
+        self.assertTrue(self.frame.shots[0]["saved"])
+
+    def test_disk_pause_does_not_restore_a_switch_disabled_by_a_peer(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        self.frame.shots = [shot(1, NOW + 10)]
+        peer = self.make()
+
+        def full(device, ids):
+            peer.update({"screenshots": False})
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch.object(self.sync, "save_shots", full):
+            self.sync.tick()
+        for state in (self.sync.state(), self.make().state()):
+            self.assertFalse(state["screenshots"])
+            self.assertTrue(state["clips"])
+            self.assertIsNone(state["paused"])
 
     def test_pauses_when_a_copy_runs_out_of_space(self):
         self.sync.update({"screenshots": True, "clips": True})
@@ -699,14 +1438,8 @@ class AutoSyncTest(unittest.TestCase):
         self.assertFalse(t.is_alive())
 
     def test_load_and_save_use_utf8_encoding(self):
-        orig_read = Path.read_text
         orig_write = Path.write_text
         seen = []
-
-        def tracked_read(path_self, *args, **kwargs):
-            if path_self.name == "utf8-sync.json":
-                seen.append(("read", kwargs.get("encoding")))
-            return orig_read(path_self, *args, **kwargs)
 
         def tracked_write(path_self, *args, **kwargs):
             if path_self.name == "utf8-sync.tmp":
@@ -714,12 +1447,12 @@ class AutoSyncTest(unittest.TestCase):
             return orig_write(path_self, *args, **kwargs)
 
         path = self.dir / "utf8-sync.json"
-        with mock.patch.object(Path, "read_text", tracked_read), mock.patch.object(Path, "write_text", tracked_write):
+        with mock.patch.object(Path, "write_text", tracked_write):
             sync = self.make(path)
             sync.update({"screenshots": True})
-            self.make(path)
         self.assertIn(("write", "utf-8"), seen)
-        self.assertIn(("read", "utf-8"), seen)
+        path.write_bytes('{"screenshots": true, "paused": "café"}'.encode("utf-8"))
+        self.assertEqual(self.make(path).state()["paused"], "café")
         for op, enc in seen:
             self.assertEqual(enc, "utf-8", (op, enc))
 
@@ -746,8 +1479,10 @@ class AutoSyncTest(unittest.TestCase):
         self.frame.shots = [shot(1, NOW + 5)]
         self.frame.clips = [clip(1, NOW + 5)]
         self.assertEqual(sync.tick(), fa.INTERVAL)
-        self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
-        self.assertEqual(self.frame.exported, [("frame-a", clip(1, 0)["id"])])
+        self.assertEqual(self.frame.saved, [])
+        self.assertEqual(self.frame.exported, [])
+        self.assertFalse(sync.enabled())
+        self.assertEqual(sync.state()["problem"], fa.frame_host.DAMAGED)
 
     def test_mark_deduplicates_within_batch_and_update_guards_non_dict(self):
         self.sync._mark("frame-a", "shots", ["a", "a", "b", "a"])
@@ -871,6 +1606,48 @@ ui.destroy();
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_visible_settings_refresh_after_disconnect_or_unreadable_file(self):
+        script = """
+const assert = require('node:assert/strict');
+const CaptureUI = require(process.argv[1]);
+const nodes = {syncStatus: {}, syncResume: {}, syncShots: {}, syncClips: {}};
+const document = {hidden: false};
+let poll, status, reads = 0;
+const ui = CaptureUI.mount({
+  document, $: id => nodes[id],
+  setInterval(fn, ms) { if (ms === 20000) poll = fn; },
+  api: async path => { assert.equal(path, '/api/autosync'); reads++; return status; },
+});
+(async () => {
+  ui.renderAutoSync({pending: true});
+  status = {pending: false, screenshots: false, clips: false};
+  await poll();
+  assert.equal(nodes.syncStatus.textContent, 'Off.');
+  document.hidden = true;
+  await poll();
+  assert.equal(reads, 1);
+  document.hidden = false;
+  status = {pending: true, paused: 'Disk full', screenshots: false, clips: false};
+  await poll();
+  assert.match(nodes.syncStatus.textContent, /Disk full/);
+  assert.doesNotMatch(nodes.syncStatus.textContent, /Copying…/);
+  assert.equal(nodes.syncResume.hidden, false);
+  status = {problem: 'Permission denied', screenshots: false, clips: false};
+  await poll();
+  assert.match(nodes.syncStatus.textContent, /Permission denied/);
+  status = {screenshots: true, clips: true, since: 100};
+  await poll();
+  assert.equal(nodes.syncShots.checked, true);
+  assert.equal(nodes.syncClips.checked, true);
+  assert.doesNotMatch(nodes.syncStatus.textContent, /Permission denied/);
+  assert.equal(nodes.syncResume.hidden, true);
+  ui.destroy();
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        path = Path(__file__).resolve().parents[1] / "ui/capture-ui.js"
+        result = subprocess.run(["node", "-e", script, str(path)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_resume_is_available_after_a_copy_error(self):
         cap_ui_path = str(Path(__file__).resolve().parents[1] / "ui/capture-ui.js")
         js = f"""
@@ -885,10 +1662,12 @@ const ui = CaptureUI.mount({{
   bind: false,
   startPolling: false,
 }});
-for (const state of [{{error: 'Could not copy clip'}}, {{paused: 'Disk full'}}, {{}}]) {{
+for (const state of [{{error: 'Could not copy clip'}}, {{paused: 'Disk full'}},
+                     {{paused: 'Disk full', error: "Couldn't save the change"}}, {{}}]) {{
   ui.renderAutoSync(state);
   assert.equal($('syncResume').hidden, !(state.error || state.paused));
-  if (state.error) assert.match($('syncStatus').textContent, /Could not copy clip/);
+  if (state.error) assert.ok($('syncStatus').textContent.includes(state.error));
+  if (state.paused) assert.ok($('syncStatus').textContent.includes(state.paused));
 }}
 ui.destroy();
 """

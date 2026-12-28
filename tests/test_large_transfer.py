@@ -1,10 +1,12 @@
 """Large desktop file copies use async background jobs with progress, cancellation, and atomic .part rename."""
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import contextlib
 import http.client
 import io
 import json
 import os
 import queue
+import shlex
 import stat
 import subprocess
 import sys
@@ -180,6 +182,241 @@ _WINDOWS_CONNECT_ERRORS = (
     "ssh: connect to host 192.0.2.1 port 22: Unknown error",
     _BANNER_REFUSED,
 )
+
+
+class CheckedDownload(unittest.TestCase):
+    """Use actual managed routes and the local job outbox, with no external clients."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        folder = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": str(folder),
+            "FRAME_CONTROL_TELEMETRY": "1", "FRAME_CONTROL_POSTHOG_KEY": "phc_test", "DO_NOT_TRACK": "",
+        }))
+        self.tm = server.frame_telemetry
+        stack.enter_context(mock.patch.multiple(self.tm, STATE=folder, SETTINGS=folder / "settings.json",
+                                               OUTBOX=folder / "outbox", SENT=folder / "sent", _seen_errors={}))
+        self.sink = stack.enter_context(mock.patch.object(self.tm, "post"))
+        self.tm.update_settings({"usage": False, "noticeShown": True, "diagnostics": True})
+        self.fd = server.frame_devices
+        stack.enter_context(mock.patch.object(self.fd, "_keygen", return_value=None))
+        stack.enter_context(mock.patch.object(server.frame_host, "make_private"))
+        stack.enter_context(mock.patch.object(server, "ensure_master"))
+        stack.enter_context(mock.patch.object(server, "frame_host", mock.Mock(wraps=server.frame_host, WINDOWS=False)))
+        stack.enter_context(mock.patch.object(server, "_rsync_supports_progress2", return_value=True))
+        self.which = stack.enter_context(mock.patch.object(server.shutil, "which", return_value=None))
+        self.launch = stack.enter_context(mock.patch.object(subprocess, "Popen", side_effect=self.sender))
+        self.commands = stack.enter_context(mock.patch.object(server.frame_host, "run_ssh", side_effect=self.command))
+        stack.enter_context(_descriptor_paths())
+        self.reg = self.fd.Registry(folder / "devices.json")
+        device = self.reg.add_device("sample-a", hosts=["192.0.2.12"])
+        self.did = device["id"]
+        self.peer = self.fd.Registry(self.reg.path)
+        self.trust("QUFBQQ==")
+        self.link = server.frame_link.Link(self.reg, env_alias=None, mux_base=[], control=None,
+                                           apply=lambda *a: None, explain=server.unreachable)
+        self.link.routed_device = self.reg.get(self.did)
+        self.route = ["ssh", "-o", "ControlPath=sample", *self.link.first_route(self.link.routed_device)]
+        stack.enter_context(mock.patch.multiple(server, LINK=self.link, FRAME="sample-a", SSH=self.route))
+        self.source = folder / "sample.bin"
+        self.source.write_bytes(b"selected")
+        self.snapshots = []
+        self.sent = []
+
+    def trust(self, blob):
+        self.peer.trust_identity(self.did, dict(type="ssh-ed25519", blob=blob, fingerprint=self.fd.fingerprint(blob),
+                                                host="192.0.2.12", user=self.fd.DEFAULT_USER, port=22))
+
+    def snapshot(self, argv):
+        path = Path(next(a.split("=", 1)[1].strip('"') for a in argv if a.startswith("UserKnownHostsFile=")))
+        self.snapshots.append(path)
+        return path.read_bytes()
+
+    def command(self, argv, **kwargs):
+        self.snapshot(argv)
+        output = "yes" if "command -v" in argv[-1] else "sample.bin\n"
+        return subprocess.CompletedProcess(argv, 0, output, "")
+
+    def sender(self, argv, **kwargs):
+        if argv[0] == "rsync":
+            key = self.snapshot(shlex.split(argv[argv.index("-e") + 1]))
+            fd, = kwargs["pass_fds"]
+            self.assertEqual(Path(argv[-2]), Path(f"/dev/fd/{fd}"))
+            self.sent.append((key, os.read(fd, 8)))
+            return FakeRsyncProc(argv, [])
+        key = self.snapshot(argv)
+        return FakeStreamProc(argv, on_write=lambda proc, data: self.sent.append((key, data)))
+
+    def copy(self):
+        file = {"path": str(self.source), "size": 8, "modified": self.source.stat().st_mtime_ns // 1_000_000}
+        token, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+        job = server.transfer_local({"action": "copy-local", "path": str(self.source), "selection": token})
+        result = _wait_job(job["job"])
+        self.assertFalse(any(path.exists() for path in self.snapshots))
+        return result
+
+    def replace_before(self, stages, stage):
+        """Finish the other window's save just as this command takes its snapshot."""
+        steps = iter(stages)
+        read = self.reg.pin_snapshot
+
+        def after_peer():
+            if next(steps, None) == stage:
+                self.trust("QkJCQg==")
+            return read()
+
+        return mock.patch.object(self.reg, "pin_snapshot", after_peer)
+
+    def test_checked_copy_rechecks_the_selection_after_waiting_for_a_writer(self):
+        for rsync, stage in ((False, "send"), (True, "send"), (True, "probe"), (True, "mkdir"),
+                             (False, "publish"), (True, "publish")):
+            with self.subTest(rsync=rsync, stage=stage):
+                self.trust("QUFBQQ==")
+                self.which.return_value = "rsync" if rsync else None
+                self.sent.clear()
+                self.snapshots.clear()
+                stages = (["probe", "mkdir"] if rsync else []) + ["send", "publish"]
+                with self.replace_before(stages, stage):
+                    result = self.copy()
+                self.assertEqual(len(self.sent), int(stage == "publish"), self.sent)
+                self.assertEqual(len(self.snapshots), stages.index(stage))
+                self.assertIn("choose the file again", result["error"])
+                self.assertEqual(self.tm.flush(), 0)
+                self.sink.assert_not_called()
+
+    def test_checked_copy_rejects_another_device_even_with_the_same_key(self):
+        other = self.peer.add_device("sample-b", hosts=["192.0.2.13"])
+        self.fd.pin_key(other["id"], "ssh-ed25519", "QUFBQQ==")
+        self.route[:] = ["ssh", *self.link.first_route(other)]
+        result = self.copy()
+        self.launch.assert_not_called()
+        self.assertIn("choose the file again", result["error"] or "", result)
+        self.commands.assert_not_called()
+        self.assertEqual(self.tm.flush(), 0)
+
+    def test_checked_copy_rechecks_the_routed_headset_after_waiting(self):
+        other = self.peer.add_device("sample-b", hosts=["192.0.2.13"])
+        read = self.reg.pin_snapshot
+
+        def switched():
+            self.link.routed_device = other
+            return read()
+
+        with mock.patch.object(self.reg, "pin_snapshot", switched):
+            result = self.copy()
+        self.launch.assert_not_called()
+        self.assertIn("choose the file again", result["error"])
+        self.assertEqual(self.tm.flush(), 0)
+
+    def test_checked_copy_does_not_clean_up_on_a_replacement_or_hide_the_original_error(self):
+        for rsync in (False, True):
+            with self.subTest(rsync=rsync):
+                self.trust("QUFBQQ==")
+                self.which.return_value = "rsync" if rsync else None
+                self.commands.reset_mock()
+                self.tm._seen_errors.clear()
+                stages = (["probe", "mkdir"] if rsync else []) + ["send", "cleanup"]
+
+                def fail(argv, **kwargs):
+                    args = dict(returncode=1, stderr=kwargs["stderr"], stderr_text="Input/output error")
+                    return FakeRsyncProc(argv, [], **args) if rsync else FakeStreamProc(argv, **args)
+
+                self.launch.side_effect = fail
+                with self.replace_before(stages, "cleanup"):
+                    result = self.copy()
+                self.assertIn("Input/output error", result["error"])
+                self.assertFalse(any(c.args[0][-1].startswith("rm ") for c in self.commands.call_args_list))
+                self.assertEqual(self.tm.flush(), 1)
+                self.assertIn("Input/output error", self.sink.call_args.args[0][0]["properties"]["$exception_message"])
+
+    def test_windows_copy_rechecks_before_cleanup_and_retry(self):
+        server.frame_host.WINDOWS = True
+        for stage in ("cleanup", "retry"):
+            with self.subTest(stage=stage):
+                self.trust("QUFBQQ==")
+                self.launch.reset_mock()
+                self.commands.reset_mock()
+
+                def dropped(argv, **kwargs):
+                    return FakeStreamProc(argv, returncode=1, fail_on_write=True, stderr=kwargs["stderr"],
+                                          stderr_text="client_loop: send disconnect: Connection reset")
+
+                self.launch.side_effect = dropped
+                with self.replace_before(["send", "cleanup", "retry"], stage):
+                    result = self.copy()
+                self.assertIn("choose the file again", result["error"])
+                self.launch.assert_called_once()
+                self.assertEqual(self.commands.call_count, int(stage == "retry"))
+                self.assertEqual(self.tm.flush(), 0)
+
+    def test_checked_copy_rechecks_the_open_file_and_path_after_waiting(self):
+        for rsync in (False, True):
+            for change in ("edit", "replace", "unchanged"):
+                if change == "replace" and os.name == "nt":
+                    continue  # Windows can deny replacement of an open file
+                with self.subTest(rsync=rsync, change=change):
+                    self.which.return_value = "rsync" if rsync else None
+                    self.source.write_bytes(b"selected")
+                    before = self.source.stat()
+                    self.sent.clear()
+                    self.launch.reset_mock()
+                    stages = iter(["probe", "mkdir", "send"] if rsync else ["send"])
+                    read = self.reg.pin_snapshot
+
+                    def after_writer():
+                        if next(stages, None) == "send":
+                            self.peer.update_device(self.did, name="Renamed")
+                            if change == "edit":
+                                self.source.write_bytes(b"revised!")
+                                os.utime(self.source, (100, 100))
+                            elif change == "replace":
+                                replacement = self.source.with_suffix(".new")
+                                replacement.write_bytes(b"revised!")
+                                replacement.replace(self.source)
+                        return read()
+
+                    with mock.patch.object(self.reg, "pin_snapshot", after_writer):
+                        result = self.copy()
+                    self.assertEqual(os.path.samestat(before, self.source.stat()), change != "replace")
+                    if change == "unchanged":
+                        self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
+                        self.assertEqual([data for _, data in self.sent], [b"selected"])
+                    else:
+                        self.assertEqual(self.sent, [])
+                        self.launch.assert_not_called()
+                        self.assertIn("file changed", result["error"])
+                    self.assertEqual(self.tm.flush(), 0)
+                    self.sink.assert_not_called()
+
+    def test_checked_copy_missing_key_stays_local(self):
+        self.fd.known_hosts(self.did).unlink()
+        for diagnostics in (True, False):
+            for rsync in (False, True):
+                with self.subTest(diagnostics=diagnostics, rsync=rsync):
+                    self.sink.reset_mock()
+                    self.tm._seen_errors.clear()
+                    self.tm.update_settings({"diagnostics": diagnostics})
+                    self.which.return_value = "rsync" if rsync else None
+                    result = self.copy()
+                    self.launch.assert_not_called()
+                    self.commands.assert_not_called()
+                    self.assertEqual(self.tm.flush(), 0)
+                    self.sink.assert_not_called()
+                    self.assertIn("choose the file again", result["error"])
+
+    def test_checked_copy_sends_only_the_selected_file_and_releases_snapshots(self):
+        for rsync in (False, True):
+            with self.subTest(rsync=rsync):
+                self.which.return_value = "rsync" if rsync else None
+                self.sent.clear()
+                self.assertEqual(self.copy()["message"], "Sent to ~/Downloads/sample.bin")
+                self.assertEqual(self.sent, [(self.fd.known_hosts(self.did).read_bytes(), b"selected")])
+                argv = self.launch.call_args.args[0]
+                if rsync:
+                    argv = shlex.split(argv[argv.index("-e") + 1])
+                self.assertEqual(next(a for a in argv if a.startswith("ControlPath=")), "ControlPath=none")
 
 
 class LargeTransfer(unittest.TestCase):
@@ -618,16 +855,18 @@ class LargeTransfer(unittest.TestCase):
                     def reconnect(seconds):
                         link.publish(phase="connected", status_id="new")
 
-                    with mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
-                            mock.patch.object(server.frame_host, "WINDOWS", True), \
+                    route = ["ssh", *link.first_route(device)]
+                    with mock.patch.multiple(server, LINK=link, FRAME="sample-a", SSH=route), \
+                            mock.patch.object(server, "frame_host", mock.Mock(wraps=server.frame_host, WINDOWS=True)), \
                             mock.patch.object(server, "ensure_master"), \
                             mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
                             mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
                             mock.patch.object(server, "ssh", return_value="sample.bin\n") as commands:
                         job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
                         result = _wait_job(job)
-                    self.assertEqual(len(streams), 1)
-                    self.assertFalse(streams[0].received)
+                    # No managed stream can start without a verified selection.
+                    self.assertEqual(len(streams), int(bool(original)))
+                    self.assertFalse(any(proc.received for proc in streams))
                     commands.assert_not_called()
                     self.assertIn("key", result["error"] or "", result)
                     self.assertIn("choose the file again", result["error"] or "", result)

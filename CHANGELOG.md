@@ -4,15 +4,17 @@
 
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
-  saved headset, automatic retries need the same SSH key the app had when
+  saved headset, the app checks the SSH key before sending the file and
+  again before saving it. Both steps require the same key the app had when
   you chose the file. If the key was missing or has changed, check it on the
   Devices tab and choose the file again. These verification messages stay
   on your computer even when you share error details. The app can try a
   new address you add for the same verified headset. On Windows, the app
   can retry an interrupted transfer once before saving. You can cancel
-  after reloading the app. If a file changes or moves while waiting or
-  copying, the app keeps the previous copy and asks you to choose the file
-  again. Error details for reading the selected file omit its name.
+  after reloading the app. The app rechecks the selected file just before
+  sending it. If the file changes or moves while waiting or copying, the
+  app keeps the previous copy and asks you to choose the file again.
+  Error details for reading the selected file omit its name.
   You can select thousands of files at once. The app names any it skips
   and sends the others. Game ZIPs with names that start with a dot can still
   be added to your library. **Open** tells you which program or file is missing
@@ -32,6 +34,12 @@
 - **Copy to this computer** checks its settings again if you switch headsets
   while they load. An earlier reply can no longer undo what the checkboxes
   show after you save a change. Copy and Resume commands run only once.
+  If turning off automatic copying fails, a retry now respects a later
+  decision to turn it back on in another window. If turning it on fails,
+  Settings reports the problem and checks the saved choices again.
+  Screenshots and clips you saved by hand stay deleted if you remove them,
+  even when another window checks for captures or changes the other
+  automatic copying switch at the same time.
 
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream
@@ -40,6 +48,19 @@
 - **Show Server Log** keeps recent diagnostics without carrying the entire log
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
+
+- **Your privacy choices** no longer change if their file is damaged or can't be read.
+  Before, usage statistics counted as on again, even if you had turned them off. Now
+  no statistics, compatibility results or error details are sent then, and the page says
+  what to do. Events that couldn't be deleted when you turned a choice off are no
+  longer sent if you turn it on again. If the reply to a change is interrupted,
+  the page checks what was saved and marks the choices as unconfirmed until
+  it can read them.
+
+- **Your SSH config** is now left alone in more cases: unless everything between the
+  marks of Frame Control's own block is a plain setting or a comment, nothing in the
+  file is changed, and Frame Control says why. Before, some unusual spellings of `Host`
+  and `Match` were missed there.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app
@@ -66,6 +87,13 @@
   moment right after a page loads isn't covered yet, as before. Tested with
   simulated headsets.
 
+- **Your list of headsets, imported apps and screenshot copying** aren't replaced any
+  more if their file is damaged or can't be read. Before, the app went on as if there
+  was nothing, and its next save wrote over the file. Now a copy of a damaged file is
+  kept, and one that can't be read is left alone. A change to a headset that can't be
+  saved is undone, and the app says why. A headset's saved SSH key is only replaced by
+  one that you've checked.
+
 - **Finding the Frame** follows the same rules in the desktop, iPhone and Android
   apps, and no longer depends on `frame.local`. If the address you typed or last
   used doesn't answer, the app looks for the Frame's own announcement, the last
@@ -78,6 +106,13 @@
   found at a new IP must still show the SSH key you accepted. The iPhone app now asks
   you to confirm that key before it first connects. Before the desktop's setup wizard
   opens a terminal for an address, it shows the address and port, and asks. See
+  [How the apps find the Frame](docs/finding-the-frame.md).
+
+- **Setup in a terminal** finds the Frame by IP as well as by name, and asks if
+  more than one may be answering. It shows the address and asks before it uses
+  the Developer Mode password, and saves the `ssh frame` alias once a login has
+  worked. `scripts/connect.sh` runs the same setup if Python 3.9 or later is
+  installed; without it, it finds the Frame as before. See
   [How the apps find the Frame](docs/finding-the-frame.md).
 
 - **SteamVR stream check** in the Windows and Linux Wireless Adapter doctors

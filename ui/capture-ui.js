@@ -659,11 +659,11 @@
     }
 
     // ---- Auto-sync ----
-    let syncRevision = 0, syncSaving = false, syncRetry = false;
+    let syncRevision = 0, syncSaving = false, syncPoll = true;
     const unconfirmed = new Set();
     function renderAutoSync(s) {
       autoSync.s = s;
-      syncRetry = false;
+      syncPoll = true;
       for (const box of unconfirmed) box.indeterminate = box.disabled = false;
       unconfirmed.clear();
       if ($("syncShots")) $("syncShots").checked = s.screenshots;
@@ -671,8 +671,8 @@
       if ($("syncResume")) $("syncResume").hidden = !(s.paused || s.error);
       const on = s.screenshots || s.clips, lines = [];
       if (s.paused) lines.push(s.paused);
-      else if (s.error) lines.push(`Last problem: ${s.error}`);
-      if (s.running || s.pending) lines.push("Copying…");
+      if (s.error && s.error !== s.paused) lines.push(`Last problem: ${s.error}`);
+      if (!s.paused && (s.running || s.pending)) lines.push("Copying…");
       if (s.copied_time) lines.push(`Last copied ${s.copied} file${s.copied === 1 ? "" : "s"} on ${syncWhen(s.copied_time)}.`);
       if (on && s.checked) lines.push(`Last checked ${syncWhen(s.checked)}.`);
       if (on && s.waiting) lines.push(`${s.waiting} clip${s.waiting === 1 ? " is" : "s are"} still being written; copied once Steam finishes.`);
@@ -680,7 +680,9 @@
         const since = s.sinceByKind?.[kind] ?? s.since;
         if (s[key] && since) lines.push(`Copying new ${label} since ${syncWhen(since)}.`);
       }
-      if ($("syncStatus")) $("syncStatus").textContent = lines.length ? lines.join(" ") : "Off.";
+      if ($("syncStatus")) $("syncStatus").textContent = s.problem === "it's damaged" ? "Off, because the file with these settings is damaged. Choose again to turn it on."
+        : s.problem ? `Off, because Frame Control can't read the file with these settings (${s.problem}).`
+        : lines.length ? lines.join(" ") : "Off.";
       for (const [id, key, what] of [["shotsSyncNote", "screenshots", "New screenshots"], ["clipsSyncNote", "clips", "New Steam clips"]]) {
         if ($(id)) {
           $(id).hidden = !s[key] || !!HOST.mobile;
@@ -717,7 +719,7 @@
       } catch (e) {
         if (revision !== syncRevision) return;
         if (retrySwitch && e.stale) return loadAutoSync(false);
-        syncRetry = e.status !== 400;
+        syncPoll = e.status !== 400;  // The headset-only page cannot copy to a computer.
         for (const id of ["shotsSyncNote", "clipsSyncNote", "syncResume"]) if ($(id)) $(id).hidden = true;
         if ($("syncStatus")) $("syncStatus").textContent = "Couldn’t confirm automatic copying settings.";
         for (const id of ["syncShots", "syncClips"]) {
@@ -1110,8 +1112,8 @@
       if (deps.startPolling !== false) {
         shotsPollInterval = setInt(() => { if (shouldPollShots()) loadShots(true); }, SHOTS_POLL_MS);
         autoSyncInterval = setInt(() => {
-          const s = autoSync.s;
-          if (!(doc && doc.hidden) && (syncRetry || s && (s.screenshots || s.clips || s.pending || s.running))) loadAutoSync();
+          // A disconnect or unreadable settings file can temporarily look like Off.
+          if (syncPoll && !doc?.hidden) return loadAutoSync();
         }, 20000);
         if (shotsPollInterval && typeof shotsPollInterval.unref === "function") shotsPollInterval.unref();
         if (autoSyncInterval && typeof autoSyncInterval.unref === "function") autoSyncInterval.unref();

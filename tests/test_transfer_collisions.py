@@ -230,7 +230,7 @@ class TransferCollisions(unittest.TestCase):
                         argv = [*argv[:-1], f"( {command} ) || exit $?; echo '{message}' >&2; exit {code}"]
                     return launch(argv, **kwargs)
 
-                link = SimpleNamespace(gen=7, lost=lambda *args: None)
+                link = SimpleNamespace(gen=7, lost=lambda *args: None, reg=SimpleNamespace(pins_ready=lambda: True))
                 with self.subTest(code=code, drop=drop), patch.object(server, 'LINK', link), \
                         patch.object(server.frame_host, 'WINDOWS', True), \
                         patch.object(server.subprocess, 'Popen', side_effect=lose_reply):
