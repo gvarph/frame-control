@@ -276,6 +276,72 @@ class AutoSyncTest(unittest.TestCase):
         self.sync.tick()
         self.assertEqual(self.frame.saved, [])
 
+    def test_saved_by_hand_survives_a_peer_check_and_restart_after_deletion(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            with self.subTest(kind=kind):
+                self.frame = FakeFrame()
+                path = self.dir / f"{kind}.json"
+                sync = self.make(path)
+                sync.update({key: True})
+                saved = item(1, NOW + 5, saved=True)
+                setattr(self.frame, kind, [saved])
+                peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                   lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 10)
+                sync.clock = lambda: NOW + 20
+                self._during_stage(sync, peer.tick, sync.tick)
+                self.assertEqual(sync.state()["checked"], NOW + 10)
+                saved["saved"] = False  # deleted here after the check
+                fresh = self.make(path)
+                fresh.tick()
+                self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                self.assertFalse(saved["saved"])
+                self.assertEqual(fresh._synced("frame-a", kind), {saved["id"]})
+                self.assertEqual(fresh._synced("frame-b", kind), set())
+
+    def test_observed_history_keeps_peer_choices_pause_and_other_captures(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        self.frame.shots = [shot(1, NOW + 5, saved=True), shot(2, NOW + 6)]
+        peer = self.make()
+        peer.clock = lambda: NOW + 10
+        peer_state = {}
+
+        def save_in_other_window():
+            peer._mark("frame-a", "shots", ["other"])
+            peer._mark("frame-b", "shots", ["different headset"])
+            peer.update({"screenshots": False})
+            peer.tick()  # record the other window's check time
+            self.frame.clips = [clip(1, NOW + 7)]
+            with mock.patch.object(peer, "space", return_value=0):
+                peer.tick()
+            peer_state.update(json.loads(peer.path.read_bytes()))
+
+        self._during_stage(self.sync, save_in_other_window, self.sync.tick)
+        self.assertTrue(peer_state["paused"])
+        self.assertEqual(peer_state["checked"], NOW + 10)
+        self.assertFalse(peer_state["screenshots"])
+        peer_state["synced"]["frame-a"]["shots"].append(self.frame.shots[0]["id"])
+        self.assertEqual(json.loads(self.sync.path.read_bytes()), peer_state)
+        self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+
+    def test_same_observation_in_two_windows_needs_only_one_publication(self):
+        self.sync.update({"screenshots": True})
+        self.frame.shots = [shot(1, NOW + 5, saved=True)]
+        peer = self.make()
+        with mock.patch.object(os, "replace", wraps=os.replace) as publish:
+            self._during_stage(self.sync, lambda: peer._mark("frame-a", "shots", [self.frame.shots[0]["id"]]),
+                               self.sync.tick)
+        publish.assert_called_once()
+        self.assertEqual(self.make()._synced("frame-a", "shots"), {self.frame.shots[0]["id"]})
+
+    def test_history_merge_does_not_restore_ids_evicted_by_the_peer(self):
+        with mock.patch.object(fa, "KEEP", 3):
+            self.sync._mark("frame-a", "shots", ["oldest", "older", "old"])
+            peer = self.make()
+            self._during_stage(self.sync, lambda: peer._mark("frame-a", "shots", ["peer1", "peer2", "peer3"]),
+                               lambda: self.sync._mark("frame-a", "shots", ["local"]))
+            self.assertEqual(json.loads(self.sync.path.read_bytes())["synced"]["frame-a"]["shots"],
+                             ["peer2", "peer3", "local"])
+
     def test_remembered_per_headset(self):
         self.sync.update({"screenshots": True})
         self.frame.shots = [shot(1, NOW + 5)]

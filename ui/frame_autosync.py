@@ -177,12 +177,13 @@ class AutoSync:
             self._problem = None
 
     def _refresh(self, *, force=False):
-        """Retire a stale pass and use the same validation as startup. Keep completed work."""
+        """Return whether we reloaded the file and whether we added local IDs to that snapshot."""
         current = frame_host.load_saved(self.path)
         # Python considers True and 1 equal. A change of JSON type needs startup validation too.
         if not force and json.dumps(current) == json.dumps(self._disk):
-            return False
+            return False, False
         self._revision += 1
+        previous = self._disk[0] if not self._replacing_damage else None
         copied, self._s = self._s["synced"], self._load(current)
         if self._problem:
             self._manual_device = None
@@ -196,14 +197,21 @@ class AutoSync:
             if self._pending_off:
                 self._apply_switches(dict.fromkeys(self._pending_off, False))
         self._retire_pause()
+        # Keep all history through an unreadable file. Otherwise merge only local
+        # additions, so older IDs the peer evicted don't displace its newer ones.
+        baseline = previous.get("synced") if previous and not self._problem else None
+        history_added = False
         for device, per in copied.items():
+            before = (baseline or {}).get(device) or {}
             for kind, ids in per.items():
-                known = self._s["synced"].setdefault(device, {}).setdefault(kind, [])
-                there = set(known)
-                known.extend(i for i in ids if i not in there)
-                del known[:-KEEP]
-
-        return True
+                known = self._s["synced"].get(device, {}).get(kind, [])
+                seen = set(known)
+                seen.update(before.get(kind) or ())
+                new = [i for i in ids if i not in seen]
+                if new:
+                    self._s["synced"].setdefault(device, {})[kind] = (known + new)[-KEEP:]
+                    history_added = True
+        return True, history_added
 
     def _apply_switches(self, changes):
         was = self.enabled()
@@ -263,7 +271,8 @@ class AutoSync:
                 tmp_text = json.dumps(staged, indent=1)
                 tmp.write_text(tmp_text, encoding="utf-8")
                 with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
-                    if self._refresh():
+                    refreshed, history_added = self._refresh()
+                    if refreshed:
                         if self._problem:
                             if resume is not None or enables:
                                 raise frame_host.CantReplace("Can't read the copy settings. Check them and try again.")
@@ -271,7 +280,7 @@ class AutoSync:
                         # _refresh already applied the disables that still belong to this period.
                         if enables:
                             self._apply_switches(enables)
-                        elif resume is None and not self._pending_pause and not self._pending_off:
+                        elif not history_added and resume is None and not self._pending_pause and not self._pending_off:
                             return
                         staged = self._snapshot(resume)
                         tmp_text = json.dumps(staged, indent=1)
