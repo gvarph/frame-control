@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Phone notifications** now show new messages in a chat that already has a
+  notification on the phone. Before, only the first message in a chat could show,
+  and none if the chat's notification was there when the phone connected. If phone
+  notifications are already on, restart the headset after updating, then open
+  **Tools → Phone notifications** in the updated app. Tested with a simulated
+  phone and KDE Connect 24.02 on a PC, not yet with a real phone or on a Frame.
+
+- **Copy to this computer** checks its settings again if you switch headsets
+  while they load. An earlier reply can no longer undo what the checkboxes
+  show after you save a change. Copy and Resume commands run only once.
+
+- **Live video** now says when switching headsets or starting another view
+  interrupts startup. It used to report a 20-second wait even when the stream
+  ended right away.
+
 - **Show Server Log** keeps recent diagnostics without carrying the entire log
   from one desktop session to the next. When the server starts and its log is
   over 1 MiB, it keeps the latest 256 KiB. The log can still grow during a session.
@@ -22,6 +37,15 @@
   take the whole file for empty, and pairing in **Set Up Connection** then replaced your
   other entries. If the file can't be read, or something else is between the marks of
   Frame Control's own block, nothing is changed in it now, and setup says why.
+
+- **Sources** keeps the GitHub access token you're typing when a search or
+  refresh finishes. It isn't saved until you choose **Save**. Closing Sources
+  or switching headsets clears the unsaved token.
+
+- **PC in the headset** on Windows lets you switch monitors without taking
+  off the headset. Choose **Show** beside **Switch screens in VR**, then
+  pick a numbered display in the panel. If that screen disconnects, the
+  panel tells you which one it switched to. You can still share just one screen.
 
 - **Decky**, the **VR panel** and **Optional VR software** follow you when you
   switch headsets. They used to keep the old headset's details and the box you
@@ -69,6 +93,15 @@
   Checked with real network counters on a Linux PC. Not tried with a Steam
   Wireless Adapter or during a SteamVR session.
   [How it works](docs/wireless-traffic.md).
+
+- **The offline banner** now clears as soon as the page hears that Frame
+  Control has reconnected after a server restart. Previously it could remain
+  visible for up to eight seconds while the header already said **Connected**.
+
+- **Report an APK** keeps your unfinished report on this page if another window
+  switches headsets. Switch back and open the same app and version, or choose
+  the draft under **Report an APK**. Nothing is sent until you save. Cancelling
+  the report or reloading the page discards the draft.
 
 - **Microphone & audio routing** in Control Center compares the Frame's audio
   before and after you switch apps, open the dashboard, join a call or

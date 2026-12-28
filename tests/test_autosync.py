@@ -502,6 +502,24 @@ class AutoSyncTest(unittest.TestCase):
                 sync.tick()
                 self.assertEqual(self.frame.saved, [("frame-a", [shot(1, 0)["id"]])])
 
+    def test_queued_manual_copy_waits_for_original_headset_with_both_settings_off(self):
+        sync, frame = self.sync, self.frame
+        self.assertFalse(sync.state()["screenshots"] or sync.state()["clips"])
+        sync.copy_all()
+        frame.device = "frame-b"
+        frame.shots, frame.clips = [shot(1, NOW - 20)], [clip(1, NOW - 20)]
+        sync.tick()
+        self.assertEqual(frame.calls, [])
+        self.assertFalse(sync.state()["pending"])
+        frame.device = "frame-a"
+        frame.shots, frame.clips = [shot(2, NOW - 20)], [clip(2, NOW - 20)]
+        self.assertTrue(sync.state()["pending"])
+        sync.tick()
+        sync.tick()
+        self.assertEqual(frame.saved, [("frame-a", [frame.shots[0]["id"]])])
+        self.assertEqual(frame.exported, [("frame-a", frame.clips[0]["id"])])
+        self.assertFalse(sync.state()["pending"])
+
     def test_manual_copy_and_retries_wait_for_the_requested_headset(self):
         for when in ("queued", "listing", "failed", "resume", "unsettled"):
             with self.subTest(when=when):
@@ -1204,7 +1222,7 @@ const ui = CaptureUI.mount({
   await poll();
   assert.equal(reads, 1);
   document.hidden = false;
-  status = {pending: true, paused: 'Disk full'};
+  status = {pending: true, paused: 'Disk full', screenshots: false, clips: false};
   await poll();
   assert.match(nodes.syncStatus.textContent, /Disk full/);
   assert.doesNotMatch(nodes.syncStatus.textContent, /Copying…/);
