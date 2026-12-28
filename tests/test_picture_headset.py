@@ -326,7 +326,7 @@ class PicturesAcrossASwitch(HeadsetPair):
             self.assertEqual(self.get("/api/clips", self.a)[0], 409)
             self.assertEqual(json.loads(self.get("/api/clips")[1]), {"of": self.b})
 
-    def defer_alias(self):
+    def hold_alias(self):
         link = self.link
         link.override = link.session_alias = "test-alias"
         with mock.patch.object(server.frame_link, "ssh_g", return_value=("192.0.2.41", 22, "tester", False)), \
@@ -338,6 +338,10 @@ class PicturesAcrossASwitch(HeadsetPair):
         self.install = contextlib.ExitStack()
         self.addCleanup(self.install.close)
         self.install.enter_context(server.working(old))
+        return old
+
+    def defer_alias(self):
+        old, link = self.hold_alias(), self.link
         fd = server.frame_devices
         fd.ssh_config().write_text("\n".join([fd.begin_mark("test-alias"), "Host test-alias",
             "  HostName 192.0.2.42", "  User tester", "  Port 22", fd.end_mark("test-alias"), ""]), encoding="utf-8")
@@ -347,6 +351,53 @@ class PicturesAcrossASwitch(HeadsetPair):
         saved = link.active_device()["id"]
         self.assertNotEqual(saved, old)
         return old, saved
+
+    def test_wizard_save_keeps_the_alias_active_and_the_saved_headset_selectable(self):
+        old = self.hold_alias()
+        setup = server.frame_setup
+        path = "/api/setup/pair-devkit"
+        with mock.patch.object(setup, "ensure_keys", return_value={"devkit_pub": "ssh-rsa fixture", "comment": "fixture"}), \
+                mock.patch.object(setup.frame_connect, "fetch_login", return_value="tester"), \
+                mock.patch.object(setup.frame_connect, "register", return_value=(True, "Registered")), \
+                mock.patch.object(server.frame_devices, "seed_pin", return_value=False):
+            code, approved = self.post(path, {"alias": "test-alias", "host": "192.0.2.42", "defer_activation": True})
+            self.assertEqual(code, 200)
+            code, paired = self.post(path, {"approval": approved["approval"]})
+        self.assertEqual(code, 200)
+        self.assertIsNone(paired["route_generation"])
+        saved = paired["device"]["id"]
+        use = {"action": "use", "id": saved, "pairing_id": paired["pairing_id"]}
+        self.link.watch_config()
+        self.assertFalse(self.link.deferred)  # the wizard already imported the block
+        self.assertEqual(self.post("/api/devices", use)[0], 400)
+        code, renamed = self.post("/api/devices", {"action": "update", "id": saved, "name": "Renamed"})
+        self.assertEqual(code, 200)
+        self.assertEqual(renamed["active"], old)
+        for busy in (True, False):
+            if not busy:
+                self.install.close()
+                self.link.watch_config()
+            connection = json.loads(self.get("/api/connection")[1])
+            view = json.loads(self.get("/api/devices")[1])
+            self.assertEqual(view["active"], connection["device"]["id"])
+            self.assertEqual([d["id"] for d in view["devices"] if d["active"]], [old])
+            entry = next(d for d in view["devices"] if d["id"] == saved)
+            self.assertEqual((entry["name"], entry["active"]), ("Renamed", False))
+            self.assertEqual(self.get("/api/screenshot", old)[0], 200)
+            self.assertEqual(self.connections[-1][1], "192.0.2.41")
+            self.assertEqual(self.get("/api/screenshot", saved)[0], 409)
+            for target in (old, saved):
+                self.assertEqual(self.post("/api/volume", {"muted": True}, target)[0], 409)
+        code, result = self.post("/api/devices", use)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["active"], saved)
+        self.assertEqual(self.link.snapshot()["device"]["id"], saved)
+        self.assertIn("HostName=192.0.2.42", server.SSH)
+        self.assertEqual(self.get("/api/screenshot", old)[0], 409)
+        self.assertEqual(self.switch(self.b)[0], 200)
+        self.assertEqual(self.get("/api/screenshot", saved)[0], 409)
+        self.assertEqual(self.switch(saved)[0], 200)  # the Devices button has no wizard token
+        self.assertIn("HostName=192.0.2.42", server.SSH)
 
     def test_deferred_rename_keeps_the_route_and_published_identity_together(self):
         old, saved = self.defer_alias()

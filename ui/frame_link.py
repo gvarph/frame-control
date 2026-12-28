@@ -2032,11 +2032,13 @@ def devices_view(link):
                     for d in snap["devices"]}
     except OSError:
         snap, active, pins = link.reg.snapshot(), link.active_device(), {}
-    # Importing an alias creates a saved entry before an ongoing install can leave the bare route.
-    # Take the route lock only after releasing the registry snapshot.
-    with link.route_lock:
-        if link.deferred and link.routed_device and link.routed_device.get("transient"):
-            active = link.routed_device
+    # The wizard imports directly, so the watcher may never set deferred. Keep the
+    # routed identity in use until activation, with the saved entry available to select.
+    # Release the registry snapshot before taking the connector locks.
+    with link.route_lock, link.cond:
+        routed = link.routed_device
+        if routed and routed["id"] == (link.state["device"] or {}).get("id"):
+            active = routed
     networks = {nid: n for nid, n in (snap.get("networks") or {}).items() if isinstance(nid, str) and isinstance(n, dict)}
     names = {nid: link.reg.network_name(dict(n, id=nid)) for nid, n in networks.items()}
     devices = []

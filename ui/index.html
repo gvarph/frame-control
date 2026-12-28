@@ -2261,11 +2261,15 @@ function homeAudioReady() {
     Number.isFinite(v?.level) && v.level >= 0 && typeof v.muted === "boolean";
 }
 let homeAudioRead = null;
-const pendingMutes = new Set();
+// Each target waits for a valid sample requested after its write finished.
+// A reconnect can retire the original readback and supply that sample instead.
+const pendingMutes = new Map();
 function renderHomeAudio() {
-  const ready = homeAudioReady();
+  const ready = homeAudioReady(), device = window.connDevice;
+  if (ready && stateRead.connected && pendingMutes.has(device) && stateRead.request > pendingMutes.get(device))
+    pendingMutes.delete(device);
   $("vol").disabled = !ready;
-  $("muteBtn").disabled = !ready || pendingMutes.has(window.connDevice);
+  $("muteBtn").disabled = !ready || pendingMutes.has(device);
   if (!ready) {
     clearTimeout(volTimer); volTimer = null;
     setVolume(0, true);
@@ -2297,14 +2301,15 @@ $("muteBtn").onclick = async () => {
   const device = window.connDevice;
   if (!homeAudioReady() || pendingMutes.has(device)) return renderHomeAudio();
   const muted = !state.volume.muted;
-  pendingMutes.add(device);
+  pendingMutes.set(device, Infinity);
   renderHomeAudio();
   try {
     await act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }, device));
-    if (device === window.connDevice) await refreshAfterAudio();
   } finally {
-    pendingMutes.delete(device);
-    renderHomeAudio();
+    if (device === window.connDevice) {
+      pendingMutes.set(device, connUI.statusRequest);
+      await refreshAfterAudio();
+    } else pendingMutes.delete(device);
   }
 };
 $("clipSend").onclick = () => {

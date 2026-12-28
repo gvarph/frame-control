@@ -923,3 +923,72 @@ test('Home mute cannot unlock a different pending target after A-B-A', async t =
   f.requests.shift().resolve({...sample(),volume:null}); await a;
   assert.equal(button.disabled,true);
 });
+
+for (const order of ['retired first','replacement first','failed replacement','no audio']) {
+  test(`Home mute waits for a current reading after same-route reconnect, ${order}`, async t => {
+    const f = sharedPage(), c = f.context, button = f.element('muteBtn');
+    t.after(() => f.connUI.destroy());
+    const connection = (phase,status_id) => f.connUI.onConnection({phase,status_id,route_generation:1,
+      device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+    const writes = () => f.writes.filter(w=>w.path==='/api/volume').map(w=>w.body.muted);
+    connection('connected','first');
+    const first = f.refresh();
+    f.requests.shift().resolve({...sample(),volume:{level:.5,muted:true}});
+    await first;
+    const unmute = button.onclick(); await flush();
+    const retired = f.requests.shift();
+    connection('connecting',null);
+    connection('connected','second');
+    const current = f.refresh(), replacement = f.requests.shift();
+    if (order !== 'replacement first') {
+      retired.resolve(sample()); await unmute;
+      f.connUI.renderHome();
+      assert.equal(button.disabled,true);
+      void button.onclick();
+      assert.deepEqual(writes(),[false]);
+    }
+    if (order === 'failed replacement') replacement.reject(Error('offline'));
+    else replacement.resolve(order === 'no audio' ? {...sample(),volume:null} : sample());
+    await current;
+    if (order === 'failed replacement' || order === 'no audio') {
+      assert.equal(button.disabled,true);
+      void button.onclick();
+      assert.deepEqual(writes(),[false]);
+      const recovery = f.refresh();
+      f.requests.shift().resolve(sample()); await recovery;
+    }
+    assert.equal(button.disabled,false);
+    const mute = button.onclick(); await flush();
+    if (order === 'replacement first') {
+      retired.resolve({...sample(),volume:{level:.4,muted:true}}); await unmute;
+      assert.equal(button.disabled,true);
+    }
+    assert.deepEqual(writes(),[false,true]);
+    f.requests.shift().resolve({...sample(),volume:{level:.4,muted:true}}); await mute;
+    assert.equal(button.disabled,false);
+  });
+}
+
+test('Home mute waits for the connected attempt if the write finishes while reconnecting', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), write = deferred();
+  t.after(() => f.connUI.destroy());
+  const event = (phase,status_id) => f.connUI.onConnection({phase,status_id,route_generation:1,
+    device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+  const api = c.api;
+  c.api = (path,...args) => path === '/api/volume' ? write.promise : api(path,...args);
+  event('connected','first');
+  const initial = f.refresh();
+  f.requests.shift().resolve({...sample(),volume:{level:.5,muted:true}}); await initial;
+  const command = button.onclick();
+  event('connecting',null);
+  write.resolve({}); await flush();
+  if (f.requests.length) f.requests.shift().resolve(sample());
+  await command;
+  assert.equal(button.disabled,true);
+  event('connected','second');
+  const current = f.refresh();
+  f.connUI.renderHome();
+  assert.equal(button.disabled,true);
+  f.requests.shift().resolve(sample()); await current;
+  assert.equal(button.disabled,false);
+});

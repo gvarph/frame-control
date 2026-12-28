@@ -111,7 +111,7 @@
   display keeps the density you typed. If the instance changed, choose
   which one to use before applying the density. Loading your apps no longer
   moves the Home volume slider back after you adjust it. Mute waits for the
-  new reading before accepting another change.
+  new reading before accepting another change, even across a reconnect.
 
 - **Apps** checks what's installed when a headset is identified or switched.
   Featured apps, Meta and Quest wait for that check before offering an
@@ -124,7 +124,9 @@
   it's refused. Live isn't covered while it shares the picture of a running OBS
   stream. Saving and renaming a headset during an install keeps the current
   headset visible until the install finishes. You can still capture the
-  headset view while you wait. Tested with simulated headsets.
+  headset view while you wait. If Set Up Connection saved the headset
+  during the install, you can select it in Devices afterward.
+  Tested with simulated headsets.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app

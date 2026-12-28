@@ -165,7 +165,7 @@
     const cd = { editing: null, editDev: null, session: 0, sig: "", phase: null };
     let devicesSeq = 0;
 
-    let refreshing = null, pollTimer = null, statusGeneration = 0;
+    let refreshing = null, pollTimer = null, statusGeneration = 0, statusRequest = 0;
     let comfortBusy = false, comfortSeen = new Set(), comfortSession = null, comfortHydrated = false, comfortActive = false;
     let comfortRevision = 0, comfortChanging = 0, comfortEpoch = 0;
     let comfortGeneration = null;
@@ -344,7 +344,7 @@
 
     function refresh() {
       if (refreshing) return refreshing;
-      const current = statusGuard();
+      const request = ++statusRequest, current = statusGuard();
       const route = link.s;
       const setup = win.frameSetupWizard?.state;
       const verify = setup?.open && setup.connection?.generation != null && route?.phase === 'connected';
@@ -364,7 +364,9 @@
           const sample = verify ? result.sample : result;
           shared.state = sample;
           shared.stateReceivedAt = Date.now();
-          shared.stateRead = { valid: true, error: null, device: win.connDevice };
+          // A poll during reconnect can answer before the new attempt is established.
+          const connected = !route || route.local || route.phase === "connected";
+          shared.stateRead = { valid: true, error: null, device: win.connDevice, request, connected };
           renderStatus(shared.state);
           win.frameStoreUI?.updateSteamOwnership?.();
           setConn(true, shared.state.hostname);
@@ -1337,6 +1339,13 @@
       }
       el.dataset.dev = d.id;
       if (d.transient) {
+        const saved = dv.list.find(other => !other.transient && other.alias === d.alias);
+        if (saved && d.active) {
+          el.innerHTML = `<div class="shelf-head"><h2>${esc(d.name)}</h2></div>
+            <div class="sub">Still using the previous connection. When the current task finishes, choose
+              <strong>Use this headset</strong> next to ${esc(saved.name)} to connect to the saved address.</div>`;
+          return;
+        }
         el.innerHTML = `<div class="shelf-head"><h2>${esc(d.name)}</h2></div>
           <div class="sub">This is the <code>${esc(d.alias)}</code> SSH alias, which Set Up Connection hasn't configured, so
             ssh's own settings decide where it goes. Run Set Up Connection to manage its addresses here.</div>
@@ -1740,6 +1749,7 @@
     return {
       PAGES, SECONDARY_PAGES, SECTION_PAGE, TOOL_TITLES,
       link, dv, cd, workspace, tabDirty, tabsSeen, tabsPending, desktopBattery, shared,
+      get statusRequest() { return statusRequest; },
       get page() { return page; },
       set page(v) { page = v; },
       get comfortActive() { return comfortActive; },
