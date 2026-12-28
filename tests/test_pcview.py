@@ -513,6 +513,31 @@ class MonitorTests(unittest.TestCase):
             mock.call(key=(164, 0, 0)), mock.call(key=(9, 0, 0)),
             mock.call(key=(9, 0, 2)), mock.call(key=(164, 0, 2))])
 
+    def test_rejected_ctrl_click_cannot_move_or_click_before_plain_focus_click(self):
+        ws = mock.Mock()
+        session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})
+        session.produce = lambda: None
+        self.windows.user.MonitorFromWindow.side_effect = [9, 4]
+        self.windows.user.GetSystemMetrics.side_effect = lambda i: [0, 0, 1920, 1080][i-76]
+        ctrl = dict(t='k', e='down', code='ControlLeft', mods=['ctrl'])
+        click = dict(t='m', e='down', b=0, x=0, y=0, mods=['ctrl'])
+        drag = dict(t='m', e='move', b=0, x=1, y=1)
+        up = dict(t='m', e='up', b=0, x=0, y=0)
+        # Focus rejected Ctrl. A plain click can restore focus, then a new
+        # Ctrl-click works even if Ctrl is released before the mouse.
+        ws.receive.side_effect = [
+            ctrl, click, drag, up, dict(ctrl, e='up'), dict(click, mods=[]), up,
+            ctrl, click, drag, dict(ctrl, e='up'), up, ConnectionError('closed')]
+        with self.assertRaises(ConnectionError):
+            session.start()
+        ws.send.assert_any_call(dict(t='focus-screen'))
+        move = mock.call(mouse=(0, 0, 0, 0xc001))
+        down, release = mock.call(mouse=(0, 0, 0, 2)), mock.call(mouse=(0, 0, 0, 4))
+        self.assertEqual(self.windows.send.call_args_list, [
+            move, down, move, release, mock.call(key=(162, 0, 0)),
+            move, down, mock.call(mouse=(65535, 65535, 0, 0xc001)),
+            mock.call(key=(162, 0, 2)), move, release])
+
     def test_unmatched_release_cannot_move_the_pointer(self):
         target = capture.WindowsInput(self.windows, self.host.source('display:all', 'display:9'))
         self.windows.user.GetSystemMetrics.side_effect = [-2160, -800, 4080, 3840]

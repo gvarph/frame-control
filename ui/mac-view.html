@@ -170,8 +170,11 @@ function send(obj) {
 
 // Keep the panel ticket and Stop target fixed. A fresh socket gives the
 // selected screen its own decoder, input bounds and held-key lifetime.
-for (const type of ["pointermove", "pointerdown", "pointerup", "wheel", "keydown", "keyup"])
+for (const type of ["pointermove", "pointerdown", "wheel", "keydown"])
   monitors.addEventListener(type, e => e.stopPropagation());
+// A press sent to the PC still belongs to it if focus moves to the picker.
+monitors.addEventListener("keyup", e => { if (!pressedKeys.has(e.code)) e.stopPropagation(); });
+monitors.addEventListener("pointerup", e => { if (!pressedPointers.has(e.pointerId)) e.stopPropagation(); });
 function showMonitors(m) {
   monitor = m.active;
   monitors.hidden = m.screens.length < 2;
@@ -294,6 +297,7 @@ function windowSwitchEvents(hostName) {
   ];
 }
 switchButton.addEventListener("click", () => {
+  if (canSwitch) switchButton.blur();
   if (!ws || ws.readyState !== 1) return show("Connect to your computer before switching windows.", 4000);
   if (waitingForPicture) return;
   // The switching panel can reconnect mid-chord. Send one request so
@@ -569,6 +573,8 @@ addEventListener("pointermove", e => {
   const p = toPicture(e);
   if (!p.inside && !e.buttons) return;
   pendingMove = { t: "m", e: "move", x: p.x, y: p.y };
+  // Distinguish a drag from hover if the PC rejected the button press.
+  if (canSwitch && e.buttons) pendingMove.b = pressedPointers.get(e.pointerId);
   if (moveQueued) return;
   const wait = lastMove + 8 - performance.now();
   if (wait <= 0) return flushMove();
@@ -580,17 +586,23 @@ addEventListener("pointerdown", e => {
   const p = toPicture(e);
   if (!p.inside) return;
   if (casting) c.focus();
-  if (e.pointerId !== undefined) try { c.setPointerCapture(e.pointerId); } catch (err) {}
+  e.preventDefault();
   pendingMove = null;
   const b = e.button < 0 ? 0 : e.button;
-  if (canSwitch) pressedPointers.set(e.pointerId, b);
-  send(stamp({ t: "m", e: "down", b, x: p.x, y: p.y }, e));
-  e.preventDefault();
+  const m = { t: "m", e: "down", b, x: p.x, y: p.y };
+  if (canSwitch) {
+    // preventDefault cancels the normal focus transfer away from a button.
+    document.activeElement?.blur();
+    m.mods = mods(e);
+    if (!modifiersHeld(m.mods)) return;
+    pressedPointers.set(e.pointerId, b);
+  }
+  if (e.pointerId !== undefined) try { c.setPointerCapture(e.pointerId); } catch (err) {}
+  send(stamp(m, e));
 });
 addEventListener("pointerup", e => {
-  if (ignorePointer(e)) return;
   const b = e.button < 0 ? 0 : e.button;
-  if (canSwitch && pressedPointers.get(e.pointerId) !== b) return;
+  if (canSwitch ? pressedPointers.get(e.pointerId) !== b : ignorePointer(e)) return;
   pressedPointers.delete(e.pointerId);
   const p = toPicture(e);
   send({ t: "m", e: "up", b, x: p.x, y: p.y });
@@ -622,8 +634,13 @@ addEventListener("wheel", e => {
 function mods(e) {
   return ["shift", "ctrl", "alt", "meta"].filter(m => e[m + "Key"]);
 }
+function modifiersHeld(requested, pressing) {
+  // A modifier's own keydown includes its flag before we record the press.
+  return requested.every(mod => modifierCodes[mod].some(code => code === pressing || pressedKeys.has(code)));
+}
 function onKey(e, down) {
-  if (e.target === switchButton) return;  // let Enter/Space activate the button
+  const releasing = !down && pressedKeys.has(e.code);
+  if (!releasing && e.target === switchButton) return;  // let Enter/Space activate the button
   if (casting) {
     if (!controlling || !e.isTrusted || e.target !== c || document.activeElement !== c) return;
     if (e.code === "Escape") return stopControl();
@@ -634,18 +651,15 @@ function onKey(e, down) {
     return e.preventDefault();
   }
   // Ctrl+Alt+Shift+S shows the numbers; it isn't sent to the Mac.
-  if (e.code === "KeyS" && e.ctrlKey && e.altKey && e.shiftKey) {
+  if (!releasing && e.code === "KeyS" && e.ctrlKey && e.altKey && e.shiftKey) {
     if (down) showHud(hud.hidden);
     return e.preventDefault();
   }
   const m = { t: "k", e: down ? "down" : "up", code: e.code, key: e.key, mods: mods(e) };
   if (canSwitch) {
     if (waitingForPicture || ((!down || e.repeat) && !pressedKeys.has(e.code))) return e.preventDefault();
-    // Modifier flags can outlive a connection. A modifier's own keydown
-    // already includes its flag, even before we record that press.
     if (down) {
-      const held = mod => modifierCodes[mod].some(code => code === e.code || pressedKeys.has(code));
-      if (!m.mods.every(held)) return e.preventDefault();
+      if (!modifiersHeld(m.mods, e.code)) return e.preventDefault();
       pressedKeys.add(e.code);
     } else pressedKeys.delete(e.code);
     if (e.repeat) m.repeat = true;

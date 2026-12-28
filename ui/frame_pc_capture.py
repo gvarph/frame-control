@@ -367,6 +367,18 @@ class WindowsInput:
         focused = user.MonitorFromWindow(user.GetForegroundWindow(), 0)
         return self.source['src'] == f'display:{focused}'
 
+    def modifiers_held(self, m, pressing=None):
+        # Focus may have rejected a modifier the viewer sent. Only injected
+        # keys count, plus the modifier being pressed now.
+        mods = m.get('mods', [])
+        if not isinstance(mods, list):
+            return False
+        for mod in mods:
+            pair = self.MODIFIERS.get(mod, ()) if isinstance(mod, str) else ()
+            if pressing not in pair and self.keys.isdisjoint(pair):
+                return False
+        return True
+
     def focus(self):
         if not self.source['src'].startswith('window:'):
             return
@@ -387,10 +399,13 @@ class WindowsInput:
             for code, event in (('AltLeft', 'down'), ('Tab', 'down'), ('Tab', 'up'), ('AltLeft', 'up')):
                 self.handle(dict(t='k', code=code, e=event))
             return
-        if t == 'm' and m.get('e') == 'up' and 'monitors' in self.source:
-            button = m.get('b', 0)
-            if type(button) is not int or button not in self.buttons:
-                return  # reject before moving the cursor
+        if t == 'm' and 'monitors' in self.source:
+            if m.get('e') == 'down' and not self.modifiers_held(m):
+                return  # never turn a modified click into a plain click
+            if m.get('e') == 'up' or (m.get('e') == 'move' and 'b' in m):
+                button = m.get('b', 0)
+                if type(button) is not int or button not in self.buttons:
+                    return  # reject orphan drags and releases before moving
         if t in ('m', 'wheel'):
             nx, ny = (max(0, min(1, _finite_float(m.get(k, 0)))) for k in ('x', 'y'))
             source = self.source
@@ -429,18 +444,11 @@ class WindowsInput:
             if re.fullmatch(r'Key[A-Z]', code) or re.fullmatch(r'Digit[0-9]', code):
                 vk = ord(code[-1])
             if down and 'monitors' in self.source:
-                # Focus may have rejected a press that the viewer sent. Only
-                # injected keys count, plus the modifier being pressed now.
                 held = vk in self.keys if vk else code in self.text_codes
                 if m.get('repeat') and not held:
                     return
-                mods = m.get('mods', [])
-                if not isinstance(mods, list):
+                if not self.modifiers_held(m, vk):
                     return
-                for mod in mods:
-                    pair = self.MODIFIERS.get(mod, ()) if isinstance(mod, str) else ()
-                    if vk not in pair and self.keys.isdisjoint(pair):
-                        return
             if vk:
                 if 'monitors' in self.source and not down and vk not in self.keys:
                     return  # its press was blocked or belonged to the previous screen

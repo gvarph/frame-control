@@ -32,6 +32,8 @@ function runTimer(ms) {
 }
 const element = () => ({
   hidden: true, width: 16, height: 9, children: [],
+  focus() { viewer.document.activeElement = this; },
+  blur() { if (viewer.document.activeElement === this) viewer.document.activeElement = null; },
   addEventListener(name, fn) { this[name] = fn; },
   replaceChildren(...children) { this.children = children; },
   setAttribute(name, value) { this[name] = value; },
@@ -88,7 +90,9 @@ assert.equal(params.get('src'), 'display:all');
 assert.equal(params.get('monitor'), 'display:9');
 assert.equal(params.get('r'), 'resume');
 assert.equal(params.has('t'), false);
-const click = x => handlers.pointerdown({target: c, clientX: x, clientY: 45, button: 0, preventDefault() {}});
+const click = (x, flags = {}) => handlers.pointerdown({
+  target: c, clientX: x, clientY: 45, button: 0, preventDefault() {}, ...flags,
+});
 click(80);
 assert.equal(sent.at(-1).t, 'release', 'no input until the new picture arrives');
 control({t: 'monitors', screens: ['display:4'], active: 'display:4', fallback: true});
@@ -173,10 +177,65 @@ await test('each reported modifier is required on down, never on release', () =>
 await test('no partial Alt+Tab across the first picture', async () => {
   await reconnect();
   sent.length = 0;
+  elements.switchWindow.focus();
   elements.switchWindow.click();
   draw(1600, 900);
   await runTimer(40); await runTimer(60);
   assert.deepEqual(sent, []);
+  assert.notEqual(viewer.document.activeElement, elements.switchWindow);
+});
+
+await test('switching windows returns typing and Space to the picture', () => {
+  sent.length = 0;
+  press('ShiftLeft', true, shift);
+  elements.switchWindow.focus();
+  elements.switchWindow.click();
+  const target = viewer.document.activeElement || c;
+  press('ShiftLeft', false, {target});
+  for (const code of ['KeyA', 'Space']) {
+    press(code, true, {target});
+    press(code, false, {target});
+  }
+  assert.deepEqual(sent.map(m => m.code || m.t),
+    ['ShiftLeft', 'switch-window', 'ShiftLeft', 'KeyA', 'KeyA', 'Space', 'Space']);
+});
+
+for (const control of [elements.switchWindow, monitors]) {
+  await test(`held input releases over the ${control === monitors ? 'picker' : 'switch button'}`, () => {
+    sent.length = 0;
+    press('ShiftLeft', true, shift);
+    click(80);
+    control.focus();
+    for (const type of ['keyup', 'pointerup']) {
+      let stopped = false;
+      const event = {target: control, code: 'ShiftLeft', key: 'Shift', button: 0, clientX: 80, clientY: 45,
+        preventDefault() {}, stopPropagation() { stopped = true; }};
+      control[type]?.(event);
+      if (!stopped) handlers[type](event);
+    }
+    assert.deepEqual(sent.map(m => [m.t, m.e]), [['k', 'down'], ['m', 'down'], ['k', 'up'], ['m', 'up']]);
+    click(80); up();
+    assert.notEqual(viewer.document.activeElement, control);
+  });
+}
+
+await test('Ctrl-click needs a fresh modifier and reports it to the PC', async () => {
+  await reconnect();
+  sent.length = 0;
+  const ctrl = {ctrlKey: true};
+  press('ControlLeft', true, ctrl);
+  draw(1600, 900);
+  click(80, ctrl); up();
+  press('ControlLeft', false);
+  assert.deepEqual(sent, []);
+  press('ControlLeft', true, ctrl);
+  click(80, ctrl);
+  handlers.pointermove({target: c, clientX: 88, clientY: 45, buttons: 1, ...ctrl});
+  press('ControlLeft', false);
+  up();
+  assert.deepEqual(sent.map(m => m.e), ['down', 'down', 'move', 'up', 'up']);
+  assert.deepEqual(sent[1].mods, ['ctrl']);
+  assert.equal(sent[2].b, 0, 'the host can match a drag to an accepted press');
 });
 
 await test('a shortcut cannot finish on a replacement socket', async () => {
