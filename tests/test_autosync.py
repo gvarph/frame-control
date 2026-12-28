@@ -334,6 +334,86 @@ class AutoSyncTest(unittest.TestCase):
                     self.assertEqual(len(self.frame.saved) + len(self.frame.exported), int(history))
                     self.assertEqual(fresh._synced("frame-b", kind), {new["id"]} if history else set())
 
+    def test_other_switch_during_listing_keeps_hand_saves_but_stops_transfers(self):
+        for kind, key, other, item in (("shots", "screenshots", "clips", shot),
+                                       ("clips", "clips", "screenshots", clip)):
+            for change in ("enable", "disable", "restart"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True, other: change != "enable"})
+                    peer = self.make(sync.path)
+                    peer.clock = lambda: NOW + 10
+                    sync.clock = lambda: NOW + 20
+                    saved, pending = item(1, NOW + 5, saved=True), item(2, NOW + 6)
+                    latest = {}
+
+                    def listing(device):
+                        if change != "enable":
+                            peer.update({other: False})
+                        if change != "disable":
+                            peer.update({other: True})
+                        peer._mark(device, kind, ["from peer"])
+                        peer._mark("frame-b", kind, ["another headset"])
+                        latest.update(json.loads(sync.path.read_bytes()))
+                        return {kind: [saved, pending]}
+
+                    with mock.patch.object(sync, "list_" + kind, side_effect=listing) as listed:
+                        sync.tick()
+                    listed.assert_called_once_with("frame-a")
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertEqual(latest[other], change != "disable")
+                    latest["synced"]["frame-a"][kind].append(saved["id"])
+                    self.assertEqual(json.loads(sync.path.read_bytes()), latest)
+                    saved["saved"] = False
+                    setattr(self.frame, kind, [saved, pending])
+                    fresh = self.make(sync.path)
+                    fresh.clock = lambda: NOW + 80
+                    fresh.tick()
+                    self.assertFalse(saved["saved"])
+                    self.assertTrue(pending["saved"])
+                    self.assertEqual(len(self.frame.saved) + len(self.frame.exported), 1)
+
+    def test_other_switch_does_not_validate_a_stale_listing(self):
+        for kind, key, other, item in (("shots", "screenshots", "clips", shot),
+                                       ("clips", "clips", "screenshots", clip)):
+            for change in ("disable", "restart", "pause", "damage", "device", "request", "replace"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True})
+                    if change == "replace":
+                        sync.copy_all()
+                    peer = self.make(sync.path)
+
+                    def listing(device):
+                        peer.update({other: True})
+                        if change in ("disable", "restart"):
+                            peer.update({key: False})
+                            if change == "restart":
+                                peer.update({key: True})  # same date, new period
+                        elif change == "pause":
+                            setattr(self.frame, kind, [item(3, NOW + 7)])
+                            with mock.patch.object(peer, "space", return_value=0):
+                                peer.tick()
+                        elif change == "damage":
+                            sync.path.write_bytes(b"{")
+                        elif change == "device":
+                            self.frame.device = "frame-b"
+                        else:
+                            sync.copy_all(device)
+                        return {kind: [item(1, NOW + 5, saved=True), item(2, NOW + 6)]}
+
+                    with mock.patch.object(sync, "list_" + kind, side_effect=listing) as listed:
+                        sync.tick()
+                    listed.assert_called_once_with("frame-a")
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertFalse(sync._synced("frame-a", kind))
+                    self.assertFalse(self.make(sync.path)._synced("frame-a", kind))
+                    self.assertEqual(sync.state()["pending"], change in ("request", "replace"))
+                    if change == "damage":
+                        self.assertEqual(sync.path.read_bytes(), b"{")
+
     def test_peer_restart_or_pause_during_listing_retires_the_old_pass(self):
         for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
             for change in ("restart", "pause"):

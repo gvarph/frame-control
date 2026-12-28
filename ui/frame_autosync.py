@@ -34,6 +34,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import frame_devices
 import frame_host
@@ -90,6 +91,12 @@ def _finite_timestamp(value):
         except OverflowError:  # JSON integers can exceed the range of a float
             return None
     return None
+
+
+class _Pass(NamedTuple):
+    revision: Optional[int]  # manual copies are independent of the switches
+    request_id: int
+    periods: dict
 
 
 class AutoSync:
@@ -396,26 +403,25 @@ class AutoSync:
             if not (shots or clips) or self._s["paused"]:
                 return INTERVAL
             since = None if want_all else dict(self._s["sinceByKind"])
-            revision = None if want_all else self._revision
-            request_id = self._request_id
+            run = _Pass(None if want_all else self._revision, self._request_id,
+                        {kind: _enabled_period(self._s, kind) for kind in SWITCHES})
         if self.busy():
             return BUSY_WAIT
         with self._lock:
             self._running = True
         self._errors = []
         try:
-            copied, waiting, done = self._pass(device, shots, clips, since, revision)
+            copied, waiting, done = self._pass(device, shots, clips, since, run)
         except DiskFull as e:
             with self._lock:
-                current = device == self._manual_device if want_all else revision == self._revision
-                if current and request_id == self._request_id:
+                if self._current(device, run):
                     self._pending_pause = (e.kind, None if want_all else since[e.kind], str(e), uuid.uuid4().hex)
                     self._save()
             return INTERVAL
         except Exception as e:
             friendly = self.offline(e)
             with self._lock:
-                if request_id != self._request_id or (revision is not None and revision != self._revision):
+                if not self._current(device, run):
                     return INTERVAL
                 self._backoff = min(max(self._backoff * 2, INTERVAL * 2), MAX_BACKOFF)
                 self._s["error"] = friendly or str(e)
@@ -425,7 +431,7 @@ class AutoSync:
             with self._lock:
                 self._running = False
         with self._lock:
-            retired = request_id != self._request_id or (revision is not None and revision != self._revision)
+            retired = not self._current(device, run)
             if copied:
                 self._s.update(copied=copied, copied_time=self.clock())
             if retired:
@@ -502,42 +508,57 @@ class AutoSync:
             self._errors.append(self._failures[key])
             return False
 
-    def _interrupted(self, device, revision, *, listing=False):
+    def _current(self, device, run, *, observing=None):
+        if self._problem or self._s["paused"] or run.request_id != self._request_id:
+            return False
+        if run.revision is None:
+            return device == self._manual_device
+        # A change to the other switch retires transfers but leaves this observation valid.
+        if observing is not None:
+            return run.periods[observing] == _enabled_period(self._s, observing)
+        return run.revision == self._revision
+
+    def _interrupted(self, device, run, *, listing=False):
         if self.busy() or self.device() != device:
             return True
         with self._lock:
             self._refresh(listing=listing)
-            if self._problem or self._s["paused"]:
-                return True
-            # A peer's history or toggle change doesn't cancel a manual request.
-            # Automatic listings still belong to the settings that started them.
-            if revision is None:
-                return device != self._manual_device
-            return revision != self._revision
+            return not self._current(device, run)
 
-    def _pass(self, device, shots, clips, since, revision):
+    def _observe(self, device, kind, listing, run):
+        """Remember hand saves for this period. Only a current pass can plan transfers."""
+        if self.busy() or self.device() != device:
+            return None
+        with self._lock:
+            self._refresh(listing=True)
+            if not self._current(device, run, observing=kind):
+                return None
+            done = self._synced(device, kind)
+            self._mark(device, kind, [item["id"] for item in listing if item.get("saved")])
+            return done if self._current(device, run) else None
+
+    def _pass(self, device, shots, clips, since, run):
         """-> (copied, clips still being written, finished without stopping for other work)."""
         copied = waiting = 0
         if shots:
-            if self._interrupted(device, revision, listing=True):
+            if self._interrupted(device, run, listing=True):
                 return copied, waiting, False
             raw_shots = self.list_shots(device)
             raw_list = raw_shots.get("shots") if isinstance(raw_shots, dict) else []
             listing = [s for s in (raw_list if isinstance(raw_list, list) else [])
                        if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]
                        and _finite_timestamp(s.get("time")) is not None]
-            if self._interrupted(device, revision, listing=True):
+            done = self._observe(device, "shots", listing, run)
+            if done is None:
                 return copied, waiting, False
-            done = self._synced(device, "shots")
-            self._mark(device, "shots", [s["id"] for s in listing if s.get("saved")])
             todo = [s["id"] for s in sorted(listing, key=lambda s: s["time"])
                     if not s.get("saved") and (since is None or (s["time"] >= since["shots"] and s["id"] not in done))
                     and self._retry_allowed(device, s["id"])]
             for i in range(0, len(todo), BATCH):
-                if self._interrupted(device, revision):
+                if self._interrupted(device, run):
                     return copied, waiting, False
                 self._room("shots")
-                if self._interrupted(device, revision):
+                if self._interrupted(device, run):
                     return copied, waiting, False
                 batch = todo[i:i + BATCH]
                 try:
@@ -551,7 +572,7 @@ class AutoSync:
                 self._mark(device, "shots", batch)
                 copied += len(batch)
         if clips:
-            if self._interrupted(device, revision, listing=True):
+            if self._interrupted(device, run, listing=True):
                 return copied, waiting, False
             raw_clips = self.list_clips(device)
             raw_list = raw_clips.get("clips") if isinstance(raw_clips, dict) else []
@@ -559,10 +580,9 @@ class AutoSync:
                        if isinstance(c, dict) and c.get("kind") == "clip"
                        and isinstance(c.get("id"), str) and c["id"]
                        and _finite_timestamp(c.get("time")) is not None]
-            if self._interrupted(device, revision, listing=True):
+            done = self._observe(device, "clips", listing, run)
+            if done is None:
                 return copied, waiting, False
-            done = self._synced(device, "clips")
-            self._mark(device, "clips", [c["id"] for c in listing if c.get("saved")])
             for c in sorted(listing, key=lambda c: c["time"]):
                 if c.get("saved"):
                     continue
@@ -574,10 +594,10 @@ class AutoSync:
                 if idle is None or idle < SETTLE:
                     waiting += 1  # still being written: copied on a later look
                     continue
-                if self._interrupted(device, revision):
+                if self._interrupted(device, run):
                     return copied, waiting, False
                 self._room("clips")
-                if self._interrupted(device, revision):
+                if self._interrupted(device, run):
                     return copied, waiting, False
                 try:
                     self.export_clip(device, c["id"])

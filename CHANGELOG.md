@@ -38,8 +38,8 @@
   decision to turn it back on in another window. If turning it on fails,
   Settings reports the problem and checks the saved choices again.
   Screenshots and clips you saved by hand stay deleted if you remove them,
-  even if another window finishes a check while the app is listing captures
-  or saving the copy history.
+  even when another window checks for captures or changes the other
+  automatic copying switch at the same time.
 
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream
