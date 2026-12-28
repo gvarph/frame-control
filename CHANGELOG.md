@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Media player** on your computer now offers **Install DeoVR Classic…** for
+  online VR video. Confirm the headset name to ask Steam to install the free
+  player there. You don't need it to play your own files.
+
 - **Phone notifications** now show new messages in a chat that already has a
   notification on the phone. Before, only the first message in a chat could show,
   and none if the chat's notification was there when the phone connected. If phone
