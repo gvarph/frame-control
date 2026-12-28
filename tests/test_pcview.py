@@ -538,6 +538,30 @@ class MonitorTests(unittest.TestCase):
             move, down, mock.call(mouse=(65535, 65535, 0, 0xc001)),
             mock.call(key=(162, 0, 2)), move, release])
 
+    def test_rejected_wheel_modifier_blocks_both_cursor_move_and_scroll(self):
+        for code, mod, vk in [('ShiftLeft', 'shift', 160), ('ControlLeft', 'ctrl', 162)]:
+            with self.subTest(mod=mod):
+                self.windows.send.reset_mock()
+                ws = mock.Mock()
+                session = agent.Session(self.host, ws, 'resume', self.host.source('display:all'), {})
+                session.produce = lambda: None
+                self.windows.user.MonitorFromWindow.side_effect = [9, 4]
+                self.windows.user.GetSystemMetrics.side_effect = lambda i: [0, 0, 1920, 1080][i-76]
+                down = dict(t='k', e='down', code=code, mods=[mod])
+                up = dict(down, e='up', mods=[])
+                wheel = dict(t='wheel', dx=2, dy=120, mods=[mod])
+                ws.receive.side_effect = [
+                    down, wheel, up, dict(wheel, mods=[]),
+                    down, dict(wheel, mods=[mod, 'alt']), wheel, up, ConnectionError('closed')]
+                with self.assertRaises(ConnectionError):
+                    session.start()
+                ws.send.assert_any_call(dict(t='focus-screen'))
+                scroll = [mock.call(mouse=(0, 0, 0, 0xc001)),
+                          mock.call(mouse=(0, 0, -120 & 0xffffffff, 0x800)),
+                          mock.call(mouse=(0, 0, 2, 0x1000))]
+                self.assertEqual(self.windows.send.call_args_list, [
+                    *scroll, mock.call(key=(vk, 0, 0)), *scroll, mock.call(key=(vk, 0, 2))])
+
     def test_unmatched_release_cannot_move_the_pointer(self):
         target = capture.WindowsInput(self.windows, self.host.source('display:all', 'display:9'))
         self.windows.user.GetSystemMetrics.side_effect = [-2160, -800, 4080, 3840]

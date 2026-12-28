@@ -161,6 +161,7 @@ function forgetPresses() {
   pressedKeys.clear();
   pressedPointers.clear();
   pendingMove = null;
+  dropWheelCarry();
 }
 function send(obj) {
   if (canSwitch && obj.t === "release") forgetPresses();
@@ -618,18 +619,25 @@ function wholeWheel(carry, dx, dy) {
   carry.y -= whole.dy;
   return whole;
 }
-const wheelCarry = { x: 0, y: 0 };
+const wheelCarry = { x: 0, y: 0, modifiers: "" };
 // A leftover fraction belongs to the gesture in progress, not the next one.
 function dropWheelCarry() { wheelCarry.x = wheelCarry.y = 0; }
 addEventListener("wheel", e => {
   if (waitingForPicture || ignorePointer(e) || (casting && !devices.includes("mouse"))) return;
+  e.preventDefault();
+  const requested = canSwitch ? mods(e) : undefined;
+  if (canSwitch) {
+    if (!modifiersHeld(requested)) return dropWheelCarry();
+    const modifiers = requested.join();
+    if (wheelCarry.modifiers !== modifiers) dropWheelCarry();
+    wheelCarry.modifiers = modifiers;
+  }
   const p = toPicture(e), unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
   // CGEvent's pixel wheel fields are integers. SteamVR's thumbstick sends
   // smaller smooth deltas, so keep them until they add up to a real pixel.
   const delta = wholeWheel(wheelCarry, e.deltaX * unit, e.deltaY * unit);
   if (delta.dx || delta.dy)
-    send(stamp({ t: "wheel", ...delta, x: p.x, y: p.y }, e));
-  e.preventDefault();
+    send(stamp({ t: "wheel", ...delta, x: p.x, y: p.y, mods: requested }, e));
 }, { passive: false });
 function mods(e) {
   return ["shift", "ctrl", "alt", "meta"].filter(m => e[m + "Key"]);
@@ -661,7 +669,11 @@ function onKey(e, down) {
     if (down) {
       if (!modifiersHeld(m.mods, e.code)) return e.preventDefault();
       pressedKeys.add(e.code);
-    } else pressedKeys.delete(e.code);
+    } else {
+      pressedKeys.delete(e.code);
+      // A modifier can be released and pressed again between wheel events.
+      if (Object.values(modifierCodes).some(pair => pair.includes(e.code))) dropWheelCarry();
+    }
     if (e.repeat) m.repeat = true;
   }
   send(down ? stamp(m, e) : m);

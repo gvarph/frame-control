@@ -238,6 +238,49 @@ await test('Ctrl-click needs a fresh modifier and reports it to the PC', async (
   assert.equal(sent[2].b, 0, 'the host can match a drag to an accepted press');
 });
 
+function wheel(dy, flags = {}, dx = 0) {
+  let prevented = false;
+  handlers.wheel({target: c, clientX: 80, clientY: 45, deltaMode: 0, deltaX: dx, deltaY: dy,
+    ...flags, preventDefault() { prevented = true; }});
+  assert.ok(prevented);
+}
+const wheels = () => sent.filter(m => m.t === 'wheel').map(m => [m.dx, m.dy, m.mods]);
+
+for (const [code, mod] of [['ShiftLeft', 'shift'], ['ControlLeft', 'ctrl']]) {
+  await test(`${mod}-wheel requires a modifier pressed after the first picture`, async () => {
+    await reconnect();
+    sent.length = 0;
+    const flags = {[`${mod}Key`]: true};
+    press(code, true, flags);
+    draw(1600, 900);
+    wheel(120, flags);
+    wheel(.75, flags);
+    press(code, false);
+    wheel(.25);
+    assert.deepEqual(wheels(), []);
+    wheel(.75);
+    press(code, true, flags);
+    wheel(120, flags, -2);
+    press(code, false);
+    assert.deepEqual(wheels(), [[0, 1, []], [-2, 120, [mod]]]);
+  });
+}
+
+await test('wheel fractions stay with one modifier gesture', () => {
+  sent.length = 0;
+  wheel(.75);
+  press('ShiftLeft', true, shift);
+  wheel(.25, shift, .75);
+  press('ShiftLeft', false);
+  press('ShiftLeft', true, shift);
+  wheel(.75, shift, .25);
+  wheel(.25, shift, .75);
+  wheel(.75, shift);
+  press('ShiftLeft', false);
+  wheel(.25);
+  assert.deepEqual(wheels(), [[1, 1, ['shift']]]);
+});
+
 await test('a shortcut cannot finish on a replacement socket', async () => {
   sent.length = 0;
   elements.switchWindow.click();

@@ -399,9 +399,9 @@ class WindowsInput:
             for code, event in (('AltLeft', 'down'), ('Tab', 'down'), ('Tab', 'up'), ('AltLeft', 'up')):
                 self.handle(dict(t='k', code=code, e=event))
             return
-        if t == 'm' and 'monitors' in self.source:
-            if m.get('e') == 'down' and not self.modifiers_held(m):
-                return  # never turn a modified click into a plain click
+        if t in ('m', 'wheel') and 'monitors' in self.source:
+            if (t == 'wheel' or m.get('e') == 'down') and not self.modifiers_held(m):
+                return  # reject the modified gesture before moving the cursor
             if m.get('e') == 'up' or (m.get('e') == 'move' and 'b' in m):
                 button = m.get('b', 0)
                 if type(button) is not int or button not in self.buttons:
