@@ -1584,7 +1584,7 @@ def _configured_copy_route(link):
                 device.get("frozen_host") not in (None, device["alias"]))
 
 
-def _wait_for_copy_retry(link, generation, error, attempt, cancel):
+def _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target):
     """Follow the connector's schedule, waking early for a new connection."""
     delay = frame_link.RETRY[min(attempt, len(frame_link.RETRY) - 1)]
     if not link:
@@ -1592,18 +1592,25 @@ def _wait_for_copy_retry(link, generation, error, attempt, cancel):
         return
     previous = link.snapshot().get("status_id")
     link.lost(str(error), generation)
+    checked = None
     while True:
         cancel.wait(1)
         state = link.snapshot()
+        revision = state.get("devices_rev"), state.get("attempt")
+        check_target(refresh=revision != checked)
+        checked = revision
         if state["phase"] == "connected" and state.get("status_id") != previous:
             return
+        problem = state.get("error") or {}
+        if state["phase"] == "failed" and (problem.get("hostkey") or problem.get("auth") == "denied"):
+            raise Failure(f"{problem['message']} Then choose the file again.", 409)
         delay -= 1
         # The connector already backs off while looking for a sleeping headset.
         # Don't start another file stream during those probes. A bare SSH alias
         # without scheduled retries still gets the timed attempt.
         looking = (state["phase"] == "connecting" or
-                   (state.get("retry_at") and (state.get("error") or {}).get("stage") in ("network", "find")))
-        if link.gen != generation or (delay <= 0 and not looking):
+                   (state.get("retry_at") and problem.get("stage") in ("network", "find")))
+        if delay <= 0 and not looking:
             return
 
 
@@ -1633,14 +1640,24 @@ def transfer_local(body):
     path = Download(source, replace, selected)
     link = _get("LINK")
     generation = link.gen if link else None
+    alias = _get("FRAME")
+    routed = getattr(link, "routed_device", None)
+    pins = None
+    if routed and not routed.get("transient") and routed.get("id"):
+        pins = frame_devices.pinned_keys(routed["id"])
+
+    def check_target(*, refresh):
+        if link is not _get("LINK") or (link and generation != link.gen) or alias != _get("FRAME"):
+            raise Failure("The headset changed. Choose the file again.", 409)
+        if refresh and pins is not None and not link.refresh_copy_addresses(generation, pins):
+            raise Failure("Check the headset and its addresses on the Devices tab, then choose the file again.", 409)
 
     def work(report, cancel):
         attempt = 0
         while True:
             _get("ensure_master")()
             cancel.check()
-            if link is not _get("LINK") or (link and generation != link.gen):
-                raise Failure("The headset changed. Choose the file again.", 409)
+            check_target(refresh=attempt > 0)
             if attempt:
                 try:
                     current = _source_stat(source)
@@ -1663,7 +1680,7 @@ def transfer_local(body):
                 elif not _COPY_CONNECT_FAILURE.search(str(error)):
                     raise
                 report("The headset is out of reach. Copying will resume when it reconnects.")
-                _wait_for_copy_retry(link, generation, error, attempt, cancel)
+                _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target)
                 attempt += 1
 
     return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True, transfer=True)

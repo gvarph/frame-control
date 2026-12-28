@@ -582,6 +582,80 @@ class LargeTransfer(unittest.TestCase):
     def test_implicit_default_does_not_hold_the_headset_switch(self):
         self.check_name_lookup("empty")
 
+    def test_waiting_copy_can_use_only_a_new_address_for_the_same_pinned_headset(self):
+        fl = server.frame_link
+        fd = fl.frame_devices
+        old, new = "192.0.2.11", "192.0.2.12"
+        for case in ("added", "unpinned", "key changed", "late key change", "login changed",
+                     "switched", "install", "other headset", "wrong headset"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                    mock.patch.object(fd, "_keygen", return_value=None), \
+                    mock.patch.object(server.frame_host, "make_private"), \
+                    mock.patch.object(fl.frame_network, "current_network", return_value={"gateway": "192.0.2.1"}), \
+                    mock.patch.object(fl, "ssh_g", return_value=("sample-a", 22, None, False)), \
+                    mock.patch.object(fl, "probe_address", return_value={"state": "timeout", "detail": "offline"}):
+                reg = fd.Registry(Path(tmp) / "devices.json")
+                did = reg.add_device("sample-a", hosts=[old])["id"]
+                other = reg.add_device("sample-b", hosts=["192.0.2.21"])["id"]
+                if case != "unpinned":
+                    fd.pin_key(did, "ssh-ed25519", "QUFBQQ==")
+                link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *a: None,
+                               explain=server.unreachable)
+                link.work_lock, link.work = server._work_lock, lambda: server._work[0]
+                link.connect(["start"])
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"original")
+                failure = server.frame_host.link_failure(server.Failure(
+                    f"ssh: connect to host {old} port 22: Connection timed out"))
+                waits = []
+
+                def ensure():
+                    if case == "late key change" and waits:
+                        fd.pin_key(did, "ssh-ed25519", "QkJCQg==")
+
+                def wait(seconds):
+                    waits.append(seconds)
+                    if len(waits) == 1:
+                        with self.assertRaises(server.Failure):
+                            server.devices_post({"action": "use", "id": other})
+                        server.devices_post({"action": "address-add", "host": new,
+                                             "id": other if case == "other headset" else did})
+                        if case == "key changed":
+                            fd.pin_key(did, "ssh-ed25519", "QkJCQg==")
+                        if case == "login changed":
+                            reg.update_device(did, port=2222)
+                        if case == "switched":
+                            reg.set_active(other)  # another server changed the registry
+                    if len(waits) > 2:
+                        raise AssertionError("copy still waiting on the old address")
+                    with mock.patch.object(link, "attempt", side_effect=lambda device:
+                                           any(a["host"] == new for a in device["addresses"])):
+                        link.connect(["retry"])
+                    if case == "wrong headset" and len(waits) == 2:
+                        link.publish(phase="failed", error={"stage": "identity", "hostkey": {"state": "changed"},
+                                                           "message": "Check the headset's key on the Devices tab."})
+                    if case == "other headset":
+                        self.assertEqual(link.snapshot()["phase"], "failed")
+                        link.publish(phase="connected", status_id="old address came back")
+
+                with mock.patch.multiple(server, LINK=link, FRAME="sample-a", PRIVATE=False), \
+                        mock.patch.object(server, "ensure_master", side_effect=ensure), \
+                        mock.patch.object(server._CancelHandle, "wait", side_effect=wait), \
+                        mock.patch.object(server, "push_file", side_effect=[failure, "sent"]) as send, \
+                        mock.patch.object(server, "_work", [int(case == "install")]):
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    done = _wait_job(job)
+                    if case in ("added", "other headset"):
+                        self.assertEqual(done.get("message"), "sent", done)
+                        self.assertEqual(send.call_count, 2)
+                    else:
+                        self.assertIn("choose the file again", done["error"] or "", done)
+                        send.assert_called_once()
+                    expected = [old, new] if case in ("added", "late key change", "wrong headset") else [old]
+                    self.assertEqual([a["host"] for a in link.routed_device["addresses"]], expected)
+                    self.assertEqual(server._work[0], int(case == "install"))
+
     def test_copy_rechecks_file_and_headset_before_retry(self):
         for change in ("file", "headset"):
             link = mock.Mock(gen=1)
