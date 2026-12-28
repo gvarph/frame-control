@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Copy to this computer** checks its settings again if you switch headsets
+  while they load. An earlier reply can no longer undo what the checkboxes
+  show after you save a change. Copy and Resume commands run only once.
+
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream
   ended right away.
