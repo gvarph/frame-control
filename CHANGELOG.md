@@ -4,7 +4,8 @@
 
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
-  saved headset, automatic retries need the same SSH key the app had when
+  saved headset, the app checks the SSH key before sending the file and
+  again before saving it. Both steps require the same key the app had when
   you chose the file. If the key was missing or has changed, check it on the
   Devices tab and choose the file again. These verification messages stay
   on your computer even when you share error details. The app can try a

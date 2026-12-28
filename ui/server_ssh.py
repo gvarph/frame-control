@@ -774,14 +774,23 @@ def _retryable_windows_ssh(result):
     return bool(_WINDOWS_SSH_DROPPED.search(_get("strip_ansi")(text)))
 
 
-def _checked_command(command, lifetime, *, first_contact=False, session=False):
+def _checked_command(command, lifetime, *, first_contact=False, session=False, copy_target=None):
     link = _get("LINK")
     if not link:
+        if copy_target:
+            raise _CopyGuidance(_VERIFY_COPY, 409)
         return command
+    expected = (copy_target.device_id, copy_target.pins) if copy_target else None
     try:
-        return frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact, session=session)
+        argv = frame_link.checked_ssh(link.reg, command, lifetime, first_contact=first_contact,
+                                      session=session, expected=expected)
     except frame_devices.DeviceError as exc:
+        if copy_target and isinstance(exc, frame_link.MissingPin):
+            raise _CopyGuidance(_VERIFY_COPY, 409) from exc
         raise Failure(str(exc)) from exc
+    if copy_target and (link is not _get("LINK") or (link.routed_device or {}).get("id") != copy_target.device_id):
+        raise _CopyGuidance(_VERIFY_COPY, 409)
+    return argv
 
 
 @contextlib.contextmanager
@@ -800,16 +809,18 @@ def helper_route(*, script=False):
 frame_android.ssh_route = helper_route
 
 
-def _run_checked_ssh(command, **kwargs):
+def _run_checked_ssh(command, *, copy_target=None, before_send=None, **kwargs):
     with contextlib.ExitStack() as lifetime:
-        argv = _checked_command(command, lifetime, first_contact=True)
+        argv = _checked_command(command, lifetime, first_contact=True, copy_target=copy_target)
+        if before_send:
+            before_send()
         return _get("frame_host").run_ssh(argv, **kwargs)
 
 
-def open_channel(command, *, rsync=None, **kwargs):
+def open_channel(command, *, rsync=None, copy_target=None, **kwargs):
     """Keep the checked key available after Popen, until the channel owner releases it."""
     with contextlib.ExitStack() as lifetime:
-        argv = _checked_command(command, lifetime)
+        argv = _checked_command(command, lifetime, copy_target=copy_target)
         if rsync is not None:
             argv = [*rsync[0], "-e", shlex.join(argv), *rsync[1]]
         proc = _get("subprocess").Popen(argv, **kwargs)
@@ -843,7 +854,7 @@ def _run_retryable_ssh(command, **kwargs):
     return _run_checked_ssh(command(), **kwargs)
 
 
-def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None):
+def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, before_send=None, copy_target=None):
     # Long-lived helper delivery/cleanup owns an immutable command prefix. It
     # must not reconnect through the currently selected headset after a switch.
     fh = _get("frame_host")
@@ -859,9 +870,11 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
         feed = {"input": stdin} if stdin is not None else {"stdin": sub.DEVNULL}
         run = dict(capture_output=True, **feed, text=text, encoding="utf-8" if text else None,
                    errors="replace" if text else None, timeout=timeout)
+        if copy_target:
+            run["copy_target"] = copy_target
         if before_send:
-            before_send()
-        if retry and route is None:
+            run["before_send"] = before_send
+        if retry and route is None and before_send is None:
             r = _get("_run_retryable_ssh")(lambda: [*_get("SSH"), _get("FRAME"), remote], **run)
         else:
             r = _run_checked_ssh([*(route if route is not None else [*_get("SSH"), _get("FRAME")]), remote], **run)
@@ -873,8 +886,9 @@ def ssh(remote, *, stdin=None, timeout=30, text=True, route=None, retry=False, b
         raise
     if r.returncode != 0:
         err = (r.stderr or r.stdout) if text else (r.stderr or r.stdout).decode(errors="replace")
-        if r.returncode == 255 and _get("repair_ssh_config")(err):
-            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, retry=retry)
+        if r.returncode == 255 and not before_send and _get("repair_ssh_config")(err):
+            return _get("ssh")(remote, stdin=stdin, timeout=timeout, text=text, route=route, retry=retry,
+                               copy_target=copy_target)
         stderr = (r.stderr if text else (r.stderr or b"").decode(errors="replace")) or ""
         stdout = (r.stdout if text else (r.stdout or b"").decode(errors="replace")) or ""
         if fh.ssh_failed_exit(r.returncode) and link and route is None and (
@@ -1128,11 +1142,15 @@ def _kill_proc(proc):
                 pass
 
 
-def _cleanup_remote_part(remote_part_q, *, route=None, source=None):
+def _cleanup_remote_part(remote_part_q, *, route=None, source=None, for_retry=False):
     try:
-        verify = {"before_send": source.target.check} if source and source.target else {}
-        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15, route=route, **verify)
+        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15, route=route,
+                    copy_target=source.target if source else None)
         return True
+    except _CopyGuidance:
+        if for_retry:
+            raise  # stop the retry and tell the user why, without reporting a disconnect
+        return False
     except Exception:
         return False
 
@@ -1208,7 +1226,7 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
             f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60,
-            route=route, before_send=before_save)
+            route=route, before_send=before_save, copy_target=source.target if source else None)
     except BaseException:
         _get("_cleanup_remote_part")(remote_part_q, route=route, source=source)
         raise
@@ -1233,15 +1251,17 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
     remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
     argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2"]
-    paths = [str(path), f"{_get('FRAME')}:{remote_part}"]
+    with _get("_route_lock"):
+        command = list(_get("SSH"))
+        paths = [str(path), f"{_get('FRAME')}:{remote_part}"]
     deadline = tm.monotonic() + timeout
     errors = _get("tempfile").TemporaryFile()
     proc = None
     stop_hook = None
     try:
         inherit = {"pass_fds": (source.fd,)} if source else {}
-        proc = open_channel(_get("SSH"), rsync=(argv, paths), stdin=sub.DEVNULL, stdout=sub.PIPE,
-                            stderr=errors, **inherit)
+        proc = open_channel(command, rsync=(argv, paths), stdin=sub.DEVNULL, stdout=sub.PIPE,
+                            stderr=errors, copy_target=source.target if source else None, **inherit)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1375,7 +1395,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         deadline_timer = None
         timed_out = th.Event()
         try:
-            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors)
+            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors, copy_target=target)
             tunnels.add(proc)
             if cancel:
                 stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1466,12 +1486,13 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 if link:
                     link.lost(error, route_gen)
                     _get("ensure_master")()
-                if target:
-                    target.check()
-                cleaned = _get("_cleanup_remote_part")(remote_part_q, route=stream_route())
-                # Don't hide a remote error behind a disconnect warning.
+                # Don't hide a remote error behind a disconnect or a failed cleanup.
                 other = [line for line in error.splitlines() if line.strip()
                          and not _WINDOWS_SSH_DROPPED.match(line) and not _WINDOWS_DROP_COMPANION.fullmatch(line)]
+                if target and not other:
+                    target.check()
+                cleaned = _get("_cleanup_remote_part")(remote_part_q, route=stream_route(), source=source,
+                                                       for_retry=not other)
                 if other:
                     # Preserve SSH's session limit for refusals, without making
                     # a failed session eligible for another connection attempt.
@@ -1520,8 +1541,8 @@ class _CopyTarget:
     device_id: str
     pins: tuple
 
-    def check(self, *, first_contact=False):
-        if (not self.pins and not first_contact) or self != _copy_target(_get("LINK")):
+    def check(self):
+        if not self.pins or self != _copy_target(_get("LINK")):
             raise _CopyGuidance(_VERIFY_COPY, 409)
 
     def tag(self):
@@ -1606,10 +1627,9 @@ def _open_source(path, selected, target):
         info = os.fstat(src.fileno())
         if _selection(info) != selected:
             raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
-        # A manual first contact may establish a key. It cannot authorize a retry.
         if target:
-            target.check(first_contact=True)
-        return src, _CopySource(path, src.fileno(), info, target if target and target.pins else None)
+            target.check()
+        return src, _CopySource(path, src.fileno(), info, target)
     except BaseException as error:
         src.close()
         if isinstance(error, OSError):
@@ -1639,17 +1659,16 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     emit = _progress_emitter(report, name, total_bytes)
     # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take our POSIX -e quoting.
     rsync_exe = None if _get("frame_host").WINDOWS else _get("shutil").which("rsync")
-    verify = {"before_send": target.check} if target and target.pins else {}
     use_rsync = (bool(rsync_exe)
                  and _get("_rsync_supports_progress2")(rsync_exe)
-                 and _get("ssh")("command -v rsync >/dev/null && echo yes || true", **verify).strip() == "yes")
+                 and _get("ssh")("command -v rsync >/dev/null && echo yes || true", copy_target=target).strip() == "yes")
     args = (name, dest_dir, total_bytes, timeout, emit, cancel, replace)
     if use_rsync:
         # Finish remote setup before checking the local file for changes.
         dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
         if cancel:
             cancel.check()
-        _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30, **verify)
+        _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30, copy_target=target)
         if cancel:
             cancel.check()
         if selected is None:

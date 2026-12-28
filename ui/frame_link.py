@@ -447,25 +447,27 @@ class MissingPin(frame_devices.DeviceError):
     pass
 
 
-def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
+def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False, expected=None):
     """Bind a managed command to one reconciled key until its caller closes lifetime.
     Only a synchronous first contact may hold the writer lock while ssh saves a new key.
     Long-running channels use a private file and may finish on a different thread.
+    expected binds a command to a previously selected (device id, tuple of key fingerprints).
     """
     if not reg.pins_ready():
         raise frame_devices.DeviceError(frame_devices.PIN_RECOVERY)
     prefix = "HostKeyAlias=frame-control-"
     did = next((arg[len(prefix):] for flag, arg in zip(command, command[1:])
                 if flag == "-o" and arg.startswith(prefix)), None)
-    if not did or not frame_devices.NAME_RE.fullmatch(did):
+    option = (f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
+              if did and frame_devices.NAME_RE.fullmatch(did) else None)
+    if not option or option not in command:
+        if expected is not None:
+            raise MissingPin("The selected headset's key is unavailable.")
         return command  # an alias the user manages
-    option = f"UserKnownHostsFile={frame_devices.known_hosts_opt(did)}"
-    if option not in command:
-        return command
     try:
         with contextlib.ExitStack() as reading:
             reading.enter_context(reg.pin_snapshot())
-            if (first_contact and "StrictHostKeyChecking=accept-new" in command
+            if (expected is None and first_contact and "StrictHostKeyChecking=accept-new" in command
                     and "StrictHostKeyChecking=yes" not in command
                     and not frame_devices.identity_established(reg.get(did))):
                 lifetime.enter_context(reading.pop_all())
@@ -474,6 +476,13 @@ def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
                 saved = frame_devices.known_hosts(did).read_bytes()
             except OSError as exc:
                 raise MissingPin("Check the headset's saved key on the Devices tab before connecting.") from exc
+            if expected is not None:
+                # Another writer may have replaced the key while we waited. Compare
+                # the exact bytes the child will use, without reopening the live file.
+                entries = frame_devices.parse_pin_entries(did, saved.decode("utf-8", "surrogateescape"))
+                pins = tuple((kind, fp) for kind, _, fp in entries)
+                if not pins or (did, pins) != expected:
+                    raise MissingPin("The selected headset's key changed.")
         if session:
             # A terminal can start after the launcher exits. Its child takes ownership on launch.
             folder = tempfile.mkdtemp(prefix="frame-session-")
@@ -493,6 +502,9 @@ def checked_ssh(reg, command, lifetime, *, first_contact=False, session=False):
                 "session", str(copy_path), *args]
     snapshot = 'UserKnownHostsFile="%s"' % copy_path.as_posix().replace("%", "%%")
     options = {option: snapshot, "StrictHostKeyChecking=accept-new": "StrictHostKeyChecking=yes"}
+    if expected is not None:
+        # A shared master is named by device id alone and skips host key verification.
+        options.update({arg: "ControlPath=none" for arg in command if arg.startswith("ControlPath=")})
     return [options.get(arg, arg) if i and command[i - 1] == "-o" else arg for i, arg in enumerate(command)]
 
 

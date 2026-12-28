@@ -635,11 +635,15 @@ def key_entry(line, name):
 def pinned_entries(device_id):
     """[(type, blob, fingerprint)] of the keys saved for a headset (plain entries only)."""
     try:
-        lines = _saved_pin(device_id).splitlines()
+        return parse_pin_entries(device_id, _saved_pin(device_id))
     except OSError:
         return []
+
+
+def parse_pin_entries(device_id, text):
+    """Parse the same entries from a live file or an immutable channel snapshot."""
     name = host_key_alias(device_id)
-    return [e for e in (key_entry(line, name) for line in lines) if e]
+    return [e for e in (key_entry(line, name) for line in text.splitlines()) if e]
 
 
 def pinned_keys(device_id):
