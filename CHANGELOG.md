@@ -16,6 +16,11 @@
   refresh finishes. It isn't saved until you choose **Save**. Closing Sources
   or switching headsets clears the unsaved token.
 
+- **PC in the headset** on Windows lets you switch monitors without taking
+  off the headset. Choose **Show** beside **Switch screens in VR**, then
+  pick a numbered display in the panel. If that screen disconnects, the
+  panel tells you which one it switched to. You can still share just one screen.
+
 - **Decky**, the **VR panel** and **Optional VR software** follow you when you
   switch headsets. They used to keep the old headset's details and the box you
   had ticked, so **Remove**, **Install** and the other buttons could then act on
