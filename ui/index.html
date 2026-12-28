@@ -2261,9 +2261,11 @@ function homeAudioReady() {
     Number.isFinite(v?.level) && v.level >= 0 && typeof v.muted === "boolean";
 }
 let homeAudioRead = null;
+const pendingMutes = new Set();
 function renderHomeAudio() {
   const ready = homeAudioReady();
-  $("vol").disabled = $("muteBtn").disabled = !ready;
+  $("vol").disabled = !ready;
+  $("muteBtn").disabled = !ready || pendingMutes.has(window.connDevice);
   if (!ready) {
     clearTimeout(volTimer); volTimer = null;
     setVolume(0, true);
@@ -2291,13 +2293,19 @@ $("vol").oninput = () => {
     if (volTimer === timer) volTimer = null;
   }, 250);
 };
-$("muteBtn").onclick = () => {
-  if (!homeAudioReady()) return renderHomeAudio();
-  const muted = !state.volume.muted, device = window.connDevice;
-  act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }, device), $("muteBtn")).then(() => {
+$("muteBtn").onclick = async () => {
+  const device = window.connDevice;
+  if (!homeAudioReady() || pendingMutes.has(device)) return renderHomeAudio();
+  const muted = !state.volume.muted;
+  pendingMutes.add(device);
+  renderHomeAudio();
+  try {
+    await act(muted ? "Mute" : "Unmute", () => api("/api/volume", { muted }, device));
+    if (device === window.connDevice) await refreshAfterAudio();
+  } finally {
+    pendingMutes.delete(device);
     renderHomeAudio();
-    if (device === window.connDevice) refresh();
-  });
+  }
 };
 $("clipSend").onclick = () => {
   const text = $("clipText").value;
@@ -4808,6 +4816,7 @@ connUI = FrameConnectionUI.mount({
     wiConnectionUpdated, startPage: frameStart.go,
     clearStoreOnSwitch: () => storeUI?.clearOnSwitch(),
     dropMod, dropStoreLists: () => storeUI?.dropLists(),
+    invalidateAndroid: () => storeUI?.invalidateAndroid(),
   },
 });
 

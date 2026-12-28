@@ -47,7 +47,7 @@ class StartupTests(unittest.TestCase):
 
 class VideoStartupTests(unittest.TestCase):
     def setUp(self):
-        self.link = mock.Mock(gen=1)
+        self.link = mock.Mock(gen=1, route_lock=threading.Lock(), routed_device={'id': 'a'})
         self.link.active_device.return_value = {'id': 'a', 'name': 'Headset A'}
         self.proc = mock.Mock(stdout=io.BytesIO())
         self.proc.poll.return_value = 1

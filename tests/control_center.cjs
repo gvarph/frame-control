@@ -864,3 +864,62 @@ test('reset and device switch retire pending audio snapshots and late results', 
   assert.equal(f.element('ccAfter').disabled,true);
   assert.equal(f.element('ccBefore').disabled,false);
 });
+
+test('Home mute stays locked through inventory redraw, an older status and the post-write reading', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), writes = [], inventory = deferred();
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,body,device) => {
+    if (path === '/api/android') return inventory.promise;
+    if (path !== '/api/volume') return api(path,body,device);
+    const command = deferred();
+    writes.push({device, muted:body.muted, ...command});
+    return command.promise;
+  };
+  const muted = {...sample(),volume:{level:.5,muted:true}};
+  const first = f.refresh(); f.requests.shift().resolve(muted); await first;
+  const apps = f.storeUI.loadAndroid();
+  const unmute = button.onclick();
+  inventory.resolve({apps:[]}); await apps;
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.equal(writes.length,1);
+  const older = f.refresh();
+  writes[0].resolve({}); await flush();
+  f.requests.shift().resolve(muted); await older; await flush();
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.equal(writes.length,1);
+  f.requests.shift().resolve(sample()); await unmute;
+  assert.equal(button.disabled,false);
+  const mute = button.onclick();
+  writes[1].resolve({}); await flush();
+  f.requests.shift().resolve(muted); await mute;
+  assert.deepEqual(writes.map(w=>[w.device,w.muted]),[['frame-a',false],['frame-a',true]]);
+  assert.equal(f.element('volWaves').style.display,'none');
+});
+
+test('Home mute cannot unlock a different pending target after A-B-A', async t => {
+  const f = sharedPage(), c = f.context, button = f.element('muteBtn'), writes = [];
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,body,device) => {
+    if (path !== '/api/volume') return api(path,body,device);
+    const command = deferred(); writes.push({device,...command}); return command.promise;
+  };
+  const read = async () => {const r=f.refresh(); f.requests.shift().resolve(sample()); await r;};
+  await read();
+  const a = button.onclick();
+  f.switchHeadset(); await read();
+  assert.equal(button.disabled,false);
+  const b = button.onclick();
+  f.connUI.onConnection({now:Date.now()/1000,phase:'connected',devices_rev:0,device:{id:'frame-a',name:'First'}});
+  await read();
+  writes[1].resolve({}); await b;
+  assert.equal(button.disabled,true);
+  void button.onclick();
+  assert.deepEqual(writes.map(w=>w.device),['frame-a','frame-b']);
+  writes[0].resolve({}); await flush();
+  f.requests.shift().resolve({...sample(),volume:null}); await a;
+  assert.equal(button.disabled,true);
+});

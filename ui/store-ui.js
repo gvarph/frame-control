@@ -1075,7 +1075,7 @@
       const gen = shared.devGen, o = currentOffer(); if (!o) return;
       const key = `${o.source}:${o.id}`, existing = sourceState.jobs.get(key);
       // A different job can reuse this offer key without changing devGen.
-      const current = job => gen === shared.devGen && sourceState.jobs.get(key) === job;
+      const current = job => sourceState.jobs.get(key) === job && (gen === shared.devGen || job.retired);
       if (existing && !existing.done) return;
       if (needsInventory(o, existing)) {
         if (!androidInFlight) await loadAndroid();
@@ -1752,17 +1752,24 @@
       renderMetaApps();
     }
 
-    // Installed details have actions tied to this headset. Keep other drafts and store searches.
-    function dropLists() {
+    function invalidateAndroid() {
+      androidLoaded = false;
+      androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
+      $("andApps")?.setAttribute("aria-busy", "false");
       // Keep progress and block duplicate installs, but never inherit a completed action.
       for (const [key, job] of sourceState.jobs) {
-        if (!job.done) job.retired = true;
+        if (!job.done && !job.checking) job.retired = true;
         else if (job.result || job.checking) {
           // The install may have finished before the first name arrived. Keep
           // only the inventory check, never the old launch or game-data action.
           sourceState.jobs.set(key, { checking: true, done: true, stage: "Checking installed apps" });
         } else sourceState.jobs.delete(key);
       }
+      updateInventoryActions();
+    }
+
+    // Installed details have actions tied to this headset. Keep other drafts and store searches.
+    function dropLists() {
       sourceState.detail = null; sourceState.detailRequest++;
       if ($("appDetail")?.open) $("appDetail").close();
       if ($("detailBody")) $("detailBody").innerHTML = "";
@@ -1775,9 +1782,8 @@
       renderImportedShortcuts();
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       if ($("existingImportDlg")?.open) $("existingImportDlg").close();
-      androidLoaded = false; latestTitleIds.clear();
-      androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
-      updateInventoryActions();
+      latestTitleIds.clear();
+      invalidateAndroid();
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
       if ($("installedDetail")?.open) $("installedDetail").close();
@@ -2378,7 +2384,7 @@
       libCard, importedLibCard, openInstalledApp, openInstalledImported, renderImportedShortcuts, renderLibrary, loadAndroid, loadImported, offerTest,
       openExistingImport, closeExistingImport, scanExistingApps, renderExistingImport, confirmExistingImport, refreshImportedApps,
       questSize, loadQuest, metaShareNote, renderMeta, renderMetaApps, loadMeta,
-      clearOnSwitch, dropLists,
+      clearOnSwitch, dropLists, invalidateAndroid,
       destroy,
     };
   }

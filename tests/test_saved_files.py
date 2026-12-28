@@ -1748,7 +1748,8 @@ with open(sys.argv[1], 'a+') as lock:
         import server_ssh
         fd.pin_key(self.id, *KEY.split())
         link = self.link
-        opts = link.first_route(self.reg.get(self.id))
+        link.routed_device = self.reg.get(self.id)
+        opts = link.first_route(link.routed_device)
         link.applied = link.connected_route = ('frame', opts)
         link.state.update(phase='connected', status_id='test', via={'host': '192.0.2.1'},
                           route_generation=link.gen, device={'id': self.id})

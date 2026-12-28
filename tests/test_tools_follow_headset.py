@@ -22,6 +22,7 @@ class ReadsAcrossASwitch(HeadsetPair):
 
     def setUp(self):
         super().setUp()
+        self.link.invalidate()  # publish the first route before handling named requests
         self.during = lambda: None
 
         def answer(*args, **kwargs):

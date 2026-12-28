@@ -622,10 +622,10 @@ def travel(body):
     return out
 
 
-def headset_view():
+def headset_view(meant=None):
     """Both eyes as SteamVR composites them (see frame_vrshot.py); PNG bytes."""
     # Counts as work: the copy and clean-up must reach the headset that took the capture.
-    with working():
+    with working(meant, read=True):
         return _headset_view()
 
 
@@ -974,8 +974,8 @@ def _clips_frame(args, timeout):
 def list_clips(meant=None):
     _clips_here()
     try:
-        with reading(meant), working():
-            return frame_clips.list_clips(_clips_frame, device_id=agent_target()["id"])
+        with working(meant, read=True):
+            return frame_clips.list_clips(_clips_frame, device_id=server_ssh.picture_device_id())
     except frame_clips.ClipError as e:
         raise Failure(str(e), e.status)
 
@@ -3550,8 +3550,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/screenshot":
                 view, meant = parse_qs(url.query).get("view"), self.headers.get("X-Frame-Device")
                 if view == ["headset"]:
-                    with working(meant):  # several steps on the headset, which count as work anyway
-                        data, source = headset_view(), "steamvr"
+                    data, source = headset_view(meant), "steamvr"
                 elif view == ["panel"]:
                     data, source = panel_capture(url.query, fixed_to_headset(meant)[1]), "panel"
                 else:

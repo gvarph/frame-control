@@ -110,17 +110,21 @@
   arrives late, Control Center keeps your unapplied volume and Android
   display keeps the density you typed. If the instance changed, choose
   which one to use before applying the density. Loading your apps no longer
-  moves the Home volume slider back after you adjust it.
+  moves the Home volume slider back after you adjust it. Mute waits for the
+  new reading before accepting another change.
 
 - **Apps** checks what's installed when a headset is identified or switched.
   Featured apps, Meta and Quest wait for that check before offering an
   install or import. If the check fails, choose **Check installed apps**
-  to try again without starting a download.
+  to try again without starting a download. If the headset changes address
+  mid-check, Apps checks again when it reconnects.
 
 - **Live view and screenshots** only show the headset the page is on. If another
   window had just switched headsets, a picture could come from the other one. Now
   it's refused. Live isn't covered while it shares the picture of a running OBS
-  stream. Tested with simulated headsets.
+  stream. Saving and renaming a headset during an install keeps the current
+  headset visible until the install finishes. You can still capture the
+  headset view while you wait. Tested with simulated headsets.
 
 - **Your SSH config** keeps every other entry when Frame Control saves a headset in it.
   Before, a character in an old encoding, such as an accent in a comment, made the app

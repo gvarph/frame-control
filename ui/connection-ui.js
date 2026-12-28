@@ -280,6 +280,11 @@
     function invalidateStatus(keepDraft = true) {
       shared.devGen++;
       dropStatus(keepDraft);
+      if (keepDraft) {
+        // Same headset, new route. No read attached to the old generation can finish the check.
+        tabDirty.android = tabDirty.imported = true;
+        hooks.invalidateAndroid?.();
+      }
     }
 
     // What was read from another headset, all but its status. It's read again once this one, `name`, is connected.
@@ -389,8 +394,9 @@
     async function refreshAfterAudio() {
       // A request already underway may contain pre-command audio. Preserve normal
       // poll deduplication, but drain it before requesting the command's readback.
+      const current = statusGuard();
       if (refreshing) await refreshing;
-      return refresh();
+      if (current()) return refresh();
     }
 
     // ---- Comfort polling & notifications ----
@@ -1159,6 +1165,7 @@
             if (!current()) return;
             link.reload = false;
             if (reload) reloadAll();
+            else if (tabDirty.android && (page === "home" || page === "apps")) loadActiveTab();
             checkContactPrompt();
           });
         } else if (s.phase === "failed" && s.error) {

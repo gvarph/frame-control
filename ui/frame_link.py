@@ -868,6 +868,12 @@ class Link:
             alias, opts = device["alias"], self.first_route(device)
         return alias, list(opts)
 
+    def on_route(self, device_id):
+        """The page's name and the route used by commands must agree, even during an import."""
+        with self.route_lock, self.cond:
+            return (self.routed_device is not None and self.routed_device["id"] == device_id
+                    and (self.state["device"] or {}).get("id") == device_id)
+
     def status_route(self, device_id, status_id):
         """Freeze the command destination for one connected attempt, or reject an obsolete read."""
         if not self.reg.pins_ready():
@@ -876,6 +882,7 @@ class Link:
             state = self.state
             if (not status_id or self.stopped or self.kicks or state["phase"] != "connected"
                     or state.get("status_id") != status_id or state["route_generation"] != self.gen
+                    or not self.routed_device or self.routed_device["id"] != device_id
                     or not state["via"] or state["device"]["id"] != device_id or self.applied != self.connected_route):
                 return None
             alias, opts = self.applied
@@ -2025,6 +2032,11 @@ def devices_view(link):
                     for d in snap["devices"]}
     except OSError:
         snap, active, pins = link.reg.snapshot(), link.active_device(), {}
+    # Importing an alias creates a saved entry before an ongoing install can leave the bare route.
+    # Take the route lock only after releasing the registry snapshot.
+    with link.route_lock:
+        if link.deferred and link.routed_device and link.routed_device.get("transient"):
+            active = link.routed_device
     networks = {nid: n for nid, n in (snap.get("networks") or {}).items() if isinstance(nid, str) and isinstance(n, dict)}
     names = {nid: link.reg.network_name(dict(n, id=nid)) for nid, n in networks.items()}
     devices = []
@@ -2103,7 +2115,12 @@ def devices_action(link, body, open_setup, busy=lambda: 0):
             link.invalidate()  # before anything else can fail: the old login mustn't stay in use
         msg = f"Saved {d['name']}"
         if is_active and not login_changed:
-            link.publish(device=link.public_device(link.active_device()))  # a new name shows at once
+            # Rename only the route the connector has actually applied. A newly saved
+            # alias will get its name when the deferred route takes over.
+            with link.route_lock:
+                if link.routed_device and link.routed_device["id"] == did:
+                    link.routed_device = dict(link.routed_device, name=d["name"])
+                    link.publish(device=link.public_device(link.routed_device))
         if login_changed:
             # Only what changed, and only if the block still says what it did: Set Up
             # Connection may have written a new login meanwhile, which then stands.

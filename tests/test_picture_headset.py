@@ -1,6 +1,7 @@
 """Pictures of a headset's screen only come from the headset the page is showing, and don't hold up a switch: the real
 server and headset list, over real HTTP. Only the commands that would reach a headset are replaced."""
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
+import contextlib
 import http.client
 import io
 import json
@@ -212,6 +213,7 @@ class PicturesAcrossASwitch(HeadsetPair):
 
     def test_a_switch_is_never_refused_while_the_headset_is_checked(self):
         real_active, real_fix = self.link.active_device, server.fixed_to_headset
+        real_id = server.server_ssh.picture_device_id
         for path in READS:
             for call in (1, 2, 3):  # each time the check looks up the headset in use
                 with self.subTest(path=path, call=call):
@@ -219,8 +221,7 @@ class PicturesAcrossASwitch(HeadsetPair):
                     self.reached.clear()
                     paused, go_on, looked, checking = threading.Event(), threading.Event(), [], []
 
-                    def active():
-                        device = real_active()
+                    def pause(device):
                         if threading.get_ident() in checking:
                             looked.append(1)
                             if len(looked) == call:
@@ -236,7 +237,9 @@ class PicturesAcrossASwitch(HeadsetPair):
                             checking.clear()
 
                     taken, switched, door = [], [], Door(server._work_lock)
-                    with mock.patch.object(self.link, "active_device", active), mock.patch.object(server, "fixed_to_headset", fix), \
+                    with mock.patch.object(self.link, "active_device", lambda: pause(real_active())), \
+                            mock.patch.object(server.server_ssh, "picture_device_id", lambda: pause(real_id())), \
+                            mock.patch.object(server, "fixed_to_headset", fix), \
                             mock.patch.object(server, "_work_lock", door), mock.patch.object(self.link, "work_lock", door):
                         take = threading.Thread(target=lambda: taken.append(self.get(path, self.a)[0]))
                         take.start()
@@ -323,25 +326,102 @@ class PicturesAcrossASwitch(HeadsetPair):
             self.assertEqual(self.get("/api/clips", self.a)[0], 409)
             self.assertEqual(json.loads(self.get("/api/clips")[1]), {"of": self.b})
 
+    def defer_alias(self):
+        link = self.link
+        link.override = link.session_alias = "test-alias"
+        with mock.patch.object(server.frame_link, "ssh_g", return_value=("192.0.2.41", 22, "tester", False)), \
+                mock.patch.object(link, "attempt", return_value=True):
+            link.connect(["test"])
+        old = link.snapshot()["device"]["id"]
+        self.assertEqual(old, "alias-test-alias")
+        self.assertIn("HostName=192.0.2.41", server.SSH)
+        self.install = contextlib.ExitStack()
+        self.addCleanup(self.install.close)
+        self.install.enter_context(server.working(old))
+        fd = server.frame_devices
+        fd.ssh_config().write_text("\n".join([fd.begin_mark("test-alias"), "Host test-alias",
+            "  HostName 192.0.2.42", "  User tester", "  Port 22", fd.end_mark("test-alias"), ""]), encoding="utf-8")
+        with mock.patch.object(fd, "_keygen", return_value=None):
+            link.watch_config()
+        self.assertTrue(link.deferred)
+        saved = link.active_device()["id"]
+        self.assertNotEqual(saved, old)
+        return old, saved
+
+    def test_deferred_rename_keeps_the_route_and_published_identity_together(self):
+        old, saved = self.defer_alias()
+        code, view = self.post("/api/devices", {"action": "update", "id": saved, "name": "Renamed"})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.link.reg.get(saved)["name"], "Renamed")
+        self.assertEqual(json.loads(self.get("/api/connection")[1])["device"]["id"], old)
+        self.assertEqual(view["active"], old)
+        self.assertEqual(self.get("/api/screenshot", old)[0], 200)
+        self.assertEqual(self.connections[-1][1], "192.0.2.41")
+        self.assertEqual(self.post("/api/volume", {"muted": True}, old)[0], 409)
+        self.install.close()
+        self.link.watch_config()
+        self.assertEqual(self.link.snapshot()["device"]["id"], saved)
+        self.assertEqual(self.link.snapshot()["device"]["name"], "Renamed")
+        self.assertIn("HostName=192.0.2.42", server.SSH)
+        self.assertEqual(self.get(HEADSET_VIEW, old)[0], 409)
+        self.assertEqual(self.post("/api/devices", {"action": "update", "id": saved, "name": "Desk"})[0], 200)
+        self.assertEqual(self.link.snapshot()["device"]["name"], "Desk")
+
+    def test_deferred_saved_id_cannot_read_or_change_the_old_route(self):
+        old, saved = self.defer_alias()
+        self.reply = lambda text: SimpleNamespace(returncode=0, stdout='{}' if text else b'picture', stderr="")
+        for path in (*READS, HEADSET_VIEW, "/api/status"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path, saved)[0], 409)
+        self.assertEqual(self.post("/api/volume", {"muted": True}, saved)[0], 409)
+        self.assertEqual(self.reached, [])
+        self.assertEqual(self.get("/api/status", old)[0], 200)
+        self.assertEqual(self.connections[-1][1], "192.0.2.41")
+        # Even a stale publication that agrees with the registry cannot override the routed alias.
+        self.reached.clear()
+        with self.link.cond:
+            self.link.kicks.clear()
+        self.link.publish(device=self.link.public_device(self.link.active_device()), via={"host": "192.0.2.41"})
+        self.assertIsNone(self.link.status_route(saved, self.link.snapshot()["status_id"]))
+        self.assertEqual(self.get("/api/screenshot", saved)[0], 409)
+        self.assertEqual(self.post("/api/volume", {"muted": True}, saved)[0], 409)
+        self.assertEqual(self.reached, [])
+
+    def test_deferred_headset_view_reads_the_published_alias_and_reserves_work(self):
+        old, saved = self.defer_alias()
+        counts = []
+
+        def capture():
+            counts.append(server._work[0])
+            return b"picture"
+
+        with mock.patch.object(server, "_headset_view", capture):
+            self.assertEqual(self.get(HEADSET_VIEW, old), (200, b"picture", "steamvr"))
+            self.assertEqual(self.get(HEADSET_VIEW, saved)[0], 409)
+        self.assertGreater(counts[0], 1)
+        self.assertEqual(server._work[0], 1)
+        self.assertEqual(self.switch(self.b)[0], 400)
+        self.assertEqual(self.post("/api/volume", {"muted": True}, old)[0], 409)
+
     def test_a_headset_saved_during_an_install_is_still_the_one_the_page_shows(self):
         """It was in use as just an ssh alias. Its new id reaches the page once the install has ended. Until then the page
         can read it, but not change it: the address it was saved with may be another headset's."""
-        with self.link.cond:
-            self.link.state["device"] = {"id": "alias-frame", "name": "frame"}
+        old, _ = self.defer_alias()
+        self.assertEqual(server.fixed_to_headset(old)[0], old)
+        with mock.patch.object(server.frame_clips, "list_clips", lambda run, device_id: {"of": device_id}):
+            self.assertEqual(json.loads(self.get("/api/clips", old)[1]), {"of": old})
         for path in (*READS, "/api/clips"):
             with self.subTest(path=path), mock.patch.object(server.frame_clips, "list_clips", lambda run, device_id: {}):
-                self.assertEqual(self.get(path, "alias-frame")[0], 200)
+                self.assertEqual(self.get(path, old)[0], 200)
                 self.assertEqual(self.get(path, "alias-frame-2")[0], 409)
         self.reached.clear()
-        self.assertEqual(self.post("/api/travel", {"action": "on"}, "alias-frame")[0], 409)
+        self.assertEqual(self.post("/api/travel", {"action": "on"}, old)[0], 409)
         self.assertEqual(self.reached, [])
-        with self.link.cond:
-            self.link.state["device"] = {"id": self.a, "name": "frame"}  # the install has ended: the route may be new too
-        self.assertEqual(self.get("/api/screenshot", "alias-frame")[0], 409)
-        with self.link.cond:
-            self.link.state["device"] = {"id": "alias-frame", "name": "frame"}
+        self.install.close()
+        self.link.watch_config()
+        self.assertEqual(self.get("/api/screenshot", old)[0], 409)
         self.assertEqual(self.switch(self.b)[0], 200)
-        self.assertEqual(self.get("/api/screenshot", "alias-frame")[0], 409)
+        self.assertEqual(self.get("/api/screenshot", old)[0], 409)
 
     def test_a_reconnect_changes_the_route_and_the_headset_it_names_at_once(self):
         """Whoever gets the lock next must see both the old ones or both the new ones."""
@@ -365,7 +445,7 @@ class PicturesAcrossASwitch(HeadsetPair):
         def scan(device):
             self.started.set()
             self.assertTrue(self.finish.wait(20))
-            return {}
+            return {"matches": True}
         self.finish.clear()
         self.addCleanup(self.finish.set)
         with mock.patch.object(self.link, "scan_identity", scan):

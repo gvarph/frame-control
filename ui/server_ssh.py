@@ -265,20 +265,20 @@ def _still_on(meant, read=False):
     link = _get("LINK")
     if link and meant:
         device = link.active_device()
-        old = f"alias-{device.get('alias')}"
-        if meant != device["id"] and not (read and meant == old == (link.state["device"] or {}).get("id")):
+        old = read and meant == f"alias-{device.get('alias')}"
+        if (meant != device["id"] and not old) or not link.on_route(meant):
             raise Failure("Frame Control switched headsets; try again on this one", 409)
 
 
 @contextlib.contextmanager
-def working(meant=None):
+def working(meant=None, *, read=False):
     """Counts as running work. `meant`: the headset the page made this change for; if the
     app has switched away from it, refuse (checked together with counting, so a switch
-    can't slip in between)."""
+    can't slip in between). A multi-step capture reserves the same work slot under read rules."""
     work_lock = _get("_work_lock")
     work = _get("_work")
     with work_lock:
-        _still_on(meant)
+        _still_on(meant, read=read)
         work[0] += 1
     try:
         yield
@@ -303,6 +303,16 @@ def reading(meant=None):
         raise Failure("Frame Control switched headsets; try again on this one", 409)
 
 
+def picture_device_id():
+    """A saved alias may still have its old route. Call with a switch excluded."""
+    link = _get("LINK")
+    if link:
+        with link.route_lock:
+            if link.routed_device:
+                return link.routed_device["id"]
+    return agent_target()["id"]
+
+
 def fixed_to_headset(meant=None):
     """For reading a picture, or a list one is chosen from: the headset the page shows (`meant`, refused if it's
     another), and what makes ssh() keep to it. Both are settled at one moment, so whatever comes back is that
@@ -319,9 +329,11 @@ def fixed_to_headset(meant=None):
     with _get("_work_lock"):
         _still_on(meant, read=True)
         link = _get("LINK")
-        # Picture reads need a checked snapshot. Never hold a first-contact writer across transport.
-        return agent_target()["id"], {"route": [*_get("SSH"), _get("FRAME")],
-                                      "route_gen": link.gen if link else None, "first_contact": False}
+        device_id = picture_device_id()
+        # Copy both parts together. Address changes within a route also replace the SSH options.
+        with _get("_route_lock"):
+            return device_id, {"route": [*_get("SSH"), _get("FRAME")],
+                               "route_gen": link.gen if link else None, "first_contact": False}
 
 
 def busy_thread(fn, *args):
