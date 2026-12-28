@@ -520,14 +520,17 @@ class LargeTransfer(unittest.TestCase):
 
     def check_name_lookup(self, route):
         fl = server.frame_link
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                mock.patch.object(server.frame_host, "make_private"), \
                 mock.patch.object(fl.frame_network, "current_network", return_value={"gateway": "192.0.2.1"}), \
                 mock.patch.object(fl, "probe_address", return_value={"state": "unresolved", "detail": "offline"}), \
                 mock.patch.object(fl, "ssh_g", return_value=("sample-a.local" if route == "ssh" else "sample-a",
                                                              22, None, False)):
             reg = fl.frame_devices.Registry(Path(tmp) / "devices.json")
             if route == "saved":
-                reg.add_device("sample-a", hosts=["sample-a.local"])
+                device = reg.add_device("sample-a", hosts=["sample-a.local"])
+                fl.frame_devices.pin_key(device["id"], "ssh-ed25519", "QUFBQQ==")
             link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *args: None,
                            explain=server.unreachable)
             link.bare = lambda alias: fl.Link.bare("sample-a")
@@ -581,6 +584,70 @@ class LargeTransfer(unittest.TestCase):
 
     def test_implicit_default_does_not_hold_the_headset_switch(self):
         self.check_name_lookup("empty")
+
+    def test_saved_headset_retry_requires_the_key_from_selection(self):
+        fl = server.frame_link
+        fd = fl.frame_devices
+        for reason in ("ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+                       "client_loop: send disconnect: Connection reset"):
+            for original in (None, "QUFBQQ=="):
+                with self.subTest(reason=reason, original=original), tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                        mock.patch.object(server.frame_host, "make_private"):
+                    reg = fd.Registry(Path(tmp) / "devices.json")
+                    device = reg.add_device("sample-a", hosts=["192.0.2.1"])
+                    if original:
+                        fd.pin_key(device["id"], "ssh-ed25519", original)
+                    link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *a: None,
+                                   explain=server.unreachable)
+                    link.routed_device = device
+                    source = Path(tmp) / "sample.bin"
+                    source.write_bytes(b"selected")
+                    streams = []
+
+                    def launch(argv, **kwargs):
+                        if not streams:
+                            fd.pin_key(device["id"], "ssh-ed25519", "QkJCQg==")
+                            proc = FakeStreamProc(argv, returncode=255, fail_on_write=True,
+                                                  stderr=kwargs["stderr"], stderr_text=reason)
+                        else:
+                            proc = FakeStreamProc(argv)
+                        streams.append(proc)
+                        return proc
+
+                    def reconnect(seconds):
+                        link.publish(phase="connected", status_id="new")
+
+                    with mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
+                            mock.patch.object(server.frame_host, "WINDOWS", True), \
+                            mock.patch.object(server, "ensure_master"), \
+                            mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
+                            mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
+                            mock.patch.object(server, "ssh", return_value="sample.bin\n") as commands:
+                        job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                        result = _wait_job(job)
+                    self.assertEqual(len(streams), 1)
+                    self.assertFalse(streams[0].received)
+                    commands.assert_not_called()
+                    self.assertIn("key", result["error"] or "", result)
+                    self.assertIn("choose the file again", result["error"] or "", result)
+                    self.assertEqual(server._work[0], 0)
+
+    def test_queued_download_does_not_adopt_a_key_learned_after_selection(self):
+        fd = server.frame_link.frame_devices
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                mock.patch.object(server.frame_host, "make_private"), \
+                mock.patch.object(server, "LINK", mock.Mock(gen=1, routed_device={"id": "sample-a"})), \
+                mock.patch.object(server, "ensure_master"), mock.patch.object(server, "push_file") as send:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"selected")
+            file = {"path": str(source), "size": 8, "modified": source.stat().st_mtime_ns // 1_000_000}
+            selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+            fd.pin_key("sample-a", "ssh-ed25519", "QUFBQQ==")
+            with self.assertRaisesRegex(server.Failure, "choose the file again"):
+                server.transfer_local({"action": "copy-local", "path": str(source), "selection": selection})
+            send.assert_not_called()
 
     def test_waiting_copy_can_use_only_a_new_address_for_the_same_pinned_headset(self):
         fl = server.frame_link

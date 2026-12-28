@@ -3,10 +3,12 @@
 ## Unreleased
 
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
-  often while the headset is away and resumes when it reconnects. If you
-  add an address while a copy waits, the app can try it for the same verified
-  headset or ask you to choose the file again. You can cancel after reloading
-  the app. If a file changes or moves while waiting or copying, the app
+  often while the headset is away and resumes when it reconnects. For a
+  saved headset, automatic retries need the same SSH key the app had when
+  you chose the file. If the key was missing or has changed, check it on the
+  Devices tab and choose the file again. The app can try a new address you
+  add for the same verified headset. You can cancel after reloading the
+  app. If a file changes or moves while waiting or copying, the app
   keeps the previous copy and asks you to choose the file again.
   You can select thousands of files at once. The app names any it skips
   and sends the others. Game ZIPs with names that start with a dot can still

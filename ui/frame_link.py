@@ -822,13 +822,14 @@ class Link:
             if (self.route_key(saved) != self.route_key(routed) or saved["alias"] != routed["alias"]
                     or saved.get("identity_files") != routed.get("identity_files")):
                 return False
-            if pins and frame_devices.pinned_keys(routed["id"]) != pins:
+            # Even an unchanged address can now belong to a different headset.
+            if not pins or tuple(frame_devices.pinned_keys(routed["id"])) != tuple(pins):
                 return False
             old = {a["host"] for a in routed["addresses"]}
             current = {a["host"] for a in saved["addresses"]}
             if current == old:
                 return True
-            if not pins or not old.issubset(current) or self.work() != 1:
+            if not old.issubset(current) or self.work() != 1:
                 return False
             # Keep the login and existing rows. Only the normal connector can
             # select a new address, through the same strict host key check.
