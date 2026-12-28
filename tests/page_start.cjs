@@ -1320,6 +1320,7 @@ function typingPage(p,padUsed=null) {
     return new Promise(resolve => (opts.body ? posts : polls).push({
       target, count:opts.body ? JSON.parse(opts.body).events.length : 0,
       reply:(body,status=200)=>resolve(Response.json(body,{status})),
+      truncate:()=>resolve(new Response('{"state":"',{status:200})),
     }));
   };
   const type = () => events.padTypebeforeinput({preventDefault(){},inputType:'insertText',data:'x'});
@@ -1515,4 +1516,172 @@ test('a delayed keyboard start cannot override a rejected poll or flush the wait
   p.on('B');
   assert.equal(f.input.pad.queue.length,0);
   assert.equal(f.posts.length,0);
+});
+
+for (const bad of ['truncated', null, {}, {state:'unknown'}, {state:'ready',queued:-1}, {state:'ready',focus:{}},
+                   {state:'ready',sent:'false'}, {state:'ready',error:'incomplete'}]) {
+  test(`an unreadable keyboard poll retires the start until explicit retry: ${JSON.stringify(bad)}`, async () => {
+    const p=latePage(), f=typingPage(p);
+    p.on('A');
+    const start=f.input.padStart(), delayed=f.polls.shift();
+    f.type();
+    const poll=f.timers.shift()(), check=f.polls.shift();
+    if (bad==='truncated') check.truncate(); else check.reply(bad);
+    await poll;
+    delayed.reply({state:'ready',focus:7}); await start;
+    assert.equal(f.posts.length,0);
+    assert.equal(f.saved.length,0);
+    assert.equal(f.input.pad.queue.length,1);
+    assert.equal(p.els.padOn.textContent,'Try again');
+    assert.equal(p.els.padType.disabled,true);
+    f.type();
+    assert.equal(f.polls.length,0);
+    const retry=p.els.padOn.onclick();
+    f.polls.shift().reply({state:'ready',sent:false}); await retry;
+    assert.deepEqual(f.saved,['padUsed']);
+    assert.deepEqual(f.posts.map(r=>[r.target,r.count]),[['A',1]]);
+    f.posts[0].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.input.pad.queue.length,0);
+    assert.equal(f.posts.length,1);
+    assert.equal(p.els.padType.disabled,false);
+  });
+}
+
+for (const back of [false,true]) test(`a broken keyboard check cannot release waiting text after switching, return: ${back}`, async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  const start=f.input.padStart(), delayed=f.polls.shift();
+  f.type();
+  const poll=f.timers.shift()();
+  f.polls.shift().truncate(); await poll;
+  assert.equal(f.input.pad.state,'error');
+  p.on('B'); if (back) p.on('A');
+  const manual=f.input.padStart();
+  f.polls.shift().reply({state:'ready'}); await manual;
+  delayed.reply({state:'ready'}); await start;
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,0);
+  assert.deepEqual(f.saved,['padUsed']);
+});
+
+test('broken keyboard initialization and starts never save or auto-start the keyboard',async()=>{
+  const p=latePage(), f=typingPage(p,'1');
+  p.on('A');
+  const init=f.input.initFromPreferences(); await tick();
+  f.polls.shift().truncate(); await init;
+  assert.equal(p.els.padType.disabled,true);
+  assert.equal(f.polls.length,0);
+  const failed=p.els.padOn.onclick();
+  const waiting=f.timers.at(-1);
+  f.polls.shift().truncate(); await failed;
+  await waiting();
+  assert.equal(f.polls.length,0);
+  assert.equal(f.saved.length,0);
+  assert.equal(f.input.pad.state,'error');
+});
+
+test('an unknown input delivery is not sent twice and unsent text waits for explicit retry', async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  f.type(); f.type();
+  f.posts[0].reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.pad.state,'error');
+  assert.equal(f.input.pad.queue.length,1);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  assert.deepEqual(f.posts.map(r=>[r.target,r.count]),[['A',1],['A',1]]);
+  f.posts[1].truncate(); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,2);
+});
+
+for (const when of ['start','poll','delivery']) test(`broken touch ${when} stops capture without replay`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  const start=f.polls.shift();
+  if (when==='start') start.truncate();
+  else {
+    start.reply({state:when==='poll'?'starting':'ready'}); await tick();
+    if (when==='poll') {
+      const poll=f.timers.shift()(); f.polls.shift().truncate(); await poll;
+    } else {
+      f.input.ctrlText('x');
+      f.posts[0].truncate();
+    }
+  }
+  await tick();
+  assert.equal(f.input.ctrl.on,false);
+  assert.equal(f.captures.at(-1),false);
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.equal(f.timers.length,0);
+  assert.equal(f.polls.length,0);
+  assert.equal(f.posts.length,when==='delivery'?1:0);
+});
+
+test('after a broken poll only Try again can resume waiting typing',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  const start=f.input.padStart();
+  f.polls.shift().reply({state:'starting'}); await start;
+  f.type();
+  const poll=f.timers.at(-1)();
+  f.polls.shift().truncate(); await poll;
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  void f.input.padStart(); // navigation to the typing tool
+  assert.equal(f.polls.length,0);
+  assert.equal(f.input.pad.queue.length,1);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  assert.equal(f.posts.length,1);
+  f.posts.shift().reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+});
+
+test('after an unreadable touch reply only unsent text waits for Control on the same target',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  const delayed=f.polls.shift();
+  f.input.ctrlText('x'); f.input.ctrlText('y');
+  f.posts[0].truncate(); await tick();
+  delayed.reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.ctrl.queue.length,1);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready',focus:null}); await tick();
+  assert.deepEqual(f.posts.map(r=>[r.target,r.count]),[['A',1],['A',1]]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+test('an unreadable check will not restart possible server-side queued text just by opening the tool',async()=>{
+  const p=latePage(), f=typingPage(p,'1');
+  p.on('A');
+  const init=f.input.initFromPreferences(); await tick();
+  f.polls.shift().truncate(); await init;
+  void f.input.padStart();
+  assert.equal(f.polls.length,0);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'error',message:'Unavailable'}); await retry;
+  assert.equal(f.saved.length,0);
+  assert.equal(f.input.pad.state,'error');
+});
+
+test('touch does not replay an uncertain press but still releases the held key on explicit restart',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(29,true);
+  f.posts[0].truncate(); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.ctrl.on,false);
+  assert.deepEqual(f.input.ctrl.queue.map(e=>[e.key,e.down]),[[29,false]]);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,2);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
 });

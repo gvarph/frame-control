@@ -39,6 +39,19 @@
   const PAD_SHORTCUTS = { copy: [29, 46], paste: [29, 47], undo: [29, 44], switch: [56, 15], terminal: [29, 56, 20], super: [125] };
   const PAD_SPEED = 1.6, PAD_SCROLL_STEP = 18;
 
+  // An unreadable HTTP 200 can resolve to an error object. Only a complete
+  // status can authorize input, and a write also needs a delivery decision.
+  function validStatus(reply, write = false) {
+    return reply && typeof reply === "object" && !Array.isArray(reply) && !("error" in reply) &&
+      typeof reply.state === "string" && (reply.state === "error" || Object.hasOwn(PAD_STATES, reply.state)) &&
+      (!("queued" in reply) || (Number.isSafeInteger(reply.queued) && reply.queued >= 0)) &&
+      (reply.focus == null || (Number.isSafeInteger(reply.focus) && reply.focus >= 0)) &&
+      (reply.display == null || typeof reply.display === "string") &&
+      (!("message" in reply) || typeof reply.message === "string") &&
+      (!("stale" in reply) || typeof reply.stale === "boolean") &&
+      ((!write && !("sent" in reply)) || typeof reply.sent === "boolean");
+  }
+
   const isMoveEvent = e => ("fx" in e || "dx" in e) && !("button" in e) && !("key" in e);
   const isRelease = e => ("button" in e || "key" in e) && e.down === false;
   const isMove = e => Object.keys(e).every(k => k === "dx" || k === "dy");
@@ -122,7 +135,25 @@
       on: false, queue: [], sending: false, state: "off", message: "", move: null, rel: [0, 0], raf: 0,
       held: new Set(), keys: new Set(), pointers: new Map(), g: null, retry: null, retryAt: 0,
     };
-    let ctrlWarned = false;
+    let ctrlWarned = false, ctrlAttempt = 0;
+
+    function ctrlGuard() {
+      const current = inputGuard(), attempt = ctrlAttempt;
+      return () => current() && attempt === ctrlAttempt;
+    }
+
+    function unreadableControl() {
+      // Never replay a click or an unconfirmed write. Keep waiting text and
+      // key releases for an explicit restart on this headset only.
+      const pending = [
+        ...[...ctrl.keys].map(key => ({ key, down: false })),
+        ...[...ctrl.held].map(button => ({ button, down: false })),
+        ...ctrl.queue.filter(e => e.text || isRelease(e)),
+      ];
+      ctrlReset();
+      ctrl.queue = pending;
+      toast("Couldn't confirm input. Check the Frame before turning Control on again.", true);
+    }
 
     function ctrlMode() {
       return getView() === "flat" ? "abs" : "rel";
@@ -177,11 +208,12 @@
       ctrlShow();
     }
 
-    async function ctrlPoll(n, current = inputGuard()) {
+    async function ctrlPoll(n, current = ctrlGuard()) {
       if (!ctrl.on || !current()) return;
       try {
         const r = await api(n ? "/api/touch" : "/api/touch?start=1");
         if (!current()) return;
+        if (!validStatus(r) || (!n && r.state === "off")) return unreadableControl();
         ctrl.state = r.state; ctrl.message = r.message || "";
       } catch (e) {
         if (!current()) return;
@@ -199,6 +231,7 @@
     }
 
     function ctrlReset() {
+      ctrlAttempt++;
       ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -241,7 +274,7 @@
         return;
       }
       ctrl.sending = true;
-      const current = inputGuard();
+      const current = ctrlGuard();
       let n = 0, chars = 0;
       while (n < ctrl.queue.length && n < 200 && (n === 0 || chars + (ctrl.queue[n].text?.length || 0) <= 100)) {
         chars += ctrl.queue[n].text?.length || 0;
@@ -252,6 +285,10 @@
       try {
         const r = await api("/api/touch", { events: batch });
         if (!current()) return;
+        if (!validStatus(r, true)) {
+          if (r?.sent !== true) ctrl.queue.unshift(...(r?.sent === false ? batch : batch.filter(isRelease)));
+          return unreadableControl();
+        }
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
@@ -458,6 +495,13 @@
       return () => current() && attempt === padAttempt;
     }
 
+    async function readPadStatus(start = false) {
+      const status = await api(start ? "/api/input?start=1" : "/api/input")
+        .catch(e => ({ state: "error", message: e.message }));
+      if (validStatus(status) && !(start && status.state === "off")) return status;
+      return { state: "error", message: "Couldn't check the keyboard. Choose Try again." };
+    }
+
     function padShow(status) {
       const waiting = !inputReady();
       if (waiting) status = { state: "off" };
@@ -491,22 +535,23 @@
         const current = padGuard();
         pad.poll = setTimer(async () => {
           if (!current()) return;
-          const nextStatus = await api("/api/input").catch(e => ({ state: "error", message: e.message }));
+          const nextStatus = await readPadStatus();
           if (current()) padShow(nextStatus);
         }, 1000);
       }
     }
 
-    async function padStart() {
+    async function padStart(retry = false) {
       if (!inputReady()) return padShow({ state: "off" });
+      // Opening the typing tool or tapping the trackpad isn't consent to send waiting text.
+      if (pad.state === "error" && !retry) return $("padOn")?.focus?.();
       padAttempt++;
       const current = padGuard();
       padShow({ state: "starting" });
-      const status = await api("/api/input?start=1").then(s => {
-        if (current()) clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
-        return s;
-      }, e => ({ state: "error", message: e.message }));
-      if (current()) padShow(status);
+      const status = await readPadStatus(true);
+      if (!current()) return;
+      if (status.state !== "error") clientPreferences.set("padUsed", "1");
+      padShow(status);
     }
 
     function padSend(event) {
@@ -549,6 +594,14 @@
       try {
         const status = await api("/api/input", { events });
         if (!current()) return;
+        if (!validStatus(status, true)) {
+          // The batch may already have arrived. Never type it twice. Later
+          // keystrokes are still in the queue and wait for Try again.
+          if (status?.sent === false) padKeep(events);
+          else if (status?.sent !== true) padKeep(events.filter(e => e.singlerelease || (e.keyCode && !e.down)));
+          padShow({ state: "error", message: "Couldn't confirm delivery. Check the Frame before choosing Try again." });
+          return;
+        }
         if (!status.sent) padKeep(events);
         if (pad.state !== "error" && (status.state !== "ready" || status.queued)) padShow(status);
       } catch (e) {
@@ -644,7 +697,7 @@
       const current = padGuard();
       await clientPreferences.ready;
       if (!current()) return;
-      const status = await api("/api/input").catch(e => ({ state: "error", message: e.message }));
+      const status = await readPadStatus();
       if (!current()) return;
       if (status.state === "off" && clientPreferences.get("padUsed") === "1") padStart();
       else padShow(status);
@@ -723,7 +776,7 @@
       }
 
       // Pad bindings
-      if ($("padOn")) $("padOn").onclick = padStart;
+      if ($("padOn")) $("padOn").onclick = () => padStart(true);
       if ($("padSendShortcut")) $("padSendShortcut").onclick = () => padShortcut($("padShortcut").value);
       const padArea = $("padArea");
       if (padArea?.addEventListener) {

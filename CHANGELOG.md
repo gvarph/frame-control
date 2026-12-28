@@ -96,8 +96,9 @@
   them on was refused, for example because another window had just switched headsets.
   On a computer, wait for the headset name before typing. Switching headsets
   stops capture and clears queued input, even when two headsets share
-  the same SSH alias. If the keyboard status check fails, choose
-  **Try again** before typing.
+  the same SSH alias. If a keyboard check fails or its reply is cut
+  short, waiting text stays on this computer until you choose **Try again**
+  for the same headset.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list
