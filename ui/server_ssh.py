@@ -350,6 +350,10 @@ class Failure(Exception):
         self.extra = extra
 
 
+class _CopyGuidance(Failure):
+    """Expected copy outcome for the local job display. It may name the saved headset."""
+
+
 # What ssh prints when it never reached the Frame, and what to tell the user
 # instead. Only ssh's own wording is matched, so a command that ran on the Frame
 # and failed keeps its real error.
@@ -525,6 +529,8 @@ def _run_job(job, label, work, progress, cancel=None):
     except (Failure, _get("frame_android").FrameError) as e:
         if cancel is not None and cancel.is_set():
             fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
+        elif isinstance(e, _CopyGuidance):
+            fields = {"error": str(e)}
         else:
             fields = {"error": _get("unreachable")(str(e)) or str(e)}
             _get("frame_telemetry").diagnostic(f"job {label.split()[0]}", e)
@@ -1262,7 +1268,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         # A reconnect may pick another address for the same headset.
         with _get("_route_lock"):
             if _get("FRAME") != alias or _get("LINK") is not link or (link and link.gen != route_gen):
-                raise Failure("The headset changed. Choose the file again.", 409)
+                raise _CopyGuidance("The headset changed. Choose the file again.", 409)
             return [*_get("SSH"), alias]
 
     for attempt in range(2):
@@ -1392,6 +1398,9 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 # A desktop selection needs the connector to confirm the target.
                 if attempt == 0 and cleaned and (link or selected is None):
                     continue
+                # Windows can exit 1 for a disconnect. With no remote error,
+                # count it once per session like the other SSH failures.
+                _get("frame_host").link_failure(failure)
             elif not getattr(failure, "frame_link_failed", False):
                 cleanup()
             raise failure
@@ -1429,7 +1438,7 @@ class _CopyTarget:
 
     def check(self, *, first_contact=False):
         if (not self.pins and not first_contact) or self != _copy_target(_get("LINK")):
-            raise Failure(_VERIFY_COPY, 409)
+            raise _CopyGuidance(_VERIFY_COPY, 409)
 
     def tag(self):
         # Bind queued files to the selection without returning key details to the page.
@@ -1459,7 +1468,7 @@ def _source_stat(path):
         with path.open("rb") as src:
             opened = os.fstat(src.fileno())
         if not os.path.samestat(info, opened):
-            raise Failure("The file changed. Choose it again.", 409)
+            raise _CopyGuidance("The file changed. Choose it again.", 409)
         return opened
     return info
 
@@ -1486,9 +1495,11 @@ class _CopySource:
             selected = _selection(self.original)
             if _selection(os.fstat(self.fd)) == selected and _selection(_source_stat(self.path)) == selected:
                 return
-        except OSError:
+        except FileNotFoundError:
             pass
-        raise Failure("The file changed while copying. Choose it again.", 409)
+        except OSError:
+            raise Failure("Could not check the file while copying. Choose it again.", 409) from None
+        raise _CopyGuidance("The file changed while copying. Choose it again.", 409)
 
 
 def _open_source(path, selected, target):
@@ -1501,7 +1512,7 @@ def _open_source(path, selected, target):
             return src, None
         info = os.fstat(src.fileno())
         if _selection(info) != selected:
-            raise Failure("The file changed while waiting. Choose it again.", 409)
+            raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
         # A manual first contact may establish a key. It cannot authorize a retry.
         if target:
             target.check(first_contact=True)
@@ -1643,7 +1654,7 @@ def _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target)
             return
         problem = state.get("error") or {}
         if state["phase"] == "failed" and (problem.get("hostkey") or problem.get("auth") == "denied"):
-            raise Failure(f"{problem['message']} Then choose the file again.", 409)
+            raise _CopyGuidance(f"{problem['message']} Then choose the file again.", 409)
         delay -= 1
         # The connector already backs off while looking for a sleeping headset.
         # Don't start another file stream during those probes. A bare SSH alias
@@ -1689,9 +1700,9 @@ def transfer_local(body):
 
     def check_target(*, refresh):
         if link is not _get("LINK") or (link and generation != link.gen) or alias != _get("FRAME"):
-            raise Failure("The headset changed. Choose the file again.", 409)
+            raise _CopyGuidance("The headset changed. Choose the file again.", 409)
         if refresh and target and not link.refresh_copy_addresses(generation, target.pins):
-            raise Failure(_VERIFY_COPY, 409)
+            raise _CopyGuidance(_VERIFY_COPY, 409)
 
     def work(report, cancel):
         attempt = 0
@@ -1702,10 +1713,12 @@ def transfer_local(body):
             if attempt:
                 try:
                     current = _source_stat(source)
+                except FileNotFoundError:
+                    raise _CopyGuidance("The file is no longer available. Choose it again.", 400) from None
                 except OSError:
                     raise Failure("The file is no longer available. Choose it again.", 400) from None
                 if _selection(current) != selected:
-                    raise Failure("The file changed while waiting. Choose it again.", 409)
+                    raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
             try:
                 return {"message": _get("push_file")(path, report=report, cancel=cancel)}
             except Failure as error:
@@ -1717,11 +1730,12 @@ def transfer_local(body):
                     raise
                 if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
                     if not _configured_copy_route(link):
-                        raise Failure("Run Set Up Connection to add a headset, then choose the file again.", 400) from None
+                        raise _CopyGuidance(
+                            "Run Set Up Connection to add a headset, then choose the file again.", 400) from None
                 elif not _COPY_CONNECT_FAILURE.search(str(error)):
                     raise
                 if target and not target.pins:
-                    raise Failure(_VERIFY_COPY, 409) from None
+                    raise _CopyGuidance(_VERIFY_COPY, 409) from None
                 report("The headset is out of reach. Copying will resume when it reconnects.")
                 _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target)
                 attempt += 1

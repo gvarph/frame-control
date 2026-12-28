@@ -565,6 +565,81 @@ class LinkFailureProvenance(Base):
                              (255, "scp: /home/steamos/x: Permission denied\n")):
             self.assertFalse(getattr(self.ssh_fails(self.server, code, stderr), "frame_link_failed", False), stderr)
 
+    def test_copy_verification_stays_local_across_repeated_jobs(self):
+        from test_large_transfer import _wait_job
+
+        server = self.server
+        name = "Indigo Workshop Headset"
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+        link = mock.Mock(gen=1, routed_device={"id": "sample-a"})
+        timeout = self.ssh_fails(server, 255, "ssh: connect to host 192.0.2.1 port 22: Connection timed out")
+        for issue, message in (({"hostkey": {"state": "changed"}}, f"Check the key for {name}."),
+                               ({"auth": "denied"}, "Run Set Up Connection."), (None, "SSH key")):
+            link.snapshot.return_value = {"phase": "failed", "error": dict(issue or {}, message=message)}
+            pins = [("ssh-ed25519", "sample")] if issue else []
+            with self.subTest(issue=issue), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", link), \
+                    mock.patch.object(server.frame_devices, "pinned_keys", return_value=pins), \
+                    mock.patch.object(server._CancelHandle, "wait"), \
+                    mock.patch.object(server, "push_file", side_effect=timeout) as send, \
+                    mock.patch.object(tm, "time", wraps=time) as clock:
+                start = len(self.queued())
+                for now in (1000, 1000 + tm.REPEAT_WINDOW + 1):
+                    clock.time.return_value = now
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    error = _wait_job(job)["error"]
+                    self.assertIn(message, error)
+                    self.assertIn("choose the file again", error)
+                self.assertEqual(send.call_count, 2)
+                events = self.queued()[start:]
+                self.assertNotIn(name, json.dumps(events))
+                self.assertEqual(events, [])
+
+    def test_windows_copy_disconnect_is_reported_at_most_once_per_session(self):
+        from test_large_transfer import FakeStreamProc, _wait_job
+
+        server = self.server
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+
+        def drop(argv, **kwargs):
+            return FakeStreamProc(argv, returncode=1, stderr=kwargs["stderr"], fail_on_write=True,
+                                  stderr_text="client_loop: send disconnect: Connection reset")
+
+        with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "frame_host", mock.Mock(wraps=frame_host, WINDOWS=True)), \
+                mock.patch.object(server, "LINK", mock.Mock(gen=1, routed_device=None)), \
+                mock.patch.object(server, "ssh") as cleanup, \
+                mock.patch.object(subprocess, "Popen", side_effect=drop) as stream, \
+                mock.patch.object(tm, "time", wraps=time) as clock:
+            for now in (1000, 1000 + tm.REPEAT_WINDOW + 1):
+                clock.time.return_value = now
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn("dropped", _wait_job(job)["error"])
+            self.assertEqual(stream.call_count, 4)
+            self.assertEqual(cleanup.call_count, 4)
+            self.assertTrue(all(c.args[0].startswith("rm -f -- ") for c in cleanup.call_args_list))
+            self.assertEqual([e["properties"]["error_category"] for e in self.queued()], ["frame_unreachable"])
+
+    def test_real_copy_errors_still_follow_diagnostics_consent(self):
+        from test_large_transfer import _wait_job
+
+        server = self.server
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+        failures = [server.Failure("No space left on device"), server.Failure("Permission denied"),
+                    RuntimeError("unexpected transfer failure")]
+        for enabled in (False, True):
+            tm.update_settings({"diagnostics": enabled})
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "push_file", side_effect=failures):
+                for failure in failures:
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    self.assertIn(str(failure), _wait_job(job)["error"])
+                sent = [e["properties"]["$exception_message"] for e in self.queued() if e["event"] == "$exception"]
+                self.assertEqual(sent, [str(e) for e in failures] if enabled else [])
+
     def test_a_command_that_fails_on_the_frame_is_not_marked(self):
         self.poll_fails()
         for module in (self.server, self.android):
