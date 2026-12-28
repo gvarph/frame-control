@@ -73,8 +73,14 @@ def disk_full(error):
 
 
 def _defaults():
-    return {"screenshots": False, "clips": False, "since": None, "sinceByKind": {}, "synced": {},
+    return {"screenshots": False, "clips": False, "since": None, "sinceByKind": {}, "startIds": {}, "synced": {},
             "paused": None, "pauseId": None, "checked": None, "copied": 0, "copied_time": None, "error": None, "waiting": 0}
+
+
+def _enabled_period(state, kind):
+    # Older files have only the date. A clock can give two starts the same date.
+    if state[SWITCHES[kind]]:
+        return state["sinceByKind"][kind], state["startIds"].get(kind)
 
 
 def _finite_timestamp(value):
@@ -98,7 +104,7 @@ class AutoSync:
         self.clock, self.space = clock, space
         self._lock = threading.RLock()
         self._wake = threading.Event()
-        self._pending_off = set()  # a failed disable still applies here until it can be saved
+        self._pending_off = {}  # switch -> start of the enabled period being stopped
         self._pending_pause = None  # the full disk may also prevent saving the pause
         self._revision = 0  # automatic passes retire when their settings change
         self._request_id = 0  # a new request can replace one on the same headset
@@ -137,6 +143,8 @@ class AutoSync:
             if clean_per:
                 clean_synced[dev] = clean_per
         s["synced"] = clean_synced
+        starts = s["startIds"] if isinstance(s["startIds"], dict) else {}
+        s["startIds"] = {k: starts[k] for k in SWITCHES if isinstance(starts.get(k), str)}
         raw_by_kind = s["sinceByKind"] if isinstance(s["sinceByKind"], dict) else {}
         # Only legacy settings predate per-kind dates. A missing or invalid date
         # in a newer file must never turn an automatic pass into a full import.
@@ -154,9 +162,16 @@ class AutoSync:
             s["screenshots"] = s["clips"] = False
         return s
 
-    def _ready(self):
+    def _ready(self, changes=None):
         """Only an explicit choice may replace damaged history, after keeping a copy."""
+        previous = self._s
         self._refresh()
+        if changes:
+            # If the read itself fails (409), scope the retry to the last known start.
+            observed = previous if self._problem else self._s
+            for kind, key in SWITCHES.items():
+                if observed[key] and key in changes and not changes[key]:
+                    self._pending_off[key] = _enabled_period(observed, kind)
         if self._problem:
             frame_host.before_saving(self.path, self._problem)
             self._problem = None
@@ -172,7 +187,14 @@ class AutoSync:
         if self._problem:
             self._manual_device = None
         elif self._pending_off:
-            self._apply_switches(dict.fromkeys(self._pending_off, False))
+            # A peer's history writes keep the same period. Turning a kind off or
+            # starting it again supersedes our retry, even after staging the file.
+            self._pending_off = {
+                key: self._pending_off[key] for kind, key in SWITCHES.items()
+                if key in self._pending_off and _enabled_period(self._s, kind) == self._pending_off[key]
+            }
+            if self._pending_off:
+                self._apply_switches(dict.fromkeys(self._pending_off, False))
         self._retire_pause()
         for device, per in copied.items():
             for kind, ids in per.items():
@@ -190,6 +212,7 @@ class AutoSync:
             if key in changes:
                 if bool(changes[key]) and not self._s[key]:
                     self._s["sinceByKind"][kind] = self.clock()
+                    self._s["startIds"][kind] = uuid.uuid4().hex
                 self._s[key] = bool(changes[key])
         if before != (self._s["screenshots"], self._s["clips"]):
             self._revision += 1
@@ -244,10 +267,11 @@ class AutoSync:
                             if resume is not None:
                                 raise frame_host.CantReplace("Can't read the copy settings. Check them and try again.")
                             return
-                        # Replay only the local decision on top of the peer's history and choices.
-                        if changes is not None:
-                            self._apply_switches(changes)
-                        elif resume is None and not self._pending_pause:
+                        # _refresh already applied the disables that still belong to this period.
+                        enables = {k: True for k, v in (changes or {}).items() if v}
+                        if enables:
+                            self._apply_switches(enables)
+                        elif resume is None and not self._pending_pause and not self._pending_off:
                             return
                         staged = self._snapshot(resume)
                         tmp_text = json.dumps(staged, indent=1)
@@ -293,8 +317,7 @@ class AutoSync:
         if not isinstance(changes, dict):
             changes = {}
         with self._lock:
-            self._pending_off.update(k for k in ("screenshots", "clips") if k in changes and not changes[k])
-            self._ready()
+            self._ready(changes)
             self._save(changes)
         self._wake.set()
         return self.state()
@@ -340,7 +363,7 @@ class AutoSync:
             if self._problem:
                 return INTERVAL
             if self._pending_off or self._pending_pause:
-                self._save(dict.fromkeys(self._pending_off, False) if self._pending_off else None)
+                self._save()
                 if self._problem or self._pending_pause:
                     return INTERVAL
             if self._manual_device is None and not self.enabled():

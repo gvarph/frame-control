@@ -690,8 +690,98 @@ class AutoSyncTest(unittest.TestCase):
                     sync.tick()
                     self.assertTrue(getattr(self.frame, kind)[0]["saved"])
 
-    def _during_unpause(self, sync, action, intervene):
-        import server
+    def test_failed_disable_expires_when_a_peer_restarts_that_kind(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for failure in ("full", "unreadable"):
+                for late in (False, True):
+                    with self.subTest(kind=kind, failure=failure, late=late):
+                        self.frame, self.now[0] = FakeFrame(), NOW
+                        first = self.make(self.dir / f"{kind}-{failure}-{late}.json")
+                        first.update({key: True})
+                        peer = self.make(first.path)
+                        if failure == "full":
+                            with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+                                self.assertIn("Couldn't save", first.update({key: False})["error"])
+                        else:
+                            with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Denied")):
+                                with self.assertRaises(fa.frame_host.CantReplace):  # HTTP 409
+                                    first.update({key: False})
+
+                        def restart():
+                            self.now[0] = NOW + 5
+                            peer.update({key: False})
+                            self.now[0] = NOW + 10
+                            peer.update({key: True})
+                            self.now[0] = NOW + 60
+
+                        if late:
+                            self._during_stage(first, restart, first.tick)
+                        else:
+                            restart()
+                            first.tick()
+                        for state in (first.state(), self.make(first.path).state()):
+                            self.assertTrue(state[key])
+                            self.assertEqual(state["sinceByKind"][kind], NOW + 10)
+                            self.assertIsNone(state["error"])
+                        setattr(self.frame, kind, [item(1, NOW + 7), item(2, NOW + 55)])
+                        peer.tick()
+                        self.assertEqual([i["saved"] for i in getattr(self.frame, kind)], [False, True])
+
+    def test_restart_with_the_same_timestamp_still_replaces_a_failed_disable(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                path = self.dir / f"same-time-{legacy}.json"
+                if legacy:
+                    path.write_text(json.dumps({"screenshots": True, "since": NOW}), encoding="utf-8")
+                first = self.make(path)
+                if not legacy:
+                    first.update({"screenshots": True})
+                peer = self.make(path)
+                with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+                    first.update({"screenshots": False})
+                peer.update({"screenshots": False})
+                peer.update({"screenshots": True})
+                first.tick()
+                self.assertTrue(self.make(path).state()["screenshots"])
+                self.assertEqual(first.state()["sinceByKind"]["shots"], NOW)
+
+    def test_unreadable_disable_survives_history_but_retires_on_peer_disable(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        peer = self.make()
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Denied")):
+            with self.assertRaises(fa.frame_host.CantReplace):
+                self.sync.update({"screenshots": False, "clips": False})
+        peer.update({"clips": False})
+        peer._mark("frame-b", "shots", ["saved"])
+        with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.sync.tick()
+        self.assertIn("screenshots", self.sync.state()["error"])
+        self.assertNotIn("clips", self.sync.state()["error"])
+        self.sync.tick()
+        fresh = self.make()
+        self.assertFalse(fresh.enabled())
+        self.assertEqual(fresh._synced("frame-b", "shots"), {"saved"})
+
+    def test_only_the_superseded_disable_expires_during_retry(self):
+        self.sync.update({"screenshots": True, "clips": True})
+        peer = self.make()
+        with mock.patch.object(fa.os, "replace", side_effect=OSError(errno.ENOSPC, "disk full")):
+            self.sync.update({"screenshots": False, "clips": False})
+
+        def change():
+            peer.update({"clips": False})
+            self.now[0] += 10
+            peer.update({"clips": True})
+            peer._mark("frame-b", "shots", ["saved"])
+
+        self._during_stage(self.sync, change, self.sync.tick)
+        fresh = self.make()
+        self.assertFalse(fresh.state()["screenshots"])
+        self.assertTrue(fresh.state()["clips"])
+        self.assertEqual(fresh._synced("frame-b", "shots"), {"saved"})
+        self.assertIsNone(self.sync.state()["error"])
+
+    def _during_stage(self, sync, intervene, run):
         write = Path.write_text
         staged = False
 
@@ -703,9 +793,16 @@ class AutoSyncTest(unittest.TestCase):
                 intervene()
             return result
 
-        with mock.patch.object(Path, "write_text", stage), mock.patch.object(server, "LOCAL", False), \
-                mock.patch.object(server, "autosync", sync), mock.patch.object(server, "_sync_device", sync.device):
-            return server.auto_sync({"action": action})
+        with mock.patch.object(Path, "write_text", stage):
+            result = run()
+        self.assertTrue(staged)
+        return result
+
+    def _during_unpause(self, sync, action, intervene):
+        import server
+        with mock.patch.object(server, "LOCAL", False), mock.patch.object(server, "autosync", sync), \
+                mock.patch.object(server, "_sync_device", sync.device):
+            return self._during_stage(sync, intervene, lambda: server.auto_sync({"action": action}))
 
     def test_unpause_preserves_a_late_disable_and_history(self):
         for kind, item, error, other in (("shots", shot, "save_error", "clips"),

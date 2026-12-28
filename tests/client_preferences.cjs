@@ -71,6 +71,9 @@ test('one failed migration does not hide another native preference', async () =>
   assert.equal(vm.runInContext("clientPreferences.get('padUsed')",page.context),'1');
 });
 
+const privacyState = { usage: false, compat: false, diagnostics: false, problem: null, blocked: null,
+  noticeShown: true, undeleted: false, queued: 0, id: 'abcdefghij', sent: [] };
+
 test('privacy choices that cannot be read: the page says so, and neither shows the notice nor saves anything', () => {
   const start = html.indexOf('const telemetry = {'), end = html.indexOf('async function loadTelemetry', start);
   assert.ok(start > 0 && end > start);
@@ -99,10 +102,14 @@ test('sharing more says thanks only if it was saved', async () => {
   const start = html.indexOf('const telemetry = {'), end = html.indexOf('const telemetryLoaded');
   assert.ok(start > 0 && end > start);
   for (const fails of [false, true]) {
-    let problem;
+    let problem = null;
     const elements = {}, toasts = [], sent = [];
-    const context = vm.createContext({ document: {}, $: id => elements[id] ??= {}, toast: text => toasts.push(text), location: {},
-      api: async (path, body) => { sent.push(body); if (fails && body) throw new Error('disk full'); return { problem }; } });
+    const context = vm.createContext({ document: {}, $: id => elements[id] ??= {}, toast: text => toasts.push(text), location: {}, telemetryReady: true,
+      api: async (path, body) => {
+        sent.push(body);
+        if (fails && body) throw Object.assign(new Error('disk full'), { status: 409 });
+        return { ...privacyState, ...body, problem };
+      } });
     vm.runInContext(html.slice(start, end), context);
     context.renderTelemetry = () => {};
     await elements.noticeMore.onclick();
@@ -129,7 +136,7 @@ test('one privacy choice at a time, and an older answer never replaces a newer o
     const $ = id => elements[id] ??= { focus() { document.activeElement = this; } };
     const context = vm.createContext({ document, $, toast: text => toasts.push(text), location: {}, telemetryReady: false, flushPendingTabs() {}, setRepHint() {},
       api: (path, change) => new Promise((resolve, reject) => asked.push({ change, reject,
-        answer: s => resolve({ usage: false, compat: false, diagnostics: false, noticeShown: true, queued: 0, id: 'abcdefghij', sent: [], ...s }) })) });
+        answer: s => resolve({ ...privacyState, ...s }) })) });
     vm.runInContext(html.slice(start, end), context);
     return { $, asked, document, toasts, off: () => all.filter(id => $(id).disabled).join(), settled: () => new Promise(resolve => setImmediate(resolve)) };
   };
@@ -143,7 +150,7 @@ test('one privacy choice at a time, and an older answer never replaces a newer o
     $('tNone').onclick();
     $('noticeMore').onclick();
     assert.deepEqual(asked.map(({ change }) => ({ ...change })), [{ diagnostics: true }]);
-    if (fails) asked[0].reject(new Error('disk full')); else asked[0].answer({ diagnostics: true });
+    if (fails) asked[0].reject(Object.assign(new Error('disk full'), { status: 409 })); else asked[0].answer({ diagnostics: true });
     await settled();
     assert.equal(off(), '');
     assert.equal(document.activeElement, $('tDiag'));
@@ -195,4 +202,94 @@ test('one privacy choice at a time, and an older answer never replaces a newer o
     await settled();
     assert.deepEqual([$('tUsage').checked, $('tUsage').disabled, toasts], [true, false, []]);
   }
+});
+
+function privacyPage(initial) {
+  const elements = {}, calls = [], toasts = [];
+  const $ = id => elements[id] ??= {};
+  const context = vm.createContext({ window: {}, document: {}, UI_KEY: 'test', $, telemetryReady: false,
+    setRepHint() {}, flushPendingTabs() {}, toast: (text, error) => toasts.push({ text, error }),
+    fetch: (path, opts) => new Promise(resolve => calls.push({ path, body: opts.body && JSON.parse(opts.body), resolve })) });
+  vm.runInContext(html.slice(html.indexOf('let devGen ='), html.indexOf('function failed(el, e)')), context);
+  vm.runInContext(html.slice(html.indexOf('const telemetry = {'), html.indexOf('const telemetryLoaded')), context);
+  context.renderTelemetry({ ...privacyState, ...initial });
+  return { $, calls, toasts, settled: () => new Promise(resolve => setImmediate(resolve)) };
+}
+
+function unconfirmed($) {
+  assert.match($('tStatus').textContent, /confirm/i);
+  assert.doesNotMatch($('tStatus').textContent, /nothing is sent/i);
+  assert.equal($('tAgain').hidden, false);
+  assert.equal($('tNone').hidden, true);
+  assert.equal($('privacyNotice').hidden, true);
+  for (const id of ['tUsage', 'tCompat', 'tDiag']) assert.ok($(id).indeterminate && $(id).disabled);
+}
+
+test('truncated privacy saves read back the actual choices once in either direction, including damage recovery', async () => {
+  for (const [id, key] of [['tDiag', 'diagnostics'], ['tCompat', 'compat'], ['tUsage', 'usage']]) {
+    for (const initial of [{}, { [key]: true }, { problem: "it's damaged", noticeShown: false }]) {
+      const { $, calls, toasts, settled } = privacyPage(initial);
+      const value = !initial[key];
+      $(id).checked = value;
+      const saving = $(id).onchange({ target: $(id) });
+      calls[0].resolve(new Response('{"diagnostics":', { status: 200 }));
+      assert.equal(await saving, false);
+      unconfirmed($);
+      assert.ok(toasts.length && toasts.every(t => t.error));
+      assert.deepEqual(calls.map(c => c.body), [{ [key]: value }, undefined]);
+      calls[1].resolve(Response.json({ ...privacyState, [key]: value, noticeShown: initial.noticeShown ?? true }));
+      await settled();
+      assert.equal($(id).checked, value);
+      assert.ok(!$(id).indeterminate && !$(id).disabled && $('tAgain').hidden);
+      assert.deepEqual(calls.map(c => c.path), ['/api/telemetry', '/api/telemetry']);
+      if (key === 'usage' && initial.problem) {
+        assert.equal($('privacyNotice').hidden, false);
+        $('noticeOk').onclick();
+        assert.deepEqual(calls[2].body, { noticeShown: true });
+        calls[2].resolve(Response.json(privacyState));
+      }
+    }
+  }
+});
+
+test('malformed privacy answers never confirm sharing, and failed reads leave Check again usable', async () => {
+  const shared = { ...privacyState, compat: true, diagnostics: true };
+  for (const bad of [null, {}, { ...shared, id: 7 }, { ...shared, sent: [null] }, { ...shared, usage: 'false' },
+    { ...shared, noticeShown: undefined }, { ...shared, problem: 'unreadable' }, { ...shared, diagnostics: false }]) {
+    const { $, calls, toasts, settled } = privacyPage({});
+    const older = $('tAgain').onclick();
+    const saving = $('noticeMore').onclick();
+    calls[1].resolve(Response.json(bad));
+    await saving;
+    unconfirmed($);
+    assert.ok(toasts.length && toasts.every(t => t.error));
+    calls[2].resolve(new Response('{'));
+    await settled();
+    calls[0].resolve(Response.json(privacyState));
+    await older;
+    unconfirmed($);
+    const retry = $('tAgain').onclick();
+    calls[3].resolve(new Response('{}', { status: 503 }));
+    await retry;
+    unconfirmed($);
+    const recovered = $('tAgain').onclick();
+    calls[4].resolve(Response.json(shared));
+    await recovered;
+    assert.ok($('tDiag').checked && $('tCompat').checked && !$('tDiag').disabled && !$('tDiag').indeterminate);
+    assert.deepEqual(calls.map(c => c.body), [undefined, { compat: true, diagnostics: true }, undefined, undefined, undefined]);
+  }
+});
+
+test('a late read after an interrupted save cannot replace a newer privacy answer', async () => {
+  const { $, calls, settled } = privacyPage({});
+  const saving = $('tNone').onclick();
+  calls[0].resolve(new Response(''));
+  assert.equal(await saving, false);
+  const newer = $('tAgain').onclick();
+  calls[2].resolve(Response.json({ ...privacyState, diagnostics: true }));
+  await newer;
+  calls[1].resolve(Response.json(privacyState));
+  await settled();
+  assert.ok($('tDiag').checked && !$('tDiag').disabled);
+  assert.deepEqual(calls.map(c => c.body), [{ usage: false, compat: false, diagnostics: false }, undefined, undefined]);
 });

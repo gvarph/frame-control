@@ -12,6 +12,8 @@
 - **Copy to this computer** checks its settings again if you switch headsets
   while they load. An earlier reply can no longer undo what the checkboxes
   show after you save a change. Copy and Resume commands run only once.
+  If turning off automatic copying fails, a retry now respects a later
+  decision to turn it back on in another window.
 
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream
@@ -25,7 +27,9 @@
   Before, usage statistics counted as on again, even if you had turned them off. Now
   no statistics, compatibility results or error details are sent then, and the page says
   what to do. Events that couldn't be deleted when you turned a choice off are no
-  longer sent if you turn it on again.
+  longer sent if you turn it on again. If the reply to a change is interrupted,
+  the page checks what was saved and marks the choices as unconfirmed until
+  it can read them.
 
 - **Your SSH config** is now left alone in more cases: unless everything between the
   marks of Frame Control's own block is a plain setting or a comment, nothing in the
