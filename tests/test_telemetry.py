@@ -565,6 +565,166 @@ class LinkFailureProvenance(Base):
                              (255, "scp: /home/steamos/x: Permission denied\n")):
             self.assertFalse(getattr(self.ssh_fails(self.server, code, stderr), "frame_link_failed", False), stderr)
 
+    def test_copy_verification_stays_local_across_repeated_jobs(self):
+        from test_large_transfer import _wait_job
+
+        server = self.server
+        name = "Indigo Workshop Headset"
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+        link = mock.Mock(gen=1, routed_device={"id": "sample-a"})
+        timeout = self.ssh_fails(server, 255, "ssh: connect to host 192.0.2.1 port 22: Connection timed out")
+        for issue, message in (({"hostkey": {"state": "changed"}}, f"Check the key for {name}."),
+                               ({"auth": "denied"}, "Run Set Up Connection."), (None, "SSH key")):
+            link.snapshot.return_value = {"phase": "failed", "error": dict(issue or {}, message=message)}
+            pins = [("ssh-ed25519", "sample")] if issue else []
+            with self.subTest(issue=issue), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", link), \
+                    mock.patch.object(server.frame_devices, "pinned_keys", return_value=pins), \
+                    mock.patch.object(server._CancelHandle, "wait"), \
+                    mock.patch.object(server, "push_file", side_effect=timeout) as send, \
+                    mock.patch.object(tm, "time", wraps=time) as clock:
+                start = len(self.queued())
+                for now in (1000, 1000 + tm.REPEAT_WINDOW + 1):
+                    clock.time.return_value = now
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    error = _wait_job(job)["error"]
+                    self.assertIn(message, error)
+                    self.assertIn("choose the file again", error)
+                self.assertEqual(send.call_count, 2)
+                events = self.queued()[start:]
+                self.assertNotIn(name, json.dumps(events))
+                self.assertEqual(events, [])
+
+    def test_windows_copy_disconnect_is_reported_at_most_once_per_session(self):
+        from test_large_transfer import FakeStreamProc, _wait_job
+
+        server = self.server
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+
+        def drop(argv, **kwargs):
+            if stream.call_count <= 2:
+                return FakeStreamProc(argv, returncode=1, stderr=kwargs["stderr"], fail_on_write=True,
+                                      stderr_text="client_loop: send disconnect: Connection reset")
+            return FakeStreamProc(argv, returncode=0xFFFFFFFF, stderr=kwargs["stderr"], fail_on_write=True,
+                                  stderr_text="Connection to 192.0.2.11 closed by remote host.\r\n"
+                                              "client_loop: send disconnect: Broken pipe")
+
+        with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "frame_host", mock.Mock(wraps=frame_host, WINDOWS=True)), \
+                mock.patch.object(server, "LINK", mock.Mock(gen=1, routed_device=None)), \
+                mock.patch.object(server, "ssh") as cleanup, \
+                mock.patch.object(subprocess, "Popen", side_effect=drop) as stream, \
+                mock.patch.object(tm, "time", wraps=time) as clock:
+            for now in (1000, 1000 + tm.REPEAT_WINDOW + 1):
+                clock.time.return_value = now
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn("dropped", _wait_job(job)["error"])
+            self.assertEqual(stream.call_count, 4)
+            self.assertEqual(cleanup.call_count, 4)
+            self.assertTrue(all(c.args[0].startswith("rm -f -- ") for c in cleanup.call_args_list))
+            self.assertEqual([e["properties"]["error_category"] for e in self.queued()], ["frame_unreachable"])
+
+    def test_copy_disconnect_does_not_mask_a_remote_error(self):
+        from test_large_transfer import FakeStreamProc, _wait_job
+
+        server = self.server
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+        for reason in ("No space left on device", "Permission denied", "Input/output error"):
+            def fail(argv, **kwargs):
+                return FakeStreamProc(argv, returncode=255, stderr=kwargs["stderr"], fail_on_write=True,
+                                      stderr_text=f"cat: {reason}\r\nConnection to 192.0.2.11 closed by remote host.\r\n"
+                                                  "client_loop: send disconnect: Broken pipe")
+
+            with self.subTest(reason=reason), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "frame_host", mock.Mock(wraps=frame_host, WINDOWS=True)), \
+                    mock.patch.object(server, "LINK", mock.Mock(gen=1, routed_device=None)), \
+                    mock.patch.object(server, "ssh") as cleanup, \
+                    mock.patch.object(subprocess, "Popen", side_effect=fail) as stream:
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn(reason, _wait_job(job)["error"])
+                stream.assert_called_once()
+                cleanup.assert_called_once()
+                self.assertTrue(cleanup.call_args.args[0].startswith("rm -f -- "))
+                self.assertIn(reason, self.queued()[-1]["properties"]["$exception_message"])
+
+    def test_copy_source_failures_after_reconnect_keep_file_names_local(self):
+        from test_large_transfer import _wait_job
+
+        server = self.server
+        source = tm.STATE / "Indigo Sample.bin"
+        for enabled in (False, True):
+            tm.update_settings({"diagnostics": enabled})
+            for stage in ("stat", "probe", "mkdir", "permission", "io"):
+                source.write_bytes(b"selected")
+                timeout = self.ssh_fails(server, 255, "ssh: connect to host 192.0.2.1 port 22: Connection timed out")
+                calls = []
+
+                def ssh(cmd, **kwargs):
+                    calls.append(cmd)
+                    if len(calls) == 1:
+                        raise timeout
+                    if stage == "probe" or cmd.startswith("mkdir"):
+                        source.replace(tm.STATE / "moved.bin")
+                    return "yes" if stage == "mkdir" else ""
+
+                push = server.push_file
+
+                def send_file(*args, **kwargs):
+                    if stage == "stat" and calls:
+                        source.unlink()
+                    return push(*args, **kwargs)
+
+                def open_source(path, *args, **kwargs):
+                    if stage == "permission":
+                        raise PermissionError(13, "Permission denied", str(path))
+                    if stage == "io":
+                        raise OSError(5, "Input/output error", str(path))
+                    return open(path, *args, **kwargs)
+
+                with self.subTest(stage=stage, enabled=enabled), \
+                        mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                        mock.patch.object(server, "frame_host", mock.Mock(wraps=frame_host, WINDOWS=False)), \
+                        mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                        mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                        mock.patch.object(server._CancelHandle, "wait"), mock.patch.object(server, "ssh", ssh), \
+                        mock.patch.object(server, "push_file", send_file), \
+                        mock.patch.object(server.server_ssh, "open", open_source, create=True), \
+                        mock.patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected stream")) as send:
+                    start = len(self.queued())
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    error = _wait_job(job)["error"]
+                    send.assert_not_called()
+                    self.assertEqual(len(calls), {"stat": 1, "mkdir": 3}.get(stage, 2))
+                    events = self.queued()[start:]
+                    self.assertNotIn(source.name, json.dumps(events))
+                    if stage in ("stat", "probe", "mkdir"):
+                        self.assertIn("Choose", error)
+                        self.assertEqual(events, [])
+                    else:
+                        self.assertTrue(error)
+                        self.assertEqual([e["event"] for e in events], ["$exception"] if enabled else [])
+
+    def test_real_copy_errors_still_follow_diagnostics_consent(self):
+        from test_large_transfer import _wait_job
+
+        server = self.server
+        source = tm.STATE / "sample.bin"
+        source.write_bytes(b"selected")
+        failures = [server.Failure("No space left on device"), server.Failure("Permission denied"),
+                    RuntimeError("unexpected transfer failure")]
+        for enabled in (False, True):
+            tm.update_settings({"diagnostics": enabled})
+            with self.subTest(enabled=enabled), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "push_file", side_effect=failures):
+                for failure in failures:
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    self.assertIn(str(failure), _wait_job(job)["error"])
+                sent = [e["properties"]["$exception_message"] for e in self.queued() if e["event"] == "$exception"]
+                self.assertEqual(sent, [str(e) for e in failures] if enabled else [])
+
     def test_a_command_that_fails_on_the_frame_is_not_marked(self):
         self.poll_fails()
         for module in (self.server, self.android):

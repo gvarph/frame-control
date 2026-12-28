@@ -877,6 +877,33 @@ class Link:
     def route_key(device):
         return device["id"], device.get("user"), device.get("port"), tuple(device.get("frozen") or ())
 
+    def refresh_copy_addresses(self, generation, pins):
+        """Only a waiting copy may extend its own frozen list. Never move an install."""
+        with self.work_lock, self.route_lock:
+            routed = self.routed_device
+            if generation != self.gen or not routed or routed.get("transient"):
+                return False
+            saved = self.active_device()
+            if (self.route_key(saved) != self.route_key(routed) or saved["alias"] != routed["alias"]
+                    or saved.get("identity_files") != routed.get("identity_files")):
+                return False
+            # Even an unchanged address can now belong to a different headset.
+            if not pins or tuple(frame_devices.pinned_keys(routed["id"])) != tuple(pins):
+                return False
+            old = {a["host"] for a in routed["addresses"]}
+            current = {a["host"] for a in saved["addresses"]}
+            if current == old:
+                return True
+            if not old.issubset(current) or self.work() != 1:
+                return False
+            # Keep the login and existing rows. Only the normal connector can
+            # select a new address, through the same strict host key check.
+            added = [a for a in saved["addresses"] if a["host"] not in old]
+            self.routed_device = dict(routed, addresses=routed["addresses"] + added, identity_established=True)
+            if not self.alive():
+                self.kick("retry")
+        return True
+
     def _routing_device(self):
         device = self.active_device()
         if not device.get("transient") or device.get("none") or "frozen" in device:

@@ -1530,9 +1530,22 @@ with open(sys.argv[1], 'a+') as lock:
                         call()
                     run.assert_called_once()
 
+    def test_missing_client_is_reported_for_a_saved_headset(self):
+        import server
+        fd.pin_key(self.id, *KEY.split())
+        with mock.patch.object(server, 'LINK', self.link), mock.patch.object(frame_host, 'which', return_value=None), \
+                mock.patch.object(frame_host, 'open_terminal') as launch:
+            for what, program in [('terminal', 'ssh'), ('sftp', 'sftp'), ('reboot', 'ssh')]:
+                with self.subTest(what=what):
+                    with self.assertRaisesRegex(server.Failure, program) as error:
+                        server.open_thing({'what': what})
+                    self.assertEqual(error.exception.status, 400)
+                    launch.assert_not_called()
+
     def test_terminal_reads_the_selected_key_after_the_launcher_returns(self):
         import server
-        with mock.patch.object(server, 'LINK', self.link), mock.patch.object(server, 'terminal', return_value='Terminal') as launch:
+        with mock.patch.object(server, 'LINK', self.link), mock.patch.object(frame_host, 'which', return_value='client'), \
+                mock.patch.object(server, 'terminal', return_value='Terminal') as launch:
             for what, program in [('terminal', 'ssh'), ('sftp', 'sftp'), ('reboot', 'ssh')]:
                 with self.subTest(what=what):
                     fd.pin_key(self.id, *KEY.split())
