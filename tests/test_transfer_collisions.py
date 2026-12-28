@@ -206,7 +206,11 @@ class TransferCollisions(unittest.TestCase):
         other.write_bytes(b'other job')
         launch = server.subprocess.Popen
         for code, message in [(255, 'close - IO is still pending on closed socket. read:1, write:0, io:0000'),
-                              (1, 'client_loop: send disconnect: Connection reset')]:
+                              (1, 'client_loop: send disconnect: Connection reset'),
+                              (255, 'Connection to 192.0.2.11 closed by remote host.\r\n'
+                                    'client_loop: send disconnect: Broken pipe'),
+                              (255, 'ssh_dispatch_run_fatal: Connection to 192.0.2.11 port 22: Connection aborted\r\n'
+                                    'close - IO is still pending on closed socket. read:1, write:0, io:0000')]:
             for drop in ('first stream', 'both streams', 'save'):
                 self.original.write_bytes(b'previous')
                 existing = list(self.downloads.iterdir())

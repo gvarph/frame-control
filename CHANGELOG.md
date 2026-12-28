@@ -8,9 +8,11 @@
   you chose the file. If the key was missing or has changed, check it on the
   Devices tab and choose the file again. These verification messages stay
   on your computer even when you share error details. The app can try a
-  new address you add for the same verified headset. You can cancel after
-  reloading the app. If a file changes or moves while waiting or copying,
-  the app keeps the previous copy and asks you to choose the file again.
+  new address you add for the same verified headset. On Windows, the app
+  can retry an interrupted transfer once before saving. You can cancel
+  after reloading the app. If a file changes or moves while waiting or
+  copying, the app keeps the previous copy and asks you to choose the file
+  again. Error details for reading the selected file omit its name.
   You can select thousands of files at once. The app names any it skips
   and sends the others. Game ZIPs with names that start with a dot can still
   be added to your library. **Open** tells you which program or file is missing

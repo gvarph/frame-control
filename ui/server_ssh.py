@@ -756,6 +756,13 @@ def openssh_failure(tool, result, text=True):
 _WINDOWS_SSH_DROPPED = re.compile(r"^(?:client_loop: send disconnect:|"
                                   r"close - IO is still pending on closed socket\.)", re.M)
 
+# Only in combination with a Windows drop. A companion line alone never
+# authorizes a retry, and authentication or remote errors must still surface.
+_WINDOWS_DROP_COMPANION = re.compile(
+    r"Connection to \S+ closed by remote host\.|Connection (?:closed|reset) by \S+ port \d+|"
+    r"ssh_dispatch_run_fatal: Connection to \S+ port \d+: Connection aborted|"
+    r"Received disconnect from \S+ port \d+:11: Disconnected by application|Disconnected from \S+ port \d+")
+
 
 def _retryable_windows_ssh(result):
     """Whether Windows OpenSSH lost the connection, rather than the remote command failing."""
@@ -1151,6 +1158,10 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
     return f"Sent to ~/Downloads/{actual}" if dest_dir == "Downloads" else f"Sent {actual} to ~/{dest_dir}/"
 
 
+def _copy_timeout(name, source):
+    return Failure("Copying the selected file timed out" if source else f"Copying {name} timed out")
+
+
 def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, source=None):
     sub = _get("subprocess")
     tm = _get("time")
@@ -1184,7 +1195,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             if tm.monotonic() > deadline:
                 _get("_kill_proc")(proc)
                 _get("_cleanup_remote_part")(remote_part_q, source=source)
-                raise Failure(f"Copying {name} timed out")
+                raise _copy_timeout(name, source)
             try:
                 chunk = chunks.get(timeout=0.25)
             except queue.Empty:
@@ -1218,7 +1229,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             if remaining <= 0:
                 _get("_kill_proc")(proc)
                 _get("_cleanup_remote_part")(remote_part_q, source=source)
-                raise Failure(f"Copying {name} timed out")
+                raise _copy_timeout(name, source)
             try:
                 proc.wait(timeout=min(0.25, remaining))
             except sub.TimeoutExpired:
@@ -1325,8 +1336,13 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 if timed_out.is_set() or tm.monotonic() > deadline:
                     _get("_kill_proc")(proc)
                     cleanup()
-                    raise Failure(f"Copying {name} timed out")
-                chunk = src.read(chunk_size)
+                    raise _copy_timeout(name, source)
+                try:
+                    chunk = src.read(chunk_size)
+                except OSError as error:
+                    if source is None:
+                        raise
+                    raise _source_failure(error) from None
                 if not chunk:
                     break
                 try:
@@ -1343,7 +1359,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             if timed_out.is_set() or tm.monotonic() > deadline:
                 _get("_kill_proc")(proc)
                 cleanup()
-                raise Failure(f"Copying {name} timed out")
+                raise _copy_timeout(name, source)
             try:
                 proc.stdin.close()
             except (BrokenPipeError, OSError):
@@ -1361,7 +1377,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                     if proc.returncode == 0:
                         break
                     cleanup()
-                    raise Failure(f"Copying {name} timed out")
+                    raise _copy_timeout(name, source)
                 try:
                     proc.wait(timeout=min(0.25, remaining))
                 except sub.TimeoutExpired:
@@ -1378,7 +1394,7 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 raise JobCancelled()
             if timed_out.is_set():
                 cleanup()
-                raise Failure(f"Copying {name} timed out")
+                raise _copy_timeout(name, source)
             result = sub.CompletedProcess(argv, proc.returncode, "", stderr_text)
             failure = _get("openssh_failure")("ssh", result)
             if _get("_retryable_windows_ssh")(result):
@@ -1392,9 +1408,15 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                     target.check()
                 cleaned = _get("_cleanup_remote_part")(remote_part_q, route=stream_route())
                 # Don't hide a remote error behind a disconnect warning.
-                other = [line for line in error.splitlines() if line.strip() and not _WINDOWS_SSH_DROPPED.match(line)]
+                other = [line for line in error.splitlines() if line.strip()
+                         and not _WINDOWS_SSH_DROPPED.match(line) and not _WINDOWS_DROP_COMPANION.fullmatch(line)]
                 if other:
-                    raise Failure("\n".join(other))
+                    # Preserve SSH's session limit for refusals, without making
+                    # a failed session eligible for another connection attempt.
+                    detail = Failure("\n".join(other))
+                    if all(_get("frame_host").ssh_link_failed(proc.returncode, line) for line in other):
+                        raise detail from failure
+                    raise detail
                 # A desktop selection needs the connector to confirm the target.
                 if attempt == 0 and cleaned and (link or selected is None):
                     continue
@@ -1460,6 +1482,15 @@ class Download:
     target: Optional[_CopyTarget] = None
 
 
+def _source_failure(error):
+    # The job already names the file locally. Neither the path nor the OS
+    # exception text (which may include it) belongs in a diagnostic.
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return _CopyGuidance("The file is no longer available. Choose it again.", 400)
+    reason = os.strerror(error.errno) if error.errno else "I/O error"
+    return Failure(f"Could not read the selected file ({reason}).", 400)
+
+
 def _source_stat(path):
     info = path.stat()
     # On Windows Python 3.12, stat(path) reports creation time as ctime
@@ -1495,17 +1526,17 @@ class _CopySource:
             selected = _selection(self.original)
             if _selection(os.fstat(self.fd)) == selected and _selection(_source_stat(self.path)) == selected:
                 return
-        except FileNotFoundError:
-            pass
-        except OSError:
-            raise Failure("Could not check the file while copying. Choose it again.", 409) from None
+        except OSError as error:
+            raise _source_failure(error) from None
         raise _CopyGuidance("The file changed while copying. Choose it again.", 409)
 
 
 def _open_source(path, selected, target):
     try:
         src = open(path, "rb")
-    except OSError:
+    except OSError as error:
+        if selected is not None:
+            raise _source_failure(error) from None
         raise Failure(f"{path.name} is no longer available on this computer", 400) from None
     try:
         if selected is None:
@@ -1517,8 +1548,10 @@ def _open_source(path, selected, target):
         if target:
             target.check(first_contact=True)
         return src, _CopySource(path, src.fileno(), info, target if target and target.pins else None)
-    except BaseException:
+    except BaseException as error:
         src.close()
+        if isinstance(error, OSError):
+            raise _source_failure(error) from None
         raise
 
 
@@ -1536,7 +1569,9 @@ def push_file(path, dest="Downloads/", *, report=None, cancel=None):
         cancel.check()
     try:
         total_bytes = path.stat().st_size
-    except OSError:
+    except OSError as error:
+        if selected is not None:
+            raise _source_failure(error) from None
         raise Failure(f"{name} is no longer available on this computer", 400) from None
     timeout = _get("_push_timeout")(total_bytes)
     emit = _progress_emitter(report, name, total_bytes)
@@ -1713,10 +1748,8 @@ def transfer_local(body):
             if attempt:
                 try:
                     current = _source_stat(source)
-                except FileNotFoundError:
-                    raise _CopyGuidance("The file is no longer available. Choose it again.", 400) from None
-                except OSError:
-                    raise Failure("The file is no longer available. Choose it again.", 400) from None
+                except OSError as error:
+                    raise _source_failure(error) from None
                 if _selection(current) != selected:
                     raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
             try:
