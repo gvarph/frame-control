@@ -110,6 +110,7 @@ function sharedPage({productionApi=false} = {}) {
     shared,
     bind: false,
     hooks: {
+      renderHome: () => connUI.renderHome(),
       refresh: () => connUI.refresh(),
       render: s => context.render(s),
     },
@@ -141,6 +142,37 @@ function sharedPage({productionApi=false} = {}) {
     mount(){vm.runInContext(pageSource.slice(bootstrapStart,bootstrapEnd),context);return context.window.frameControlCenter;}};
 }
 const response = data => ({ok:true,status:200,json:async()=>data});
+test('Home keyboard steps stay at 1% then 2% across a delayed Android inventory redraw', async t => {
+  const f = sharedPage(), {context:c, element:$} = f, inventory = deferred();
+  t.after(() => f.connUI.destroy());
+  const api = c.api;
+  c.api = (path,...args) => path === '/api/android' ? inventory.promise : api(path,...args);
+  const loading = f.storeUI.loadAndroid();
+  const status = f.refresh(), initial = sample();
+  initial.volume.level = .89;
+  f.requests[0].resolve(initial);
+  await status;
+  const slider = $('vol');
+  assert.equal(+slider.value, 89);
+  let send;
+  c.setTimeout = fn => {send = fn; return 1;};
+  const step = value => {slider.value = String(value); slider.oninput();};
+  slider.focus();
+  step(0); step(+slider.value + 1); // Home, Right
+  await send();
+  inventory.resolve({apps:[]});
+  await loading;
+  step(+slider.value + 1);
+  await send();
+  assert.deepEqual(f.writes.filter(w => w.path === '/api/volume').map(w => [w.device,w.body.level]),
+    [['frame-a', .01], ['frame-a', .02]]);
+  const next = f.refresh();
+  f.requests.at(-1).resolve({...sample(),volume:{level:.25,muted:true}});
+  await next;
+  assert.equal(+slider.value,25);
+  assert.equal($('volWaves').style.display,'none');
+});
+
 for (const late of [true, false]) test(`Home clears old readings and audio actions on ${late ? 'late identification' : 'switch'}`, async t => {
   const f = sharedPage(), {context:c, element:$} = f;
   t.after(() => f.connUI.destroy());

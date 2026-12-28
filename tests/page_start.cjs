@@ -346,6 +346,7 @@ function browseApps(p, runJob) {
       return p.c.api(url, body);
     } });
   p.hooks.dropStoreLists = store.dropLists;
+  store.androidApps = []; // A completed inventory with no copy of this app.
   store.sourceState.apps = [{ name: 'Player', offers: [offer] }];
   store.gm.storeDraft = 'portal';
   return { store, details: () => details({}), lists, list: () => lists.at(-1)({ apps: [] }) };
@@ -1071,4 +1072,158 @@ for (const changed of [false, true]) test(`late identification keeps the density
   reads.shift()({instances:[instance]});
   await other;
   assert.equal(String(field.value),'240');
+});
+
+function inventoryPage(confirm, runJob) {
+  const p = latePage(), lists = [], jobs = [], writes = [], installing = new Set();
+  const app = { package:'org.player', name:'Player', title:'Player', id:'1', source:'fdroid', downloadable:true };
+  const box = () => ({ dataset:{}, addEventListener(name,handler) {this[name]=handler;},
+    showModal(){this.open=true;},close(){this.open=false;} });
+  const els = Object.fromEntries(['appDetail','detailBody','detailInstall','searchGrid','questApps','questData',
+    'questOlder','questProgress','questState','metaApps','metaOlder','metaProgress','metaState'].map(id=>[id,box()]));
+  const hero = {dataset:{heroInstall:'0'}};
+  els.searchGrid.querySelector = selector => selector === '[data-hero-install]' ? hero : null;
+  const store = StoreUI.mount({ $:id=>els[id], window:p.c.window, installing,
+    shared:{get devGen(){return vm.runInContext('devGen',p.c);}},
+    confirm: () => {confirm?.(p,store); return true;},
+    api: async (path, body, device=p.c.window.connDevice) => {
+      if (body) { writes.push([path,body.action,device]); return {job:'test'}; }
+      if (path === '/api/android') return new Promise((resolve,reject)=>lists.push({resolve,reject}));
+      if (path === '/api/quest') return {quest:{serial:'usb'},apps:[app]};
+      return {};
+    },
+    runJob: runJob || (async (_,key,start) => { jobs.push(key); installing.add(key); await start(); return new Promise(()=>{}); }),
+  });
+  p.hooks.dropStoreLists = store.dropLists;
+  p.hooks.clearStoreOnSwitch = store.clearOnSwitch;
+  store.sourceState.apps = [{name:app.name,offers:[app]}];
+  store.metaLib.connected = true; store.metaLib.apps = [app];
+  store.androidApps = [app];
+  store.renderStore(); store.renderMetaApps();
+  function click(id,selector,dataset={},connected=true) {
+    const button = {dataset,isConnected:connected};
+    const target = {closest:query=>query.split(',').includes(selector) ? button : null};
+    return (els[id].click || els[id].onclick)({target});
+  }
+  return {p,store,els,app,lists,jobs,writes,hero,click};
+}
+
+for (const named of [false,true]) for (const kind of ['featured','details','Meta','Quest']) {
+  test(`${kind} checks the inventory after ${named ? 'switching' : 'late naming'} before starting work`, async () => {
+    const {p,store,els,app,lists,jobs,writes,hero,click} = inventoryPage();
+    if (named) {
+      p.on('A');
+      const first = store.loadAndroid(); lists.shift().resolve({apps:[app]}); await first;
+      await store.loadQuest();
+      assert.match(els.questApps.innerHTML,/Import again/);
+    }
+    p.on('B');
+    const loading = store.loadAndroid();
+    if (!named) await store.loadQuest();
+    const attempt = () => {
+      if (kind === 'featured') return click('searchGrid','[data-hero-install]',{heroInstall:'0'});
+      if (kind === 'details') return click('detailBody','#detailInstall');
+      if (kind === 'Meta') return click('metaApps','[data-meta-install]',{metaInstall:'1'});
+      return click('questApps','[data-quest-import]',{questImport:app.package});
+    };
+    if (kind === 'details') await store.openStoreApp(0);
+    void attempt();
+    assert.deepEqual(jobs,[]);
+    assert.deepEqual(writes,[]);
+    assert.equal(lists.length,1);
+    assert.ok(hero.disabled);
+    assert.doesNotMatch(els.questApps.innerHTML,/On the Frame|data-quest-import/);
+    assert.doesNotMatch(els.metaApps.innerHTML,/On the Frame|data-meta-install/);
+    lists.shift().resolve({apps:[app]}); await loading;
+    assert.match(els.questApps.innerHTML,/On the Frame/);
+    assert.match(els.questApps.innerHTML,/Import again/);
+    assert.match(els.metaApps.innerHTML,/Install again/);
+    if (kind === 'featured' || kind === 'details') {
+      void attempt();
+      assert.equal(store.installedPackage,app.package);
+      assert.deepEqual(jobs,[]);
+    } else {
+      void attempt(); void attempt();
+      assert.deepEqual(jobs,[kind === 'Meta' ? 'meta:1' : 'quest:org.player']);
+      assert.deepEqual(writes,[[kind === 'Meta' ? '/api/meta' : '/api/quest',kind === 'Meta' ? 'install' : 'import','B']]);
+    }
+  });
+}
+
+for (const id of ['questApps','metaApps','detailBody','searchGrid']) test(`${id} offers only a read after an incomplete or failed inventory`, async () => {
+  const {p,store,els,lists,jobs,writes,click} = inventoryPage();
+  p.on('A'); await store.loadQuest(); await store.openStoreApp(0);
+  const load = store.loadAndroid();
+  lists.shift().resolve({apps:[{}]}); await load;
+  const retry = () => id === 'detailBody' ? click(id,'#detailInstall') : id === 'searchGrid'
+    ? click(id,'[data-hero-install]',{heroInstall:'0'}) : click(id,'[data-check-android]',{checkAndroid:''});
+  for (const fail of [true,false]) {
+    assert.equal(els.detailInstall.textContent,'Check installed apps');
+    assert.match(els.questApps.innerHTML,/Check installed apps/);
+    assert.match(els.metaApps.innerHTML,/Check installed apps/);
+    void retry(); void retry();
+    assert.equal(lists.length,1);
+    if (fail) lists.shift().reject(Error('offline')); else lists.shift().resolve({apps:[]});
+    await tick();
+  }
+  assert.deepEqual(jobs,[]); assert.deepEqual(writes,[]);
+  assert.match(els.questApps.innerHTML,/>Import</);
+  assert.match(els.metaApps.innerHTML,/>Install</);
+  assert.equal(els.detailInstall.textContent,'Install on the Frame');
+});
+
+test('a switch during Meta install confirmation and stale Quest buttons cannot retarget a job', async () => {
+  const {p,store,app,lists,jobs,writes,click} = inventoryPage(p=>p.on('B'));
+  p.on('A'); await store.loadQuest();
+  const first = store.loadAndroid(); lists.shift().resolve({apps:[]}); await first;
+  void click('metaApps','[data-meta-install]',{metaInstall:'1',test:'1'});
+  const second = store.loadAndroid(); lists.shift().resolve({apps:[app]}); await second;
+  void click('questApps','[data-quest-import]',{questImport:app.package},false);
+  void click('metaApps','[data-meta-install]',{metaInstall:'1'},false);
+  void click('searchGrid','[data-hero-install]',{heroInstall:'0'},false);
+  assert.deepEqual(jobs,[]); assert.deepEqual(writes,[]);
+  assert.match(store.quest.serial,/usb/);
+});
+
+test('a USB scan can finish across a switch, but a Quest import stays with its original Frame', async () => {
+  const p = latePage();
+  p.on('A');
+  const scan = p.c.api('/api/quest');
+  const importing = p.c.api('/api/quest', {action:'import',package:'org.player'}).catch(e=>e);
+  p.on('B');
+  assert.equal((await importing).stale,true);
+  assert.equal((await scan).url,'/api/quest');
+  assert.deepEqual(p.sent.filter(([,path])=>path==='/api/quest'),[['GET','/api/quest','A'],['POST','/api/quest','A']]);
+});
+
+test('Quest badges follow the latest inventory even when the previous Frame answers last', async () => {
+  const {p,store,els,app,lists} = inventoryPage();
+  p.on('A');
+  const old = store.loadAndroid();
+  await store.loadQuest();
+  p.on('B');
+  const current = store.loadAndroid();
+  lists.pop().resolve({apps:[]}); await current;
+  lists.shift().resolve({apps:[app]}); await old;
+  assert.match(els.questApps.innerHTML,/>Import</);
+  assert.doesNotMatch(els.questApps.innerHTML,/On the Frame|Import again/);
+  assert.doesNotMatch(els.metaApps.innerHTML,/On the Frame|Install again/);
+});
+
+for (const kind of ['featured','Meta','Quest']) test(`${kind} cannot start an old action after switching away and back`, async () => {
+  let send;
+  const {p,store,app,lists,writes,click} = inventoryPage(null, (_,key,start) => {
+    send = start;
+    return new Promise(()=>{});
+  });
+  p.on('A'); await store.loadQuest();
+  const read = store.loadAndroid(); lists.shift().resolve({apps:[]}); await read;
+  if (kind === 'featured') click('searchGrid','[data-hero-install]',{heroInstall:'0'});
+  if (kind === 'Meta') void click('metaApps','[data-meta-install]',{metaInstall:'1'});
+  if (kind === 'Quest') void click('questApps','[data-quest-import]',{questImport:app.package});
+  assert.equal(typeof send,'function');
+  p.on('B'); p.on('A');
+  const latest = store.loadAndroid(); lists.shift().resolve({apps:[]}); await latest;
+  await assert.rejects(async () => send(), /current headset/);
+  assert.deepEqual(writes,[]);
 });

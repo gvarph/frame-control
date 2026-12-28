@@ -437,6 +437,7 @@ test('late installation completion cannot populate the new headset detail',async
     runJob: async (_label, _key, start, update) => { progress = update; await start(); return new Promise(resolve => finish = resolve); },
     shared: f.shared, bind: false,
   });
+  storeUI2.androidApps = []; // A completed inventory with no copy of this app.
   storeUI2.sourceState.detail = { app: { name: 'One', offers: [offer] }, choice: 0 };
   const pending = storeUI2.installStoreApp(); await tick();
   f.shared.devGen++; storeUI2.sourceState.jobs.clear(); f.el('detailInstall').textContent = 'New headset';

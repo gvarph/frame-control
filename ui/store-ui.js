@@ -887,6 +887,7 @@
       const recent = take([...ok].filter(a => a.offers[0].updated && a.offers[0].artwork?.icon).sort((a, b) => String(b.offers[0].updated).localeCompare(String(a.offers[0].updated))));
       const canInstall = o.downloadable && o.verdict?.tone !== "blocked";
       $("searchGrid").innerHTML = `<div class="store-hero" data-app="${apps.indexOf(featured)}">${storeArt(o, "", true, null, null, "", esc)}<div class="hero-copy"><span class="hero-meta">${o.vr ? '<span class="store-vr">VR</span>' : ""}<span class="store-eyebrow">Featured</span></span><strong>${esc(featured.name)}</strong><span class="hero-sum">${esc(storeText(featured.summary))}</span><span class="hero-runs">${storeRuns(o, esc)}</span><span class="hero-actions">${canInstall ? `<button class="action" data-hero-install="${apps.indexOf(featured)}">Install on the Frame</button>` : ""}<button class="hero-details" data-app="${apps.indexOf(featured)}">Details</button></span></div></div>` + rows + storeRow("Recently updated", "Fresh from their creators", recent);
+      updateFeatured();
     }
 
     function storeChips() {
@@ -970,18 +971,60 @@
       return pkg && androidApps.some(app => app.package === pkg) ? pkg : null;
     }
 
+    // A confirmation or job starter can outlive the list the person acted on.
+    function installTarget() {
+      const device = win.connDevice, gen = shared.devGen, inventory = androidApps;
+      const current = () => device === win.connDevice && gen === shared.devGen;
+      const ready = () => current() && androidLoaded && inventory === androidApps;
+      const send = (path, body) => {
+        if (!ready()) throw new Error("Check the installed apps on the current headset first.");
+        return api(path, body, device);
+      };
+      return { gen, current, ready, send };
+    }
+
+    function needsInventory(offer, job) {
+      if (job && (!job.done || job.result)) return false;
+      return job?.checking || (!androidLoaded && offer.downloadable && offer.verdict?.tone !== "blocked");
+    }
+
+    function checkLabel() {
+      return androidInFlight ? "Checking installed apps…" : "Check installed apps";
+    }
+
+    function checkButton() {
+      return `<button class="small" data-check-android${androidInFlight ? " disabled" : ""}>${checkLabel()}</button>`;
+    }
+
+    function updateFeatured() {
+      const b = $("searchGrid")?.querySelector?.("[data-hero-install]");
+      if (!b) return;
+      const offer = sourceState.apps[b.dataset.heroInstall]?.offers[0];
+      if (!offer) return;
+      b.disabled = !androidLoaded && !!androidInFlight;
+      b.textContent = !androidLoaded ? checkLabel() : installedOffer(offer) ? "View installed app" : "Install on the Frame";
+    }
+
+    function updateInventoryActions() {
+      updateFeatured();
+      if ($("appDetail")?.open) updateInstall();
+      if (metaLib.connected) renderMetaApps();
+      renderQuestApps();
+    }
+
     function updateInstall() {
       const o = currentOffer();
       if (!o || !$("detailInstall")) return;
       const job = sourceState.jobs.get(`${o.source}:${o.id}`), blocked = o.verdict?.tone === "blocked", pageUrl = sourcePage(o.page), b = $("detailInstall");
-      if (job?.checking && job.done) {
-        b.disabled = false; b.textContent = "Check installed apps";
+      if (needsInventory(o, job)) {
+        b.disabled = !!androidInFlight; b.textContent = checkLabel();
         if ($("detailProgress")) $("detailProgress").hidden = true;
-        if ($("detailInstallNote")) $("detailInstallNote").textContent = "Installation finished. Check this headset before installing again.";
+        if ($("detailInstallNote")) $("detailInstallNote").textContent = job?.checking
+          ? "Installation finished. Check this headset before installing again." : "Check what's on this Frame before installing.";
         $("detailOffers")?.querySelectorAll("input").forEach(input => input.disabled = false);
         return;
       }
-      if (!job && installedOffer(o)) {
+      if ((!job || job.done && !job.result) && installedOffer(o)) {
         b.disabled = false; b.textContent = "View installed app";
         if ($("detailProgress")) $("detailProgress").hidden = true;
         if ($("detailInstallNote")) $("detailInstallNote").textContent = "Already on this Frame. Open its details to launch it or manage its settings.";
@@ -1033,11 +1076,12 @@
       const key = `${o.source}:${o.id}`, existing = sourceState.jobs.get(key);
       // A different job can reuse this offer key without changing devGen.
       const current = job => gen === shared.devGen && sourceState.jobs.get(key) === job;
-      if (existing?.checking) {
-        if (!existing.done) return;
-        existing.done = false; updateInstall(); await loadAndroid(); return;
+      if (existing && !existing.done) return;
+      if (needsInventory(o, existing)) {
+        if (!androidInFlight) await loadAndroid();
+        return;
       }
-      const installed = !existing && installedOffer(o);
+      const installed = !existing?.result && installedOffer(o);
       if (installed) {
         $("appDetail")?.close(); openInstalledApp(installed); return;
       }
@@ -1051,9 +1095,10 @@
       }
       if (existing?.result) { await act(`Open ${o.name}`, () => api("/api/android", { action: "launch", package: existing.result.package }), $("detailInstall")); return; }
       if (!o.downloadable) { const url = sourcePage(o.page); if (url) win.open(url, "_blank", "noopener,noreferrer"); return; }
-      if (existing && !existing.done) return;
+      if (installing.has(key) || o.verdict?.tone === "blocked") return;
       const jobState = { stage: "Downloading", percent: null, done: false }; sourceState.jobs.set(key, jobState); updateInstall();
-      const result = await runJob(`Install ${o.name}`, key, () => api("/api/sources/install", { source: o.source, id: o.id, version_code: o.version_code ?? null }), j => {
+      const target = installTarget();
+      const result = await runJob(`Install ${o.name}`, key, () => target.send("/api/sources/install", { source: o.source, id: o.id, version_code: o.version_code ?? null }), j => {
         if (!current(jobState)) return;
         Object.assign(jobState, { stage: j.stage || "Downloading", percent: j.percent ?? null, error: j.error });
         updateInstall();
@@ -1065,14 +1110,14 @@
         if (result) {
           Object.assign(jobState, { checking: true, stage: "Checking installed apps", percent: null });
           updateInstall();
-          await loadAndroid();
+          await refreshAfterInstall();
         } else { sourceState.jobs.delete(key); updateInstall(); }
         return;
       }
       if (result === null) { sourceState.jobs.delete(key); updateInstall(); return; }
       Object.assign(jobState, { done: true, result, error: result ? null : jobState.error || "We couldn't finish the installation. Try again." });
       updateInstall();
-      if (result) loadAndroid();
+      if (result) refreshAfterInstall();
     }
 
     async function changeSource(body) {
@@ -1512,6 +1557,12 @@
       return promise;
     }
 
+    function refreshAfterInstall() {
+      // The last list predates the install, even if it was already for this Frame.
+      androidLoaded = false;
+      return loadAndroid();
+    }
+
     async function loadAndroid() {
       const dirty = getTabDirty();
       if (dirty) { dirty.android = false; dirty.imported = false; }
@@ -1526,7 +1577,8 @@
         try {
           const result = await api("/api/android");
           if (seq !== androidSeq || gen !== shared.devGen) return;
-          if (!Array.isArray(result?.apps)) throw new Error("The installed apps list was incomplete. Try again.");
+          if (!Array.isArray(result?.apps) || result.apps.some(a => typeof a?.package !== "string" || !a.package.trim()))
+            throw new Error("The installed apps list was incomplete. Try again.");
           androidApps = result.apps;
           // Only a current read that started after the install may retire its progress.
           for (const [key, job] of sourceState.jobs) if (job.checking) sourceState.jobs.delete(key);
@@ -1536,7 +1588,6 @@
             if (result.imported_meta && typeof result.imported_meta === "object") importedMeta = result.imported_meta;
             if (result.imported_error && dirty) dirty.imported = true;
           }
-          if (metaLib.connected) renderMetaApps();
           if ($("andCount")) $("andCount").textContent = String(androidApps.length + importedApps.length);
           if ($("androidLoadError")) {
             $("androidLoadError").hidden = !result.imported_error;
@@ -1547,7 +1598,6 @@
           renderLibrary();
           renderHome();
           renderFirstDay();
-          if ($("appDetail")?.open) updateInstall();
           if ($("installedDetail")?.open) {
             if (installedPackage && androidApps.some(a => a.package === installedPackage)) openInstalledApp(installedPackage);
             else if (installedImportedId && importedApps.some(x => x.id === installedImportedId)) openInstalledImported(installedImportedId);
@@ -1555,9 +1605,8 @@
           }
         } catch (e) {
           if (seq !== androidSeq || gen !== shared.devGen) return;
-          for (const job of sourceState.jobs.values()) {
-            if (job.checking) { job.done = true; updateInstall(); }
-          }
+          androidLoaded = false;
+          for (const job of sourceState.jobs.values()) if (job.checking) job.done = true;
           if (e.stale) return;
           if (dirty) {
             dirty.android = true;
@@ -1568,10 +1617,12 @@
           if (!androidApps.length && !importedApps.length && $("andApps")) $("andApps").innerHTML = '<p class="sub">Installed apps will appear after a successful refresh.</p>';
         } finally {
           if (seq === androidSeq) $("andApps")?.setAttribute("aria-busy", "false");
-          if (androidInFlight && androidInFlight.seq === seq) androidInFlight = null;
+          if (androidInFlight?.seq === seq) androidInFlight = null;
+          if (seq === androidSeq && gen === shared.devGen) updateInventoryActions();
         }
       })();
       androidInFlight = { seq, gen, promise };
+      if (!androidLoaded) updateInventoryActions();
       return promise;
     }
 
@@ -1584,8 +1635,11 @@
     }
 
     // ---- Import from Quest ----
-    const quest = { serial: null };
+    // The USB scan belongs to this computer. Only the installed badges and actions belong to a Frame.
+    const quest = { serial: null, apps: [] };
     async function loadQuest() {
+      quest.serial = null; quest.apps = [];
+      if ($("questCount")) $("questCount").textContent = "";
       if ($("questScan")) $("questScan").disabled = true;
       if ($("questState")) $("questState").textContent = "Looking for your Quest…";
       if ($("questApps")) $("questApps").innerHTML = "";
@@ -1597,16 +1651,25 @@
       if ($("questCount")) $("questCount").textContent = d.quest ? `${d.apps.length} app${d.apps.length === 1 ? "" : "s"}` : "";
       if (!d.quest) { if ($("questState")) $("questState").textContent = d.guidance || "No Quest found."; return; }
       if ($("questState")) $("questState").textContent = `${d.quest.model || "Quest"} connected (${d.quest.serial}). Games that use Meta's licence check install with a warning: they may quit or hang on the Frame.`;
-      const installed = new Set(androidApps.map(a => a.package));
+      quest.apps = d.apps;
+      renderQuestApps();
+    }
+
+    function renderQuestApps() {
+      if (!quest.serial) return;
+      const installed = new Set(androidLoaded ? androidApps.map(a => a.package) : []);
       if ($("questApps")) {
-        $("questApps").innerHTML = d.apps.length ? d.apps.map(a => {
+        $("questApps").innerHTML = quest.apps.length ? quest.apps.map(a => {
+          const key = "quest:" + a.package;
+          const label = queued.has(key) ? "Queued" : installing.has(key) ? "Importing…" : installed.has(a.package) ? "Import again" : "Import";
           const bits = [a.split ? `split APK (${a.apks.length} files)` : "single APK"];
           if (a.obb != null) bits.push(`OBB ${questSize(a.obb)}`);
           if (a.data != null) bits.push(`Android/data ${questSize(a.data)}`);
           if (a.meta) bits.push("Meta app: needs Meta's services");
           return `<div class="item"><div class="grow"><div class="t">${esc(a.package)}</div><div class="s">${esc(bits.join(" · "))}</div></div>
             ${installed.has(a.package) ? `<span class="tag">On the Frame</span>` : ""}
-            <button class="small" data-quest-import="${esc(a.package)}"${installing.has("quest:" + a.package) ? " disabled" : ""}>${queued.has("quest:" + a.package) ? "Queued" : installed.has(a.package) ? "Import again" : "Import"}</button></div>`;
+            ${!androidLoaded && !installing.has(key) ? checkButton() :
+              `<button class="small" data-quest-import="${esc(a.package)}"${installing.has(key) ? " disabled" : ""}>${label}</button>`}</div>`;
         }).join("") : `<div class="sub">No games or apps you installed are on this Quest.</div>`;
       }
     }
@@ -1648,7 +1711,7 @@
     function renderMetaApps() {
       if ($("metaCount")) $("metaCount").textContent = metaLib.connected ? `${metaLib.apps.length} app${metaLib.apps.length === 1 ? "" : "s"}` : "";
       if (!metaLib.connected) { if ($("metaApps")) $("metaApps").innerHTML = ""; return; }
-      const installed = new Set(androidApps.map(a => a.package));
+      const installed = new Set(androidLoaded ? androidApps.map(a => a.package) : []);
       if ($("metaApps")) {
         $("metaApps").innerHTML = metaLib.apps.length ? metaLib.apps.map(a => {
           const bits = [a.size ? questSize(a.size) : "", a.data_files ? `OBB ${questSize(a.data_size)}` : "",
@@ -1665,11 +1728,12 @@
           const result = r ? `<div class="s">${esc(r)}</div>` : "";
           const busy = installing.has("meta:" + a.id) ? " disabled" : "", waits = queued.has("meta:" + a.id);
           const on = installed.has(a.package);
+          const label = busy ? (waits ? "Queued" : "Working…") : on ? "Install again" : "Install";
           const can = a.package && !a.problem && !a.incompatible;
           return `<div class="item"><div class="grow"><div class="t">${esc(a.title)}</div><div class="s" title="${esc(line)}">${esc(line)}</div>${problem}${incompatible}${skipped}${verdict}${result}</div>
             ${on ? `<span class="tag">On the Frame</span>` : ""}
             ${waits ? `<span class="tag">Queued</span>` : ""}
-            ${can ? `<button class="small" data-meta-install="${esc(a.id)}"${busy}>${on ? "Install again" : "Install"}</button>
+            ${can && !androidLoaded && !busy ? checkButton() : can ? `<button class="small" data-meta-install="${esc(a.id)}"${busy}>${label}</button>
             <button class="small" data-meta-install="${esc(a.id)}" data-test="1"${busy} title="Install, start it, watch it for about 30 s and record whether it ran">Install and test</button>` : ""}
             ${on ? `<button class="small" data-meta-test="${esc(a.package)}"${busy} title="Start it again, watch it for about 30 s and record whether it ran">Test again</button>` : ""}</div>`;
         }).join("") : `<div class="sub">No Quest apps in this Meta account.</div>`;
@@ -1707,12 +1771,13 @@
       updateSteamOwnership();
       if (gm.src === "owned") gm.results = [];
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
-      metaLib.results.clear(); renderMetaApps();
+      metaLib.results.clear();
       renderImportedShortcuts();
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       if ($("existingImportDlg")?.open) $("existingImportDlg").close();
       androidLoaded = false; latestTitleIds.clear();
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
+      updateInventoryActions();
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
       if ($("installedDetail")?.open) $("installedDetail").close();
@@ -1890,7 +1955,13 @@
         $("searchGrid").onclick = e => {
           if (e.target.closest("[data-retry-sources]")) return searchSources();
           const c = e.target.closest("[data-cat]"); if (c) return storeCategory(c.dataset.cat);
-          const h = e.target.closest("[data-hero-install]"); if (h) { openStoreApp(+h.dataset.heroInstall, true); return; }
+          const h = e.target.closest("[data-hero-install]");
+          if (h) {
+            if (h.disabled || h.isConnected === false) return;
+            if (androidLoaded) openStoreApp(+h.dataset.heroInstall, true);
+            else if (!androidInFlight) loadAndroid();
+            return;
+          }
           const b = e.target.closest("[data-app]"); if (b) openStoreApp(+b.dataset.app);
           if (e.target.closest("#storeReset")) {
             if ($("sourceQ")) $("sourceQ").value = "";
@@ -1903,7 +1974,8 @@
       if ($("detailBody")) {
         $("detailBody").onclick = e => {
           if (e.target.closest("[data-close]")) return $("appDetail")?.close();
-          if (e.target.closest("#detailInstall")) installStoreApp();
+          const install = e.target.closest("#detailInstall");
+          if (install && !install.disabled && install.isConnected !== false) installStoreApp();
           const b = e.target.closest("[data-gallery]");
           if (b && $("detailGallery")) {
             $("detailGallery").scrollBy({ left: +b.dataset.gallery * $("detailGallery").clientWidth * 0.86, behavior: matchMediaFn("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
@@ -2115,28 +2187,41 @@
       }
 
       // Quest & Meta bindings
+      function readyForInstall(button) {
+        if (!button || button.disabled || button.isConnected === false) return false;
+        if ("checkAndroid" in button.dataset) {
+          if (!androidLoaded && !androidInFlight) loadAndroid();
+          return false;
+        }
+        return androidLoaded;
+      }
       if ($("questScan")) $("questScan").onclick = loadQuest;
       if ($("questApps")) {
         $("questApps").addEventListener("click", e => {
-          const b = e.target.closest("[data-quest-import]");
-          if (!b) return;
+          const b = e.target.closest("[data-quest-import],[data-check-android]");
+          if (!readyForInstall(b)) return;
           const pkg = b.dataset.questImport, key = "quest:" + pkg;
-          if (installing.has(key)) return;
+          if (!quest.serial || !quest.apps.some(a => a.package === pkg) || installing.has(key)) return;
+          const target = installTarget(), serial = quest.serial;
+          const current = () => target.current() && serial === quest.serial;
           b.disabled = true; b.textContent = "Queued";
           const bar = $("questProgress");
           runJob(`Import ${pkg} from Quest`, key,
-            () => api("/api/quest", { action: "import", package: pkg, serial: quest.serial, data: $("questData").checked, allowDowngrade: $("questOlder").checked }),
+            () => target.send("/api/quest", { action: "import", package: pkg, serial, data: $("questData").checked, allowDowngrade: $("questOlder").checked }),
             j => {
-              if (j.queued || j.done) return;
+              if (!current() || j.queued || j.done) return;
               b.textContent = "Importing…"; bar.hidden = false; bar.dataset.owner = key;
               if (j.stage) $("questState").textContent = `${pkg}: ${j.stage}`; bar.value = j.percent ?? 0;
             })
             .then(r => {
               if (bar.dataset.owner === key) bar.hidden = true;
-              if (r && r.app) { b.textContent = "Imported"; $("questState").textContent = r.message || `Imported ${pkg}`; loadAndroid(); }
-              else {
-                b.disabled = false; b.textContent = "Import";
-                if (r !== null) $("questState").textContent = `${pkg} wasn't imported; the reason is in the message log below.`;
+              if (r?.app) {
+                if (current()) $("questState").textContent = r.message || `Imported ${pkg}`;
+                if (target.gen === shared.devGen) refreshAfterInstall();
+                else renderQuestApps();
+              } else {
+                if (current() && r !== null) $("questState").textContent = `${pkg} wasn't imported; the reason is in the message log below.`;
+                renderQuestApps();
               }
             });
         });
@@ -2206,44 +2291,53 @@
       if ($("metaRefresh")) $("metaRefresh").onclick = () => loadMeta(true);
       if ($("metaApps")) {
         $("metaApps").addEventListener("click", async e => {
-          const b = e.target.closest("[data-meta-install],[data-meta-test]");
-          if (!b) return;
-          const bar = $("metaProgress");
-          if (b.dataset.metaTest) {
-            const pkg = b.dataset.metaTest, app = metaLib.apps.find(a => a.package === pkg);
-            const device = win.connDevice, gen = shared.devGen, inventory = androidApps;
-            const sameTarget = () => device === win.connDevice && gen === shared.devGen && metaLib.connected && metaLib.apps.includes(app);
-            const ready = () => sameTarget() && inventory === androidApps && inventory.some(a => a.package === pkg) && b.isConnected !== false;
-            if (!app || !ready() || installing.has("meta:" + app.id)) return;
+          const b = e.target.closest("[data-meta-install],[data-meta-test],[data-check-android]");
+          if (!readyForInstall(b)) return;
+          const target = installTarget(), bar = $("metaProgress"), pkg = b.dataset.metaTest;
+          const app = metaLib.apps.find(a => pkg ? a.package === pkg : a.id === b.dataset.metaInstall);
+          if (!app || !metaLib.connected || installing.has("meta:" + app.id)) return;
+          const current = () => target.current() && metaLib.connected && metaLib.apps.includes(app);
+          const ready = () => current() && target.ready() && b.isConnected !== false;
+          if (pkg) {
+            if (!androidApps.some(a => a.package === pkg)) return;
             if (!confirmFn(`Test ${app.title} on ${win.connName || "this Frame"}?\n\nThis restarts the app and records whether it stays open for about 30 seconds.`) || !ready()) return;
             b.disabled = true;
             const r = await runJob(`Test ${pkg}`, "meta:" + app.id, () => {
               if (!ready()) throw new Error("Check the installed app on the current headset first.");
-              return api("/api/meta", { action: "test", package: pkg }, device);
+              return target.send("/api/meta", { action: "test", package: pkg });
             });
-            if (sameTarget() && r?.message) metaLib.results.set(pkg, r.message);
+            if (current() && r?.message) metaLib.results.set(pkg, r.message);
             renderMetaApps(); loadReports();
             return;
           }
-          const app = metaLib.apps.find(a => a.id === b.dataset.metaInstall), test = !!b.dataset.test;
-          if (!app || installing.has("meta:" + app.id)) return;
+          if (!app.package || app.problem || app.incompatible) return;
+          const test = !!b.dataset.test;
           if (test && !confirmFn(`Install and test ${app.title}?\n\nFrame Control starts it in the headset (twice if it has game data to add), `
             + "watches it for about 30 seconds and records whether it ran.")) return;
+          if (!ready()) return;
           b.disabled = true;
           const r = await runJob(`${test ? "Install and test" : "Install"} ${app.title} from Meta`, "meta:" + app.id,
-            () => api("/api/meta", { action: "install", app: app.id, test, allowDowngrade: $("metaOlder").checked }),
+            () => target.send("/api/meta", { action: "install", app: app.id, test, allowDowngrade: $("metaOlder").checked }),
             j => {
+              if (!current()) return;
               renderMetaApps(); if (j.queued || j.done) return;
               bar.hidden = false; bar.dataset.owner = "meta:" + app.id;
               if (j.stage) $("metaState").textContent = `${app.title}: ${j.stage}`; bar.value = j.percent ?? 0;
             });
           if (bar.dataset.owner === "meta:" + app.id) bar.hidden = true;
+          if (!current()) {
+            if (r && target.gen === shared.devGen) refreshAfterInstall();
+            else renderMetaApps();
+            return;
+          }
           if (r && r.message) { $("metaState").textContent = r.message; metaLib.results.set(app.package, r.test ? r.test.message : r.message); }
           else if (r !== null) $("metaState").textContent = `${app.title} wasn't installed; the reason is in the message log below.`;
           if (r == null) {
             try { metaLib.apps = (await api("/api/meta?library=1")).apps || []; } catch {}
           }
-          loadAndroid(); renderMetaApps(); if (test) loadReports();
+          if (r) refreshAfterInstall();
+          else { loadAndroid(); renderMetaApps(); }
+          if (test) loadReports();
         });
       }
     }
@@ -2264,7 +2358,7 @@
       FIRST_DAY_STORAGE_KEY, FIRST_DAY_ITEMS, STORE_CATS, RUNS, META_VERDICT,
       gm, sourceState, libState, androidPending, importedPending, existingScan, quest, metaLib,
       get androidApps() { return androidApps; },
-      set androidApps(v) { androidApps = Array.isArray(v) ? v : []; },
+      set androidApps(v) { androidLoaded = Array.isArray(v); androidApps = androidLoaded ? v : []; },
       get importedApps() { return importedApps; },
       set importedApps(v) { importedApps = Array.isArray(v) ? v : []; },
       get installedPackage() { return installedPackage; },

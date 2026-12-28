@@ -1872,13 +1872,15 @@ let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
 const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|telemetry|contact|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
 async function api(path, body, device, statusId) {
-  if (globalThis.frameStart?.waiting && !HEADSET_FREE.test(path)) await frameStart.ready;
+  // A Quest scan reads this computer's USB device. An import at the same URL writes to a Frame.
+  const headsetFree = HEADSET_FREE.test(path) || (path === "/api/quest" && body === undefined);
+  if (globalThis.frameStart?.waiting && !headsetFree) await frameStart.ready;
   if (device === undefined) device = window.connDevice;
   // These two list reads use POST. Never replay an action such as Play or Show.
   const list = (path === "/api/panels" || path === "/api/media") && body?.action === "list";
   const gen = devGen, unnamed = (body === undefined || list) && !device && globalThis.frameStart?.wentOn;
   const checkGeneration = status => {
-    if (gen !== devGen && !HEADSET_FREE.test(path)) {
+    if (gen !== devGen && !headsetFree) {
       const err = new Error("Switched headsets");
       err.offline = err.stale = true;  // leave the panel for the new headset's answer
       err.status = status;
@@ -1902,7 +1904,7 @@ async function api(path, body, device, statusId) {
   checkGeneration(r.status);
   // A read without a name, because the page went on without one: its answer may be another headset's, so ask again now.
   // What starts something isn't asked twice.
-  if (unnamed && window.connDevice && !HEADSET_FREE.test(path) && !/[?&](re)?start=1/.test(path)) return api(path, list ? JSON.parse(opts.body) : undefined);
+  if (unnamed && window.connDevice && !headsetFree && !/[?&](re)?start=1/.test(path)) return api(path, list ? JSON.parse(opts.body) : undefined);
   if (!r.ok) {
     const err = new Error(data.error || `HTTP ${r.status}`);
     err.status = r.status;
@@ -2258,6 +2260,7 @@ function homeAudioReady() {
     Number.isFinite(stateReceivedAt) && age >= 0 && age <= 90000 &&
     Number.isFinite(v?.level) && v.level >= 0 && typeof v.muted === "boolean";
 }
+let homeAudioRead = null;
 function renderHomeAudio() {
   const ready = homeAudioReady();
   $("vol").disabled = $("muteBtn").disabled = !ready;
@@ -2265,7 +2268,11 @@ function renderHomeAudio() {
     clearTimeout(volTimer); volTimer = null;
     setVolume(0, true);
     $("volNum").textContent = "—";
-  } else if (!volTimer) setVolume(Math.round(state.volume.level * 100), state.volume.muted);
+  } else if (homeAudioRead !== stateRead) {
+    // Jobs and app lists redraw Home too. Only a new reading can replace the slider.
+    homeAudioRead = stateRead;
+    if (!volTimer) setVolume(Math.round(state.volume.level * 100), state.volume.muted);
+  }
 }
 $("vol").oninput = () => {
   if (!homeAudioReady()) return renderHomeAudio();

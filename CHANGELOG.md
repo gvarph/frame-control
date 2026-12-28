@@ -109,7 +109,13 @@
   Volume and mute wait for a fresh audio reading. If the headset name
   arrives late, Control Center keeps your unapplied volume and Android
   display keeps the density you typed. If the instance changed, choose
-  which one to use before applying the density.
+  which one to use before applying the density. Loading your apps no longer
+  moves the Home volume slider back after you adjust it.
+
+- **Apps** checks what's installed when a headset is identified or switched.
+  Featured apps, Meta and Quest wait for that check before offering an
+  install or import. If the check fails, choose **Check installed apps**
+  to try again without starting a download.
 
 - **Live view and screenshots** only show the headset the page is on. If another
   window had just switched headsets, a picture could come from the other one. Now
