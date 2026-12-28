@@ -216,7 +216,7 @@
       }
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
-        retireQuickPicks();
+        retireStatusRead();
         desktopBattery.invalidate();
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
@@ -257,10 +257,11 @@
       schedule();
     }
 
-    function retireQuickPicks() {
+    function retireStatusRead() {
       // A job can redraw the last sample or start after the buttons themselves have gone.
       if (shared.stateRead?.valid) shared.stateRead.connected = false;
       if ($("fpQuick")) $("fpQuick").innerHTML = "";
+      hooks.renderUsage?.(null);
     }
 
     function dropStatus(keepDraft = false) {
@@ -272,7 +273,7 @@
       hooks.dropMod?.();
       win.frameCustomArtwork?.close();
       shared.state = null;
-      retireQuickPicks();
+      retireStatusRead();
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
@@ -390,7 +391,7 @@
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
-          retireQuickPicks();
+          retireStatusRead();
           if (!e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
@@ -1158,7 +1159,7 @@
       // Retire only status work on a reconnect. Other reads and drafts still belong to this headset.
       const disconnected = prev?.phase === "connected" && prev.status_id && s.phase !== "connected";
       if (disconnected || (prev && reconnected)) {
-        retireQuickPicks();
+        retireStatusRead();
         statusGeneration++;
         if (refreshing) finishRefresh();
       }

@@ -116,9 +116,9 @@ def memory():
             info[k] = int(parts[0]) * 1024
         except ValueError:
             continue
-    if "MemTotal" not in info:
+    if "MemTotal" not in info or "MemAvailable" not in info:
         return None
-    return {"total": info["MemTotal"], "available": info.get("MemAvailable", 0)}
+    return {"total": info["MemTotal"], "available": info["MemAvailable"]}
 
 
 def max_temp():

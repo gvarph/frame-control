@@ -3449,19 +3449,20 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/panels":
                 self.send_json(panels(fixed_to_headset(self.headers.get("X-Frame-Device"))[1]))
             elif path in ("/api/touch", "/api/input"):
-                agent = _touch  # both controls use gamescope; KDE Connect starts only for Unicode
+                meant = self.headers.get("X-Frame-Device")
                 if parse_qs(url.query).get("start") == ["1"]:
                     # Validate and reserve before start() captures its immutable
                     # route and schedules a worker. Status-only polls stay free.
-                    meant = self.headers.get("X-Frame-Device")
                     if LINK and not meant:
                         raise Failure("Control start needs the intended X-Frame-Device headset", 400)
                     with working(meant):
-                        result = start_pad() if path == "/api/input" else agent.send([])
+                        result = start_pad() if path == "/api/input" else _touch.send([])
                 else:
-                    result = dict(agent.status)
-                    if path == "/api/input":
-                        result = pad_status(result)
+                    # The gamescope helper and the queued text must describe the same headset.
+                    with reading(meant):
+                        result = dict(_touch.status)
+                        if path == "/api/input":
+                            result = pad_status(result)
                 self.send_json(result)
             elif path == "/api/job/transfers":
                 self.send_json(server_ssh.active_transfers())

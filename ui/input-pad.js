@@ -183,7 +183,11 @@
         const r = await api(n ? "/api/touch" : "/api/touch?start=1");
         if (!current()) return;
         ctrl.state = r.state; ctrl.message = r.message || "";
-      } catch (e) { if (!current()) return; ctrl.state = "error"; ctrl.message = e.message; }
+      } catch (e) {
+        if (!current()) return;
+        if (e.status === 409) { ctrlReset(); toast(e.message, true); return; }
+        ctrl.state = "error"; ctrl.message = e.message;
+      }
       if (!ctrl.on) return;
       ctrlShow();
       if (ctrl.state !== "ready" && ctrl.state !== "error" && n < 30) return setTimer(() => ctrlPoll(n + 1, current), 500);
@@ -445,13 +449,21 @@
     // ---- Keyboard and trackpad ----
     const pad = { state: "off", queue: [], sending: false, poll: null, captured: false, keys: new Set(), queued: 0, held: false, noLock: false };
     const touches = new Map();
-    let gesture = null;
+    let gesture = null, padAttempt = 0;
+
+    // Starting and polling can overlap. An error or a new start retires the
+    // older replies even before the page hears that the headset changed.
+    function padGuard() {
+      const current = inputGuard(), attempt = padAttempt;
+      return () => current() && attempt === padAttempt;
+    }
 
     function padShow(status) {
       const waiting = !inputReady();
       if (waiting) status = { state: "off" };
-      if ($("padType")) $("padType").disabled = waiting;
       pad.state = status.state || "off";
+      if (pad.state === "error") padAttempt++;
+      if ($("padType")) $("padType").disabled = waiting || pad.state === "error";
       pad.queued = status.queued || 0;
       const ready = pad.state === "ready";
       const busy = !ready && pad.state !== "off" && pad.state !== "error";
@@ -475,8 +487,8 @@
       }
       clearTimer(pad.poll);
       if (ready && pad.queue.length) padFlush();
-      if (busy || status.queued) {
-        const current = inputGuard();
+      if (busy || (status.queued && pad.state !== "error")) {
+        const current = padGuard();
         pad.poll = setTimer(async () => {
           if (!current()) return;
           const nextStatus = await api("/api/input").catch(e => ({ state: "error", message: e.message }));
@@ -487,7 +499,8 @@
 
     async function padStart() {
       if (!inputReady()) return padShow({ state: "off" });
-      const current = inputGuard();
+      padAttempt++;
+      const current = padGuard();
       padShow({ state: "starting" });
       const status = await api("/api/input?start=1").then(s => {
         if (current()) clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
@@ -514,6 +527,7 @@
     }
 
     function padReset() {
+      padAttempt++;
       padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;
       pad.queue = []; pad.sending = false; pad.held = false; pad.captured = false;
@@ -536,7 +550,7 @@
         const status = await api("/api/input", { events });
         if (!current()) return;
         if (!status.sent) padKeep(events);
-        if (status.state !== "ready" || status.queued) padShow(status);
+        if (pad.state !== "error" && (status.state !== "ready" || status.queued)) padShow(status);
       } catch (e) {
         if (!current()) return;
         padKeep(events);
@@ -627,10 +641,10 @@
     async function initFromPreferences() {
       if (win.frameStart?.waiting) await win.frameStart.ready;
       if (!inputReady()) return padShow({ state: "off" });
-      const current = inputGuard();
+      const current = padGuard();
       await clientPreferences.ready;
       if (!current()) return;
-      const status = await api("/api/input").catch(() => ({ state: "off" }));
+      const status = await api("/api/input").catch(e => ({ state: "error", message: e.message }));
       if (!current()) return;
       if (status.state === "off" && clientPreferences.get("padUsed") === "1") padStart();
       else padShow(status);
@@ -773,10 +787,10 @@
       if (padType?.addEventListener) {
         padType.addEventListener("compositionstart", () => { padComposition = inputGuard(); });
         padType.addEventListener("beforeinput", e => {
-          if (!inputReady()) return e.preventDefault();
+          if (padType.disabled || !inputReady()) return e.preventDefault();
           if (e.inputType === "insertCompositionText") return;
           e.preventDefault();
-          if (pad.state === "off" || pad.state === "error") padStart();
+          if (pad.state === "off") padStart();
           const text = e.data ?? e.dataTransfer?.getData("text/plain") ?? "";
           if (/^insert(Text|ReplacementText|FromPaste|FromDrop)$/.test(e.inputType) && text) padText(text);
           else if (e.inputType === "deleteContentBackward") padSend({ specialKey: 1 });
@@ -793,13 +807,13 @@
           padType.value = " "; padCaret();
         });
         padType.addEventListener("keydown", e => {
-          if (e.isComposing) return;
+          if (padType.disabled || e.isComposing) return;
           if (e.getModifierState?.("AltGraph")) return;
           if (e.ctrlKey || e.altKey || e.metaKey) {
             const event = padKey(e);
             if (event) {
               e.preventDefault(); e.stopPropagation();
-              if (pad.state === "off" || pad.state === "error") padStart();
+              if (pad.state === "off") padStart();
               padSend(event);
             }
             return;

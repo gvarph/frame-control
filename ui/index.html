@@ -1782,7 +1782,8 @@ function dur(s) { const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m
 function scroller() { return getComputedStyle($("scroll")).overflowY === "visible" ? document.scrollingElement : $("scroll"); }
 function scrollToY(y) { scroller().scrollTo({ top: y, behavior: "instant" }); }
 function meter(el, pct, warnAt, badAt) {
-  el.style.width = Math.max(0, Math.min(100, pct)) + "%";
+  el.style.transition = pct == null ? "none" : "";
+  el.style.width = Math.max(0, Math.min(100, pct ?? 0)) + "%";
   el.className = pct >= badAt ? "bad" : pct >= warnAt ? "warn" : "";
 }
 
@@ -2048,10 +2049,7 @@ function render(s) {
   $("devPopTitle").textContent = $("devPopTitle").title = window.connName || "Headset";
   $("devName").textContent = `${s.hostname} · ${s.ip ?? "no IP"}`;
   $("updated").textContent = new Date(s.time * 1000).toLocaleTimeString();
-  const h = s.disk.home;
-  if (h) { $("sDisk").textContent = gb(h.free); meter($("mDisk"), 100 * (1 - h.free / h.total), 80, 92); }
-  const m = s.memory;
-  if (m) { const used = m.total - m.available; $("sMem").textContent = `${gb(used)} / ${gb(m.total)}`; meter($("mMem"), 100 * used / m.total, 75, 90); }
+  renderUsage(s === state && stateRead.valid && stateRead.connected ? s : null);
   $("sTemp").textContent = s.temp == null ? "—" : `${s.temp.toFixed(0)}°C`;
   $("dTemp").textContent = s.temp == null ? "" : s.temp > 75 ? "Running hot" : s.temp > 60 ? "Warm" : "Normal";
   $("sWifi").textContent = s.wifi ? `${s.wifi.signal ?? "?"}%` : "—";
@@ -2108,6 +2106,19 @@ function render(s) {
     .map(([n, id]) => installing.has(id) ? `<button class="small" disabled>Installing ${esc(n)}…</button>`
                                          : `<button class="small" data-quick="${esc(id)}" data-quick-read="${stateRead.request}">+ ${esc(n)}</button>`).join("");
   if (typeof renderFirstDay === "function") renderFirstDay(s);
+}
+
+function renderUsage(sample) {
+  const disk = sample?.disk?.home, mem = sample?.memory;
+  const usable = (total, available) => Number.isFinite(total) && total > 0 &&
+    Number.isFinite(available) && available >= 0 && available <= total;
+  const hasDisk = usable(disk?.total, disk?.free);
+  $("sDisk").textContent = hasDisk ? gb(disk.free) : "—";
+  meter($("mDisk"), hasDisk ? 100 * (1 - disk.free / disk.total) : null, 80, 92);
+
+  const used = usable(mem?.total, mem?.available) ? mem.total - mem.available : null;
+  $("sMem").textContent = used == null ? "—" : `${gb(used)} / ${gb(mem.total)}`;
+  meter($("mMem"), used == null ? null : 100 * used / mem.total, 75, 90);
 }
 
 // ---- controls ----
@@ -4803,7 +4814,7 @@ connUI = FrameConnectionUI.mount({
     getAndroidApps: () => storeUI?.androidApps || [],
     parkReport,
     getGm: () => storeUI?.gm || null,
-    getDisp: () => disp, renderDisplay, renderHomeAudio,
+    getDisp: () => disp, renderDisplay, renderHomeAudio, renderUsage,
     getWi: () => wi,
     getLive: () => !!captureUI?.live,
     toggleLive: on => captureUI?.toggleLive(on),

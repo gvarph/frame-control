@@ -89,13 +89,15 @@
 
 - **Status, running games, your Steam games, clips and other lists** never show another
   headset's answer, even if another window has just switched. Tested with
-  simulated headsets.
+  simulated headsets. Headset details now clear each storage or memory
+  reading and its meter when the reading is unavailable.
 
 - The **keyboard and trackpad** no longer start by themselves next time if turning
   them on was refused, for example because another window had just switched headsets.
   On a computer, wait for the headset name before typing. Switching headsets
   stops capture and clears queued input, even when two headsets share
-  the same SSH alias.
+  the same SSH alias. If the keyboard status check fails, choose
+  **Try again** before typing.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list

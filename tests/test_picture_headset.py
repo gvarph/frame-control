@@ -356,6 +356,66 @@ class PicturesAcrossASwitch(HeadsetPair):
             link.watch_config()
         self.assertTrue(link.deferred)
 
+    def test_input_status_and_queue_are_only_for_the_displayed_headset(self):
+        self.assertEqual(self.switch(self.b)[0], 200)
+        status = {"state": "ready", "focus": 7}
+        with mock.patch.object(server, "_touch", status=status) as touch, \
+                mock.patch.object(server, "_kde_queue", [{"key": "x"}]), mock.patch.object(server, "_kde_error", None):
+            for path in ("/api/input", "/api/touch"):
+                with self.subTest(path=path):
+                    code, body, _ = self.get(path, self.a)
+                    self.assertEqual(code, 409)
+                    self.assertTrue({"focus", "queued", "state"}.isdisjoint(json.loads(body)))
+                    expected = dict(status, queued=1) if path == "/api/input" else status
+                    self.assertEqual(json.loads(self.get(path, self.b)[1]), expected)
+                    self.assertEqual(json.loads(self.get(path)[1]), expected)
+            touch.send.assert_not_called()
+            touch.start.assert_not_called()
+
+    def test_input_status_rechecks_after_the_snapshot_without_reserving_work(self):
+        # Hold each part of a read while another window switches away and back.
+        for path in ("/api/input", "/api/touch"):
+            with self.subTest(path=path), contextlib.ExitStack() as patches:
+                held, release = threading.Event(), threading.Event()
+                response = []
+
+                def slow(*args):
+                    held.set()
+                    if not release.wait(5):
+                        raise TimeoutError("switch blocked by an input poll")
+                    return {"state": "ready", "focus": 7, "queued": 1}
+
+                touch = patches.enter_context(mock.patch.object(server, "_touch", status={"state": "ready"}))
+                if path == "/api/input":
+                    patches.enter_context(mock.patch.object(server, "pad_status", slow))
+                else:
+                    type(touch).status = mock.PropertyMock(side_effect=slow)
+                poll = threading.Thread(target=lambda: response.append(self.get(path, self.a)))
+                poll.start()
+                try:
+                    self.assertTrue(held.wait(3))
+                    self.assertEqual(self.switch(self.b)[0], 200)
+                    self.assertEqual(self.switch(self.a)[0], 200)
+                finally:
+                    release.set()
+                    poll.join(5)
+                self.assertFalse(poll.is_alive())
+                self.assertEqual(response[0][0], 409)
+                touch.send.assert_not_called()
+
+    def test_input_status_follows_the_published_alias_during_an_install(self):
+        old, saved = self.defer_alias()
+        for path in ("/api/input", "/api/touch"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path, old)[0], 200)
+                self.assertEqual(self.get(path, saved)[0], 409)
+                self.assertEqual(self.get(path + "?start=1", old)[0], 409)
+        self.install.close()
+        self.link.watch_config()
+        for path in ("/api/input", "/api/touch"):
+            self.assertEqual(self.get(path, old)[0], 409)
+            self.assertEqual(self.get(path, saved)[0], 200)
+
     def check_input_handoff(self, control):
         self.link.control = control
         old = self.hold_alias()

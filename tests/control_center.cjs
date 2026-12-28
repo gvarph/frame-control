@@ -90,7 +90,7 @@ function sharedPage({productionApi=false} = {}) {
     api: (...a) => context.api(...a),
     render: s => context.render(s),
     renderPerformance: s => context.renderPerformance(s),
-    hooks: {renderHomeAudio: () => context.renderHomeAudio?.()},
+    hooks: {renderHomeAudio: () => context.renderHomeAudio?.(), renderUsage: s => context.renderUsage?.(s)},
     shared,
     startPolling: false,
   });
@@ -131,6 +131,7 @@ function sharedPage({productionApi=false} = {}) {
   context.act = (_, run) => run();
   vm.runInContext(pageSource.slice(pageSource.indexOf('function renderPerformance('),pageSource.indexOf('$("hudStart").onclick')) +
                   pageSource.slice(pageSource.indexOf('function setVolume('),pageSource.indexOf('$("clipSend").onclick')),context);
+  vm.runInContext(pageSource.slice(pageSource.indexOf('function gb('),pageSource.indexOf('function log(')),context);
   const renderStart=pageSource.indexOf('function render(s) {'),renderEnd=pageSource.indexOf('// ---- controls ----',renderStart);
   vm.runInContext(pageSource.slice(renderStart,renderEnd),context);
   const hostStart=pageSource.lastIndexOf('api("/api/host").then(h =>'),hostEnd=pageSource.indexOf('</script>',hostStart);
@@ -1123,4 +1124,54 @@ test('unknown Linux inventory withholds both quick install surfaces until a succ
   assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
   assert.match($('firstDayList').innerHTML,/Installed ✓/);
   assert.deepEqual(f.writes.filter(w=>w.path==='/api/flatpak').map(w=>w.body.id),['org.example.Manual']);
+});
+
+for (const late of [true,false]) test(`headset details clear disk and memory independently on ${late ? 'late identification' : 'switch'}`, async t => {
+  const f = sharedPage(), c = f.context, $ = f.element, ui = f.mount();
+  t.after(() => {ui.destroy(); f.connUI.destroy();});
+  const gib = 2 ** 30;
+  const disk = {home:{free:3*gib,total:64*gib}}, memory = {available:gib,total:8*gib};
+  const read = async fields => {
+    const pending = f.refresh();
+    f.requests.at(-1).resolve({...sample(),disk,memory,...fields});
+    await pending;
+  };
+  const check = (row,text,width,level='') => {
+    assert.equal($('s'+row).textContent,text);
+    assert.equal($('m'+row).style.width,width);
+    assert.equal($('m'+row).className,level);
+  };
+  const missing = row => check(row,'—','0%');
+  if (late) {
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+    f.connUI.link.device = null;
+  }
+  await read({disk:{home:{free:32*gib,total:64*gib}},memory:{available:5*gib,total:8*gib}});
+  check('Disk','34.4 GB','50%');
+  check('Mem','3.2 GB / 8.6 GB','37.5%');
+  const retired = f.refresh(), old = f.requests.at(-1);
+  f.switchHeadset();
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:null}});
+  old.resolve(sample()); await retired;
+  missing('Disk'); check('Mem','7.5 GB / 8.6 GB','87.5%','warn');
+  assert.equal($('metric-storage').textContent,'Unavailable');
+  await read({memory:null});
+  check('Disk','3.2 GB','95.3125%','bad'); missing('Mem');
+  assert.equal($('metric-memory').textContent,'Unavailable');
+  await read({disk:null,memory:null});
+  assert.equal(f.connUI.shared.online,true);
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:{total:0,free:0}},memory:{total:8*gib}});
+  missing('Disk'); missing('Mem');
+  await read({disk:{home:{free:0,total:gib}},memory:{available:0,total:gib}});
+  check('Disk','0 MB','100%','bad'); check('Mem','1.1 GB / 1.1 GB','100%','bad');
+  const failed = f.refresh();
+  f.requests.at(-1).reject(Error('offline')); await failed;
+  missing('Disk'); missing('Mem');
+  void f.installFlatpak(); // a cached redraw is not a successful read
+  missing('Disk'); missing('Mem');
+  await read({});
+  check('Disk','3.2 GB','95.3125%','bad'); check('Mem','7.5 GB / 8.6 GB','87.5%','warn');
 });

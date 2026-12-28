@@ -1298,7 +1298,7 @@ test('a pending install stays unique across a route change and only a fresh list
   assert.equal(starts,1);
 });
 
-function typingPage(p) {
+function typingPage(p,padUsed=null) {
   const events = {}, polls = [], posts = [], timers = [], saved = [], captures = [];
   const listen = (id,name,fn) => {events[id + name] = fn;};
   const element = id => ({value:'',classList:{toggle(){},remove(){}},
@@ -1310,7 +1310,7 @@ function typingPage(p) {
   win.frameApp = {captureKeys:on=>captures.push(on)};
   const input = InputPad.mount({document:doc,window:win,$:id=>p.els[id],api:(...args)=>p.c.api(...args),
     shared:p.c.connUI.shared, setTimeout:fn=>timers.push(fn),clearTimeout(){},requestAnimationFrame(){},
-    clientPreferences:{ready:Promise.resolve(),get:()=>null,set:key=>saved.push(key)}});
+    clientPreferences:{ready:Promise.resolve(),get:()=>padUsed,set:key=>saved.push(key)}});
   p.hooks.padReset = input.padReset;
   p.hooks.ctrlReset = input.ctrlReset;
   const fetch = p.c.fetch;
@@ -1319,7 +1319,7 @@ function typingPage(p) {
     const target = opts.headers['X-Frame-Device'] || '';
     return new Promise(resolve => (opts.body ? posts : polls).push({
       target, count:opts.body ? JSON.parse(opts.body).events.length : 0,
-      reply:body=>resolve(Response.json(body)),
+      reply:(body,status=200)=>resolve(Response.json(body,{status})),
     }));
   };
   const type = () => events.padTypebeforeinput({preventDefault(){},inputType:'insertText',data:'x'});
@@ -1447,4 +1447,72 @@ test('capture and completed text composition work on the named headset only', as
   f.events.padTypecompositionstart();
   f.events.padTypecompositionend({data:'x'});
   assert.deepEqual(f.posts.map(post=>[post.target,post.count]),[['B',1]]);
+});
+
+for (const status of [409,503]) test(`failed keyboard poll ${status} disables typing until an explicit retry or a switch`, async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  const start=f.input.padStart();
+  f.polls.shift().reply({state:'starting'}); await start;
+  const poll=f.timers.at(-1)();
+  f.polls.shift().reply({error:'Check the selected headset.'},status);
+  await poll;
+  assert.equal(f.input.pad.state,'error');
+  assert.notEqual(p.els.padState.textContent,'On');
+  assert.equal(p.els.padType.disabled,true);
+  assert.equal(p.els.padOn.hidden,false);
+  f.type();
+  assert.equal(f.polls.length,0);
+  assert.equal(f.posts.length,0);
+  if (status===409) p.on('B');
+  const retry=p.els.padOn.onclick();
+  const request=f.polls.shift();
+  assert.equal(request.target,status===409?'B':'A');
+  request.reply({state:'ready'}); await retry;
+  assert.equal(p.els.padType.disabled,false);
+  assert.equal(f.posts.length,0);
+  f.type();
+  assert.equal(f.posts[0].target,request.target);
+});
+
+test('a failed saved-keyboard status check cannot start the helper automatically', async () => {
+  const p=latePage(), f=typingPage(p,'1');
+  p.on('A');
+  const init=f.input.initFromPreferences();
+  await tick();
+  f.polls.shift().reply({error:'Check the selected headset.'},409);
+  await init;
+  assert.equal(f.polls.length,0);
+  assert.equal(p.els.padType.disabled,true);
+  assert.equal(f.posts.length,0);
+});
+
+test('a rejected touch status ends capture without replaying the start', async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'starting'}); await tick();
+  const poll=f.timers.shift()();
+  f.polls.shift().reply({error:'Check the selected headset.'},409);
+  await poll;
+  assert.equal(f.input.ctrl.on,false);
+  assert.equal(f.captures.at(-1),false);
+  assert.equal(f.polls.length,0);
+  assert.equal(f.posts.length,0);
+});
+
+test('a delayed keyboard start cannot override a rejected poll or flush the waiting keys', async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  const starting=f.input.padStart(), reply=f.polls.shift();
+  f.type();
+  const checking=f.timers.shift()();
+  f.polls.shift().reply({error:'Check the selected headset.'},409);
+  await checking;
+  reply.reply({state:'ready'}); await starting;
+  assert.equal(f.posts.length,0);
+  assert.equal(p.els.padType.disabled,true);
+  p.on('B');
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,0);
 });
