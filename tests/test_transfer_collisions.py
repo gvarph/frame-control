@@ -199,6 +199,47 @@ class TransferCollisions(unittest.TestCase):
             self.skipTest('rsync lacks progress2')
         self.check_in_place_edit(True, restore_time=True, move=True)
 
+    def test_windows_lost_reply_retries_only_the_temporary_stream(self):
+        source = self.sources[0]
+        source.write_bytes(b'A' * (2 * server._PUSH_STREAM_CHUNK))
+        other = self.downloads / '.frame-transfer-other.part'
+        other.write_bytes(b'other job')
+        launch = server.subprocess.Popen
+        for code, message in [(255, 'close - IO is still pending on closed socket. read:1, write:0, io:0000'),
+                              (1, 'client_loop: send disconnect: Connection reset')]:
+            for drop in ('first stream', 'both streams', 'save'):
+                self.original.write_bytes(b'previous')
+                existing = list(self.downloads.iterdir())
+                streams, saves = [], []
+
+                def lose_reply(argv, **kwargs):
+                    command = argv[-1]
+                    if 'cat > "$part"' in command:
+                        streams.append(command)
+                        lose = drop == 'both streams' or (drop == 'first stream' and len(streams) == 1)
+                    elif 'python3 -c' in command:
+                        saves.append(command)
+                        lose = drop == 'save'
+                    else:
+                        lose = False
+                    if lose:  # Finish the real command, then lose its acknowledgement.
+                        argv = [*argv[:-1], f"( {command} ) || exit $?; echo '{message}' >&2; exit {code}"]
+                    return launch(argv, **kwargs)
+
+                link = SimpleNamespace(gen=7, lost=lambda *args: None)
+                with self.subTest(code=code, drop=drop), patch.object(server, 'LINK', link), \
+                        patch.object(server.frame_host, 'WINDOWS', True), \
+                        patch.object(server.subprocess, 'Popen', side_effect=lose_reply):
+                    job = server.transfer_local({'action': 'copy-local', 'path': str(source), 'replace': True})['job']
+                    result = _wait_job(job)
+                    self.assertEqual(len(streams), 1 if drop == 'save' else 2)
+                    self.assertEqual(len(saves), 0 if drop == 'both streams' else 1)
+                    self.assertEqual(bool(result['error']), drop != 'first stream', result)
+                    expected = b'previous' if drop == 'both streams' else source.read_bytes()
+                    self.assertEqual(self.original.read_bytes(), expected)
+                    self.assertEqual(other.read_bytes(), b'other job')
+                    self.assertCountEqual(self.downloads.iterdir(), existing)
+
     def test_edit_during_reconnect_before_save_discards_the_part(self):
         source = self.sources[0]
         source.write_bytes(b'previous')

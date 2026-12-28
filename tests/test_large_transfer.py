@@ -837,6 +837,56 @@ class LargeTransfer(unittest.TestCase):
         self.assertLess(events.index("ensure_master"), cleanup_idx)
         self.assertLess(cleanup_idx, events.index("popen:1"))
 
+    def test_windows_stream_rechecks_selection_and_headset_after_disconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sample.bin"
+            for change in ("headset", "link", "alias", "file", "cancel", "during retry"):
+                source.write_bytes(b"original")
+                link = mock.Mock(gen=3)
+                cancel = server._CancelHandle(threading.Event(), threading.Lock())
+
+                def reconnect():
+                    if change == "headset":
+                        link.gen += 1
+                    elif change == "link":
+                        server.LINK = mock.Mock(gen=3)
+                    elif change == "alias":
+                        server.FRAME = "sample-b"
+                    elif change == "file":
+                        source.write_bytes(b"modified")
+                        os.utime(source, (100, 100))
+                    elif change == "cancel":
+                        cancel.trigger()
+
+                def launch(argv, **kw):
+                    if change == "during retry" and send.call_count == 2:
+                        link.gen += 1
+                        return FakeStreamProc(argv)
+                    return FakeStreamProc(argv, returncode=1, stderr=kw["stderr"],
+                                          stderr_text="client_loop: send disconnect: Connection reset")
+
+                with self.subTest(change), mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", True), \
+                        mock.patch.object(server, "ensure_master", side_effect=reconnect), \
+                        mock.patch.object(server, "ssh") as ssh, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send:
+                    server_ssh = server.server_ssh
+                    selected = server_ssh._selection(server_ssh._source_stat(source))
+                    download = server_ssh.Download(source, selected=selected)
+                    if change == "cancel":
+                        with self.assertRaises(server.JobCancelled):
+                            server.push_file(download, cancel=cancel)
+                    else:
+                        expected = "file changed" if change == "file" else "headset changed"
+                        with self.assertRaisesRegex(server.Failure, expected):
+                            server.push_file(download, cancel=cancel)
+                    self.assertEqual(send.call_count, 2 if change == "during retry" else 1)
+                    if change in ("file", "cancel", "during retry"):
+                        ssh.assert_called_once()
+                        self.assertTrue(ssh.call_args.args[0].startswith("rm -f -- "))
+                    else:
+                        ssh.assert_not_called()
+
     def test_windows_copy_does_not_retry_a_remote_file_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "file.bin"

@@ -1053,11 +1053,12 @@ def _kill_proc(proc):
                 pass
 
 
-def _cleanup_remote_part(remote_part_q):
+def _cleanup_remote_part(remote_part_q, *, route=None):
     try:
-        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15)
+        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15, route=route)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _progress_emitter(report, name, total_bytes):
@@ -1110,7 +1111,7 @@ for number in itertools.count():
 '''
 
 
-def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source=None):
+def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source=None, *, route=None):
     remote_final = f"{dest_dir}/{name}" if dest_dir else name
     remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
     policy = "replace" if replace else "keep"
@@ -1131,9 +1132,9 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
             f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60,
-            before_send=before_save)
+            route=route, before_send=before_save)
     except BaseException:
-        _get("_cleanup_remote_part")(remote_part_q)
+        _get("_cleanup_remote_part")(remote_part_q, route=route)
         raise
     actual = output.removesuffix("\n")
     if not actual or "/" in actual or "\n" in actual:
@@ -1249,12 +1250,21 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
     th = _get("threading")
     tunnels = _get("_live_tunnels")
     dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
-    for attempt in range(2):
-        if cancel:
-            cancel.check()
+    with _get("_route_lock"):
         alias = _get("FRAME")
         link = _get("LINK")
         route_gen = link.gen if link else None
+
+    def stream_route():
+        # A reconnect may pick another address for the same headset.
+        with _get("_route_lock"):
+            if _get("FRAME") != alias or _get("LINK") is not link or (link and link.gen != route_gen):
+                raise Failure("The headset changed. Choose the file again.", 409)
+            return [*_get("SSH"), alias]
+
+    for attempt in range(2):
+        if cancel:
+            cancel.check()
         nonce = secrets.token_hex(6)
         remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
         remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
@@ -1270,7 +1280,11 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"trap - EXIT"
         )
-        argv = [*_get("SSH"), alias, remote_cmd]
+        argv = [*stream_route(), remote_cmd]
+
+        def cleanup():
+            _get("_cleanup_remote_part")(remote_part_q, route=stream_route() if attempt else None)
+
         deadline = tm.monotonic() + timeout
         src, source = _open_source(path, selected)
         errors = _get("tempfile").TemporaryFile()
@@ -1297,11 +1311,11 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             while True:
                 if cancel and cancel.is_set():
                     _get("_kill_proc")(proc)
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise JobCancelled()
                 if timed_out.is_set() or tm.monotonic() > deadline:
                     _get("_kill_proc")(proc)
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise Failure(f"Copying {name} timed out")
                 chunk = src.read(chunk_size)
                 if not chunk:
@@ -1315,11 +1329,11 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 emit(sent, pct)
             if cancel and cancel.is_set():
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise JobCancelled()
             if timed_out.is_set() or tm.monotonic() > deadline:
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise Failure(f"Copying {name} timed out")
             try:
                 proc.stdin.close()
@@ -1330,14 +1344,14 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                     _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise JobCancelled()
                 remaining = deadline - tm.monotonic()
                 if timed_out.is_set() or remaining <= 0:
                     _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise Failure(f"Copying {name} timed out")
                 try:
                     proc.wait(timeout=min(0.25, remaining))
@@ -1346,25 +1360,35 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             errors.seek(0)
             stderr_text = errors.read().decode("utf-8", errors="replace")
             if proc.returncode == 0:
-                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source)
+                if attempt:
+                    _get("ensure_master")()  # check the target after waiting, then pin the save to it
+                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source,
+                                     route=stream_route() if attempt else None)
             if cancel and cancel.is_set():
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise JobCancelled()
             if timed_out.is_set():
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise Failure(f"Copying {name} timed out")
             result = sub.CompletedProcess(argv, proc.returncode, "", stderr_text)
-            # Desktop selections retry only confirmed connection failures in transfer_local.
-            if selected is None and attempt == 0 and _get("_retryable_windows_ssh")(result):
-                if link:
-                    link.lost(_get("strip_ansi")(stderr_text or "The connection dropped"), route_gen)
-                    _get("ensure_master")()
-                if _get("FRAME") == alias:
-                    _get("_cleanup_remote_part")(remote_part_q)
-                    continue
             failure = _get("openssh_failure")("ssh", result)
-            if not getattr(failure, "frame_link_failed", False) and not _get("_retryable_windows_ssh")(result):
-                _get("_cleanup_remote_part")(remote_part_q)
+            if _get("_retryable_windows_ssh")(result):
+                # The receiver may have finished and disarmed its cleanup trap.
+                # Only the temporary stream can restart, never the final save.
+                error = _get("strip_ansi")(stderr_text)
+                if link:
+                    link.lost(error, route_gen)
+                    _get("ensure_master")()
+                cleaned = _get("_cleanup_remote_part")(remote_part_q, route=stream_route())
+                # Don't hide a remote error behind a disconnect warning.
+                other = [line for line in error.splitlines() if line.strip() and not _WINDOWS_SSH_DROPPED.match(line)]
+                if other:
+                    raise Failure("\n".join(other))
+                # A desktop selection needs the connector to confirm the target.
+                if attempt == 0 and cleaned and (link or selected is None):
+                    continue
+            elif not getattr(failure, "frame_link_failed", False):
+                cleanup()
             raise failure
         finally:
             if deadline_timer is not None:
