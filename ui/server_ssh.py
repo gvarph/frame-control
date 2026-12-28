@@ -5,6 +5,7 @@ monkeypatches on `server.<attr>` continue to apply seamlessly, while also
 supporting direct standalone imports.
 """
 import contextlib
+import hashlib
 import math
 import os
 import queue
@@ -21,6 +22,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 from urllib.parse import parse_qs
 
 # Ensure sibling modules under ui/ are importable even under `python3 -I`.
@@ -348,6 +350,10 @@ class Failure(Exception):
         self.extra = extra
 
 
+class _CopyGuidance(Failure):
+    """Expected copy outcome for the local job display. It may name the saved headset."""
+
+
 # What ssh prints when it never reached the Frame, and what to tell the user
 # instead. Only ssh's own wording is matched, so a command that ran on the Frame
 # and failed keeps its real error.
@@ -441,6 +447,11 @@ class _CancelHandle:
         if self._event.is_set():
             raise JobCancelled()
 
+    def wait(self, seconds):
+        """Sleeps, unless the job is cancelled."""
+        self._event.wait(seconds)
+        self.check()
+
     def begin_publication(self):
         with self._lock:
             self.check()
@@ -518,6 +529,8 @@ def _run_job(job, label, work, progress, cancel=None):
     except (Failure, _get("frame_android").FrameError) as e:
         if cancel is not None and cancel.is_set():
             fields = {"cancelled": True, "cancelling": False, "message": f"Cancelled {label}", "error": None}
+        elif isinstance(e, _CopyGuidance):
+            fields = {"error": str(e)}
         else:
             fields = {"error": _get("unreachable")(str(e)) or str(e)}
             _get("frame_telemetry").diagnostic(f"job {label.split()[0]}", e)
@@ -534,7 +547,7 @@ def _run_job(job, label, work, progress, cancel=None):
             jobs[job].update(fields, done=True, cancelling=False, time=_get("time").time())
 
 
-def start_job(label, work, progress=False, *, cancellable=False, request_id=None, request=None):
+def start_job(label, work, progress=False, *, cancellable=False, request_id=None, request=None, transfer=False):
     """Run work() in the background. It returns a dict with a "message"."""
     jobs_lock = _get("_jobs_lock")
     jobs = _get("_jobs")
@@ -547,7 +560,7 @@ def start_job(label, work, progress=False, *, cancellable=False, request_id=None
                 if existing.get('_request') != request:
                     raise Failure('This plugin request ID was already used for a different change', 409)
                 return {"message": f"{label}…", "job": request_id}
-        extra = {}
+        extra = {"_transfer": True} if transfer else {}
         if request_id is not None:
             extra['_request'] = request
         if cancellable:
@@ -697,6 +710,13 @@ def queue_action(body):
     raise Failure("that install isn't waiting in the queue (it may have started or finished)", 409)
 
 
+def active_transfers():
+    """A reloaded desktop page can follow and cancel copies without starting them again."""
+    with _get("_jobs_lock"):
+        return {"jobs": [{"job": key, "label": job["label"], "cancellable": job["cancellable"]}
+                         for key, job in _get("_jobs").items() if job.get("_transfer") and not job["done"]]}
+
+
 def job_status(query):
     with _get("_jobs_lock"):
         job = _get("_jobs").get((parse_qs(query).get("id") or [""])[0])
@@ -727,6 +747,7 @@ def openssh_failure(tool, result, text=True):
                 else f"{tool} exited {result.returncode}")
     failure = Failure(strip(stderr or stdout).strip() or fallback)
     failure.stdout = stdout
+    failure.had_output = bool(stdout)
     if fh.ssh_link_failed(result.returncode, strip(stderr), stdout):
         fh.link_failure(failure)
     return failure
@@ -734,6 +755,13 @@ def openssh_failure(tool, result, text=True):
 
 _WINDOWS_SSH_DROPPED = re.compile(r"^(?:client_loop: send disconnect:|"
                                   r"close - IO is still pending on closed socket\.)", re.M)
+
+# Only in combination with a Windows drop. A companion line alone never
+# authorizes a retry, and authentication or remote errors must still surface.
+_WINDOWS_DROP_COMPANION = re.compile(
+    r"Connection to \S+ closed by remote host\.|Connection (?:closed|reset) by \S+ port \d+|"
+    r"ssh_dispatch_run_fatal: Connection to \S+ port \d+: Connection aborted|"
+    r"Received disconnect from \S+ port \d+:11: Disconnected by application|Disconnected from \S+ port \d+")
 
 
 def _retryable_windows_ssh(result):
@@ -841,8 +869,12 @@ def strip_ansi(s):
 def terminal(argv):
     """Open a terminal window running argv (for anything needing a password)."""
     fh = _get("frame_host")
+    if argv[0] in ("ssh", "sftp") and not fh.which(argv[0]):
+        raise Failure(f"Can't find {argv[0]}. Install the OpenSSH client and try again.", 400)
     try:
         return fh.open_terminal(argv)
+    except fh.MissingTool as e:
+        raise Failure(str(e), 400)
     except fh.HostError as e:
         raise Failure(str(e), 500)
 
@@ -1035,11 +1067,13 @@ def _kill_proc(proc):
                 pass
 
 
-def _cleanup_remote_part(remote_part_q):
+def _cleanup_remote_part(remote_part_q, *, route=None, source=None):
     try:
-        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15)
+        verify = {"before_send": source.target.check} if source and source.target else {}
+        _get("ssh")(f"rm -f -- {remote_part_q}", timeout=15, route=route, **verify)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _progress_emitter(report, name, total_bytes):
@@ -1092,21 +1126,30 @@ for number in itertools.count():
 '''
 
 
-def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit):
+def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source=None, *, route=None):
     remote_final = f"{dest_dir}/{name}" if dest_dir else name
     remote_final_q = f'"$HOME"/{shlex.quote(remote_final)}'
     policy = "replace" if replace else "keep"
+
+    def before_save():
+        if source:
+            source.check()
+        if cancel:
+            cancel.begin_publication()
+
     try:
         if cancel:
             cancel.check()
+        if source:
+            source.check()  # after reading, then again after ssh waits for a connection
         output = _get("ssh")(
             f"test -f {remote_part_q} && ! test -L {remote_part_q} "
             f"&& test \"$(wc -c < {remote_part_q})\" -eq {total_bytes} "
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"python3 -c {shlex.quote(_PUBLISH_COPY)} {remote_part_q} {remote_final_q} {policy}", timeout=60,
-            before_send=cancel.begin_publication if cancel else None)
+            route=route, before_send=before_save)
     except BaseException:
-        _get("_cleanup_remote_part")(remote_part_q)
+        _get("_cleanup_remote_part")(remote_part_q, route=route, source=source)
         raise
     actual = output.removesuffix("\n")
     if not actual or "/" in actual or "\n" in actual:
@@ -1115,7 +1158,11 @@ def _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, e
     return f"Sent to ~/Downloads/{actual}" if dest_dir == "Downloads" else f"Sent {actual} to ~/{dest_dir}/"
 
 
-def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
+def _copy_timeout(name, source):
+    return Failure("Copying the selected file timed out" if source else f"Copying {name} timed out")
+
+
+def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *, source=None):
     sub = _get("subprocess")
     tm = _get("time")
     tunnels = _get("_live_tunnels")
@@ -1123,13 +1170,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     # Pure ASCII temp name avoids both NAME_MAX overflow on long filenames and
     # rsync --secluded-args vs remote-shell quoting differences.
     remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
-    dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
     remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
-    if cancel:
-        cancel.check()
-    _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30)
-    if cancel:
-        cancel.check()
     argv = ["rsync", "-aL", "--inplace", "--no-human-readable", "--info=progress2",
             "-e", shlex.join(_get("SSH")), str(path), f"{_get('FRAME')}:{remote_part}"]
     deadline = tm.monotonic() + timeout
@@ -1137,22 +1178,24 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     proc = None
     stop_hook = None
     try:
-        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors)
+        inherit = {"pass_fds": (source.fd,)} if source else {}
+        proc = sub.Popen(argv, stdin=sub.DEVNULL, stdout=sub.PIPE, stderr=errors, **inherit)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
         emit(0, 0, force=True)
         chunks = _pipe_reader(proc.stdout)
+        had_output = False
         buf = ""
         while True:
             if cancel and cancel.is_set():
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
+                _get("_cleanup_remote_part")(remote_part_q, source=source)
                 raise JobCancelled()
             if tm.monotonic() > deadline:
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
-                raise Failure(f"Copying {name} timed out")
+                _get("_cleanup_remote_part")(remote_part_q, source=source)
+                raise _copy_timeout(name, source)
             try:
                 chunk = chunks.get(timeout=0.25)
             except queue.Empty:
@@ -1161,6 +1204,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
                 continue
             if not chunk:
                 break
+            had_output = True
             buf += chunk.decode("utf-8", errors="replace")
             parts = re.split(r"[\r\n]+", buf)
             buf = parts.pop()
@@ -1179,13 +1223,13 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
         while proc.poll() is None:
             if cancel and cancel.is_set():
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
+                _get("_cleanup_remote_part")(remote_part_q, source=source)
                 raise JobCancelled()
             remaining = deadline - tm.monotonic()
             if remaining <= 0:
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
-                raise Failure(f"Copying {name} timed out")
+                _get("_cleanup_remote_part")(remote_part_q, source=source)
+                raise _copy_timeout(name, source)
             try:
                 proc.wait(timeout=min(0.25, remaining))
             except sub.TimeoutExpired:
@@ -1193,11 +1237,13 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
         errors.seek(0)
         stderr_text = errors.read().decode("utf-8", errors="replace")
         if cancel and cancel.is_set():
-            _get("_cleanup_remote_part")(remote_part_q)
+            _get("_cleanup_remote_part")(remote_part_q, source=source)
             raise JobCancelled()
         if proc.returncode != 0:
-            _get("_cleanup_remote_part")(remote_part_q)
-            raise _get("openssh_failure")("rsync", sub.CompletedProcess(argv, proc.returncode, "", stderr_text))
+            _get("_cleanup_remote_part")(remote_part_q, source=source)
+            failure = _get("openssh_failure")("rsync", sub.CompletedProcess(argv, proc.returncode, "", stderr_text))
+            failure.had_output = had_output  # progress was streamed, not collected in stdout
+            raise failure
     finally:
         if stop_hook is not None and cancel is not None:
             cancel.clear_hook(stop_hook)
@@ -1214,21 +1260,31 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
             errors.close()
         except OSError:
             pass
-    return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
+    return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source)
 
 
-def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace):
+def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace, *,
+                          selected=None, target=None):
     sub = _get("subprocess")
     tm = _get("time")
     th = _get("threading")
     tunnels = _get("_live_tunnels")
     dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
-    for attempt in range(2):
-        if cancel:
-            cancel.check()
+    with _get("_route_lock"):
         alias = _get("FRAME")
         link = _get("LINK")
         route_gen = link.gen if link else None
+
+    def stream_route():
+        # A reconnect may pick another address for the same headset.
+        with _get("_route_lock"):
+            if _get("FRAME") != alias or _get("LINK") is not link or (link and link.gen != route_gen):
+                raise _CopyGuidance("The headset changed. Choose the file again.", 409)
+            return [*_get("SSH"), alias]
+
+    for attempt in range(2):
+        if cancel:
+            cancel.check()
         nonce = secrets.token_hex(6)
         remote_part = f"{dest_dir}/.frame-transfer-{nonce}.part" if dest_dir else f".frame-transfer-{nonce}.part"
         remote_part_q = f'"$HOME"/{shlex.quote(remote_part)}'
@@ -1244,12 +1300,13 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             f"|| {{ echo \"Incomplete copy: size mismatch\" >&2; exit 1; }}; "
             f"trap - EXIT"
         )
-        argv = [*_get("SSH"), alias, remote_cmd]
+        argv = [*stream_route(), remote_cmd]
+
+        def cleanup():
+            _get("_cleanup_remote_part")(remote_part_q, route=stream_route() if attempt else None, source=source)
+
         deadline = tm.monotonic() + timeout
-        try:
-            src = open(path, "rb")
-        except OSError:
-            raise Failure(f"{name} is no longer available on this computer", 400) from None
+        src, source = _open_source(path, selected, target)
         errors = _get("tempfile").TemporaryFile()
         proc = None
         stop_hook = None
@@ -1274,13 +1331,18 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             while True:
                 if cancel and cancel.is_set():
                     _get("_kill_proc")(proc)
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise JobCancelled()
                 if timed_out.is_set() or tm.monotonic() > deadline:
                     _get("_kill_proc")(proc)
-                    _get("_cleanup_remote_part")(remote_part_q)
-                    raise Failure(f"Copying {name} timed out")
-                chunk = src.read(chunk_size)
+                    cleanup()
+                    raise _copy_timeout(name, source)
+                try:
+                    chunk = src.read(chunk_size)
+                except OSError as error:
+                    if source is None:
+                        raise
+                    raise _source_failure(error) from None
                 if not chunk:
                     break
                 try:
@@ -1292,12 +1354,12 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 emit(sent, pct)
             if cancel and cancel.is_set():
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise JobCancelled()
             if timed_out.is_set() or tm.monotonic() > deadline:
                 _get("_kill_proc")(proc)
-                _get("_cleanup_remote_part")(remote_part_q)
-                raise Failure(f"Copying {name} timed out")
+                cleanup()
+                raise _copy_timeout(name, source)
             try:
                 proc.stdin.close()
             except (BrokenPipeError, OSError):
@@ -1307,15 +1369,15 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                     _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _get("_cleanup_remote_part")(remote_part_q)
+                    cleanup()
                     raise JobCancelled()
                 remaining = deadline - tm.monotonic()
                 if timed_out.is_set() or remaining <= 0:
                     _get("_kill_proc")(proc)
                     if proc.returncode == 0:
                         break
-                    _get("_cleanup_remote_part")(remote_part_q)
-                    raise Failure(f"Copying {name} timed out")
+                    cleanup()
+                    raise _copy_timeout(name, source)
                 try:
                     proc.wait(timeout=min(0.25, remaining))
                 except sub.TimeoutExpired:
@@ -1323,24 +1385,46 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
             errors.seek(0)
             stderr_text = errors.read().decode("utf-8", errors="replace")
             if proc.returncode == 0:
-                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit)
+                if attempt:
+                    _get("ensure_master")()  # check the target after waiting, then pin the save to it
+                return _publish_copy(remote_part_q, dest_dir, name, total_bytes, replace, cancel, emit, source,
+                                     route=stream_route() if attempt else None)
             if cancel and cancel.is_set():
-                _get("_cleanup_remote_part")(remote_part_q)
+                cleanup()
                 raise JobCancelled()
             if timed_out.is_set():
-                _get("_cleanup_remote_part")(remote_part_q)
-                raise Failure(f"Copying {name} timed out")
+                cleanup()
+                raise _copy_timeout(name, source)
             result = sub.CompletedProcess(argv, proc.returncode, "", stderr_text)
-            if attempt == 0 and _get("_retryable_windows_ssh")(result):
-                if link:
-                    link.lost(_get("strip_ansi")(stderr_text or "The connection dropped"), route_gen)
-                    _get("ensure_master")()
-                if _get("FRAME") == alias:
-                    _get("_cleanup_remote_part")(remote_part_q)
-                    continue
             failure = _get("openssh_failure")("ssh", result)
-            if not getattr(failure, "frame_link_failed", False) and not _get("_retryable_windows_ssh")(result):
-                _get("_cleanup_remote_part")(remote_part_q)
+            if _get("_retryable_windows_ssh")(result):
+                # The receiver may have finished and disarmed its cleanup trap.
+                # Only the temporary stream can restart, never the final save.
+                error = _get("strip_ansi")(stderr_text)
+                if link:
+                    link.lost(error, route_gen)
+                    _get("ensure_master")()
+                if target:
+                    target.check()
+                cleaned = _get("_cleanup_remote_part")(remote_part_q, route=stream_route())
+                # Don't hide a remote error behind a disconnect warning.
+                other = [line for line in error.splitlines() if line.strip()
+                         and not _WINDOWS_SSH_DROPPED.match(line) and not _WINDOWS_DROP_COMPANION.fullmatch(line)]
+                if other:
+                    # Preserve SSH's session limit for refusals, without making
+                    # a failed session eligible for another connection attempt.
+                    detail = Failure("\n".join(other))
+                    if all(_get("frame_host").ssh_link_failed(proc.returncode, line) for line in other):
+                        raise detail from failure
+                    raise detail
+                # A desktop selection needs the connector to confirm the target.
+                if attempt == 0 and cleaned and (link or selected is None):
+                    continue
+                # Windows can exit 1 for a disconnect. With no remote error,
+                # count it once per session like the other SSH failures.
+                _get("frame_host").link_failure(failure)
+            elif not getattr(failure, "frame_link_failed", False):
+                cleanup()
             raise failure
         finally:
             if deadline_timer is not None:
@@ -1366,71 +1450,327 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
                 pass
 
 
+_VERIFY_COPY = "Check the headset's SSH key on the Devices tab, then choose the file again."
+
+
+@dataclass(frozen=True)
+class _CopyTarget:
+    device_id: str
+    pins: tuple
+
+    def check(self, *, first_contact=False):
+        if (not self.pins and not first_contact) or self != _copy_target(_get("LINK")):
+            raise _CopyGuidance(_VERIFY_COPY, 409)
+
+    def tag(self):
+        # Bind queued files to the selection without returning key details to the page.
+        return "|" + hashlib.sha256(repr((self.device_id, self.pins)).encode()).hexdigest()
+
+
+def _copy_target(link):
+    routed = getattr(link, "routed_device", None)
+    if routed and not routed.get("transient") and routed.get("id"):
+        return _CopyTarget(routed["id"], tuple(frame_devices.pinned_keys(routed["id"])))
+    return None  # user-managed SSH aliases use their own host key policy
+
+
 @dataclass(frozen=True)
 class Download:
     source: Path
     replace: bool = False
+    selected: Optional[str] = None
+    target: Optional[_CopyTarget] = None
+
+
+def _source_failure(error):
+    # The job already names the file locally. Neither the path nor the OS
+    # exception text (which may include it) belongs in a diagnostic.
+    if isinstance(error, (FileNotFoundError, NotADirectoryError, IsADirectoryError)):
+        return _CopyGuidance("The file is no longer available. Choose it again.", 400)
+    reason = os.strerror(error.errno) if error.errno else "I/O error"
+    return Failure(f"Could not read the selected file ({reason}).", 400)
+
+
+def _source_stat(path):
+    info = path.stat()
+    # On Windows Python 3.12, stat(path) reports creation time as ctime
+    # while fstat can report change time. Use handle times throughout.
+    if hasattr(info, "st_file_attributes") and hasattr(info, "st_birthtime_ns") and stat.S_ISREG(info.st_mode):
+        with path.open("rb") as src:
+            opened = os.fstat(src.fileno())
+        if not os.path.samestat(info, opened):
+            raise _CopyGuidance("The file changed. Choose it again.", 409)
+        return opened
+    return info
+
+
+def _selection(info):
+    # Keep file IDs and nanosecond times exact across the JSON round trip.
+    key = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+    return f"{key}:{info.st_birthtime_ns}" if hasattr(info, "st_birthtime_ns") else key
+
+
+@dataclass(frozen=True)
+class _CopySource:
+    path: Path
+    fd: int
+    original: os.stat_result
+    target: Optional[_CopyTarget]
+
+    def check(self):
+        if self.target:
+            self.target.check()
+        # A move can change ctime, but it can also hide a write that restored
+        # mtime. Require both the open file and the chosen name to still match.
+        try:
+            selected = _selection(self.original)
+            if _selection(os.fstat(self.fd)) == selected and _selection(_source_stat(self.path)) == selected:
+                return
+        except OSError as error:
+            raise _source_failure(error) from None
+        raise _CopyGuidance("The file changed while copying. Choose it again.", 409)
+
+
+def _open_source(path, selected, target):
+    try:
+        src = open(path, "rb")
+    except OSError as error:
+        if selected is not None:
+            raise _source_failure(error) from None
+        raise Failure(f"{path.name} is no longer available on this computer", 400) from None
+    try:
+        if selected is None:
+            return src, None
+        info = os.fstat(src.fileno())
+        if _selection(info) != selected:
+            raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
+        # A manual first contact may establish a key. It cannot authorize a retry.
+        if target:
+            target.check(first_contact=True)
+        return src, _CopySource(path, src.fileno(), info, target if target and target.pins else None)
+    except BaseException as error:
+        src.close()
+        if isinstance(error, OSError):
+            raise _source_failure(error) from None
+        raise
 
 
 def push_file(path, dest="Downloads/", *, report=None, cancel=None):
     """Keep both user downloads unless explicitly replacing. Internal destinations own their paths."""
     dest_dir = dest.rstrip("/")
     if isinstance(path, Download):
+        selected, target = path.selected, path.target
         path, replace = path.source, path.replace
     else:
+        selected = target = None
         path, replace = Path(path), dest_dir != "Downloads"
     name = path.name
     if cancel:
         cancel.check()
     try:
         total_bytes = path.stat().st_size
-    except OSError:
+    except OSError as error:
+        if selected is not None:
+            raise _source_failure(error) from None
         raise Failure(f"{name} is no longer available on this computer", 400) from None
     timeout = _get("_push_timeout")(total_bytes)
     emit = _progress_emitter(report, name, total_bytes)
     # Not on Windows: a Windows rsync (cwRsync, MSYS2) wouldn't take our POSIX -e quoting.
     rsync_exe = None if _get("frame_host").WINDOWS else _get("shutil").which("rsync")
+    verify = {"before_send": target.check} if target and target.pins else {}
     use_rsync = (bool(rsync_exe)
                  and _get("_rsync_supports_progress2")(rsync_exe)
-                 and _get("ssh")("command -v rsync >/dev/null && echo yes || true").strip() == "yes")
-    send = _get("_push_file_rsync" if use_rsync else "_push_file_ssh_stream")
-    return send(path, name, dest_dir, total_bytes, timeout, emit, cancel, replace)
+                 and _get("ssh")("command -v rsync >/dev/null && echo yes || true", **verify).strip() == "yes")
+    args = (name, dest_dir, total_bytes, timeout, emit, cancel, replace)
+    if use_rsync:
+        # Finish remote setup before checking the local file for changes.
+        dest_dir_q = f'"$HOME"/{shlex.quote(dest_dir)}' if dest_dir else '"$HOME"'
+        if cancel:
+            cancel.check()
+        _get("ssh")(f"mkdir -p -- {dest_dir_q}", timeout=30, **verify)
+        if cancel:
+            cancel.check()
+        if selected is None:
+            return _get("_push_file_rsync")(path, *args)
+        # rsync -L follows the inherited descriptor, never a later occupant of
+        # the selected path. Where /dev/fd can't do that, stream over SSH.
+        src, source = _open_source(path, selected, target)
+        with src:
+            pinned = Path(f"/dev/fd/{source.fd}")
+            try:
+                available = os.path.samestat(pinned.stat(), source.original)
+            except OSError:
+                available = False
+            if available:
+                return _get("_push_file_rsync")(pinned, *args, source=source)
+    return _get("_push_file_ssh_stream")(path, *args, selected=selected, target=target)
 
 
-def _validate_local_file(body):
-    """Validate a desktop-selected local file path before starting a direct SSH copy."""
+def _local_file_info(body, *, allow_title=False):
+    """Validate the desktop selection. Only title inspection accepts hidden game files."""
     if _get("os").environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
     raw = body.get("path")
     if not isinstance(raw, str) or "\x00" in raw:
         raise Failure("Choose a file on this computer", 400)
     path = Path(raw)
-    if not path.is_absolute() or not path.name or path.name.startswith("."):
+    title = allow_title and path.name.lower().endswith((".zip", ".exe"))
+    if not path.is_absolute() or not path.name or (path.name.startswith(".") and not title):
         raise Failure("Choose a regular file with a visible name", 400)
     if any(ord(c) < 32 or ord(c) == 127 for c in path.name):
         raise Failure("Choose a file whose name has no control characters", 400)
     try:
-        info = path.stat()
+        info = _source_stat(path)
     except OSError:
         raise Failure("That file is no longer available on this computer", 400) from None
     if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
         raise Failure("Choose a nonempty regular file", 400)
-    return path
+    if "selection" in body:
+        token = body["selection"]
+        if not isinstance(token, str) or token.partition("|")[0] != _selection(info):
+            raise Failure("The file changed while waiting. Choose it again.", 409)
+    return path, info
+
+
+def _validate_local_file(body, *, allow_title=False):
+    return _local_file_info(body, allow_title=allow_title)[0]
+
+
+def _prepare_download(file, target_tag):
+    if file is None:  # handled by another importer in the same drop
+        return None
+    if not isinstance(file, dict) or not isinstance(file.get("modified"), int):
+        raise Failure("Choose the files again.", 400)
+    _, info = _local_file_info(file, allow_title=True)
+    # The desktop File API gives modification times rounded to milliseconds.
+    if info.st_size != file.get("size") or abs(info.st_mtime_ns // 1_000_000 - file["modified"]) > 1:
+        raise Failure("The file changed. Choose it again.", 409)
+    return _selection(info) + target_tag
+
+
+# Only failures before a remote command could start. Friendly messages also
+# cover authentication failures and dropped sessions, which must not replay.
+_COPY_CONNECT_FAILURE = re.compile(
+    r"^(?:ssh: connect to host \S+ port [0-9]+: (?:Operation timed out|Connection timed out|Host is down|"
+    r"No route to host|Network is unreachable|Connection refused|Unknown error)|"
+    r"banner exchange: Connection to UNKNOWN port -1: Connection refused|"
+    r"Connection timed out during banner exchange|"
+    r"kex_exchange_identification: (?:read: Connection reset by peer|Connection closed by remote host))\r?$", re.M)
+
+
+def _configured_copy_route(link):
+    # Link pins the route throughout a job. Its retry timer disappears during
+    # probes and can also be set for the implicit alias on a fresh install.
+    device = link.routed_device if link else None
+    if not device or device.get("none"):
+        return False
+    if not device.get("transient"):
+        return bool(device.get("addresses"))
+    return bool((_get("FRAME_FROM_ENV") and link.override == device["alias"]) or device.get("proxied") or
+                device.get("frozen_host") not in (None, device["alias"]))
+
+
+def _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target):
+    """Follow the connector's schedule, waking early for a new connection."""
+    delay = frame_link.RETRY[min(attempt, len(frame_link.RETRY) - 1)]
+    if not link:
+        cancel.wait(delay)
+        return
+    previous = link.snapshot().get("status_id")
+    link.lost(str(error), generation)
+    checked = None
+    while True:
+        cancel.wait(1)
+        state = link.snapshot()
+        revision = state.get("devices_rev"), state.get("attempt")
+        check_target(refresh=revision != checked)
+        checked = revision
+        if state["phase"] == "connected" and state.get("status_id") != previous:
+            return
+        problem = state.get("error") or {}
+        if state["phase"] == "failed" and (problem.get("hostkey") or problem.get("auth") == "denied"):
+            raise _CopyGuidance(f"{problem['message']} Then choose the file again.", 409)
+        delay -= 1
+        # The connector already backs off while looking for a sleeping headset.
+        # Don't start another file stream during those probes. A bare SSH alias
+        # without scheduled retries still gets the timed attempt.
+        looking = (state["phase"] == "connecting" or
+                   (state.get("retry_at") and problem.get("stage") in ("network", "find")))
+        if delay <= 0 and not looking:
+            return
 
 
 def transfer_local(body):
     """Copy a desktop-selected file without a second, size-limited HTTP upload to /tmp."""
     if _get("os").environ.get("FRAME_CONTROL_APP") != "1":
         raise Failure("Direct file copy needs the Frame Control desktop app", 403)
+    if body.get("action") == "prepare":
+        files = body.get("files")
+        if not isinstance(files, list):
+            raise Failure("Choose files on this computer", 400)
+        # Keep the original indices, including placeholders for other importers.
+        target = _copy_target(_get("LINK"))
+        target_tag = target.tag() if target else ""
+        selections = []
+        for file in files:
+            try:
+                selections.append(_prepare_download(file, target_tag))
+            except Failure as error:
+                selections.append({"error": str(error)})
+        return {"selections": selections}
     if body.get("action") != "copy-local":
         raise Failure("Choose a file on this computer", 400)
     replace = body.get("replace", False)
     if not isinstance(replace, bool):
         raise Failure("Replace must be true or false", 400)
-    path = Download(_validate_local_file(body), replace)
+    source, original = _local_file_info(body)
+    selected = _selection(original)
+    link = _get("LINK")
+    generation = link.gen if link else None
+    alias = _get("FRAME")
+    target = _copy_target(link)
+    if "selection" in body and body["selection"] != selected + (target.tag() if target else ""):
+        raise Failure(_VERIFY_COPY, 409)
+    path = Download(source, replace, selected, target)
+
+    def check_target(*, refresh):
+        if link is not _get("LINK") or (link and generation != link.gen) or alias != _get("FRAME"):
+            raise _CopyGuidance("The headset changed. Choose the file again.", 409)
+        if refresh and target and not link.refresh_copy_addresses(generation, target.pins):
+            raise _CopyGuidance(_VERIFY_COPY, 409)
 
     def work(report, cancel):
-        _get("ensure_master")()
-        return {"message": _get("push_file")(path, report=report, cancel=cancel)}
+        attempt = 0
+        while True:
+            _get("ensure_master")()
+            cancel.check()
+            check_target(refresh=attempt > 0)
+            if attempt:
+                try:
+                    current = _source_stat(source)
+                except OSError as error:
+                    raise _source_failure(error) from None
+                if _selection(current) != selected:
+                    raise _CopyGuidance("The file changed while waiting. Choose it again.", 409)
+            try:
+                return {"message": _get("push_file")(path, report=report, cancel=cancel)}
+            except Failure as error:
+                # Only a failed connection, before the remote rename. After that point
+                # a missing reply could mean the file was already saved.
+                # Remote output also means the command ran, even if stderr looks like SSH.
+                if (cancel._publishing or getattr(error, "had_output", False)
+                        or not getattr(error, "frame_link_failed", False)):
+                    raise
+                if re.search(r"^ssh: Could not resolve hostname ", str(error), re.M):
+                    if not _configured_copy_route(link):
+                        raise _CopyGuidance(
+                            "Run Set Up Connection to add a headset, then choose the file again.", 400) from None
+                elif not _COPY_CONNECT_FAILURE.search(str(error)):
+                    raise
+                if target and not target.pins:
+                    raise _CopyGuidance(_VERIFY_COPY, 409) from None
+                report("The headset is out of reach. Copying will resume when it reconnects.")
+                _wait_for_copy_retry(link, generation, error, attempt, cancel, check_target)
+                attempt += 1
 
-    return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True)
+    return _get("start_job")(f"Copy {path.source.name} to ~/Downloads", work, progress=True, cancellable=True, transfer=True)

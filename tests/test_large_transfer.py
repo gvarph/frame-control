@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -94,6 +95,18 @@ class FakeStreamProc:
         self._finish()
 
 
+def _descriptor_paths(fd_stat=os.fstat):
+    """Model /dev/fd for fake rsync even where its entries have their own identity."""
+    original_stat = Path.stat
+
+    def stat(path, *args, **kwargs):
+        if path.parent == Path("/dev/fd") and path.name.isdecimal():
+            return fd_stat(int(path.name))
+        return original_stat(path, *args, **kwargs)
+
+    return mock.patch.object(Path, "stat", stat)
+
+
 class FakeRsyncProc:
     """Fake Popen for rsync --info=progress2 streaming tests."""
 
@@ -154,7 +167,625 @@ class FakeRsyncProc:
             self._gate.set()
 
 
+_IDENTIFICATION_CLOSED = ("kex_exchange_identification: Connection closed by remote host\r\n"
+                          "Connection closed by 192.0.2.1 port 22")
+_HANDSHAKE_ERRORS = (
+    _IDENTIFICATION_CLOSED,
+    "Connection timed out during banner exchange",
+    "kex_exchange_identification: read: Connection reset by peer",
+)
+_BANNER_REFUSED = "banner exchange: Connection to UNKNOWN port -1: Connection refused"
+_WINDOWS_CONNECT_ERRORS = (
+    *_HANDSHAKE_ERRORS,
+    "ssh: connect to host 192.0.2.1 port 22: Unknown error",
+    _BANNER_REFUSED,
+)
+
+
 class LargeTransfer(unittest.TestCase):
+    def test_copy_waits_through_connect_timeouts_then_sends_once(self):
+        self.check_copy_recovery("ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+                                 [0, 5, 15, 40, 70, 100, 101])
+
+    def test_windows_connection_errors_wait_quietly_and_resume_on_reconnect(self):
+        for reason in _WINDOWS_CONNECT_ERRORS:
+            with self.subTest(reason):
+                self.check_copy_recovery(reason, [0, 1])
+
+    def test_windows_reconnect_checks_handle_change_time_even_when_path_reports_creation(self):
+        for edit in (False, True):
+            with self.subTest(edit=edit), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                info = source.stat()
+                # CPython 3.12 on Windows can expose creation time as ctime by
+                # name but the actual change time by handle, even before a retry.
+                created = info.st_mtime_ns - 100
+                fields = dict(st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                              st_mode=info.st_mode, st_mtime_ns=info.st_mtime_ns,
+                              st_file_attributes=0, st_birthtime_ns=created)
+                named = SimpleNamespace(**fields, st_ctime_ns=created)
+                changed = info.st_mtime_ns
+                path_stat, fstat = Path.stat, os.fstat
+
+                def by_name(path, *args, **kwargs):
+                    return named if path == source else path_stat(path, *args, **kwargs)
+
+                def by_handle(fd):
+                    actual = fstat(fd)
+                    if os.path.samestat(actual, info):
+                        return SimpleNamespace(**fields, st_ctime_ns=changed)
+                    return actual
+
+                def reconnect(seconds):
+                    nonlocal changed
+                    if edit:
+                        source.write_bytes(b"changed")
+                        os.utime(source, ns=(info.st_atime_ns, info.st_mtime_ns))
+                        changed += 100
+
+                streams = []
+
+                def launch(argv, **kw):
+                    if not streams:
+                        proc = FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
+                                              stderr_text=_BANNER_REFUSED)
+                    else:
+                        proc = FakeStreamProc(argv)
+                    streams.append(proc)
+                    return proc
+
+                with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                        mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                        mock.patch.object(server, "ensure_master"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", True), \
+                        mock.patch.object(Path, "stat", by_name), mock.patch.object(os, "fstat", by_handle), \
+                        mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect) as wait, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send, \
+                        mock.patch.object(server, "ssh", return_value="sample.bin\n") as commands:
+                    file = {"path": str(source), "size": info.st_size, "modified": info.st_mtime_ns // 1_000_000}
+                    selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+                    request = {"action": "copy-local", "path": str(source), "selection": selection}
+                    result = _wait_job(server.transfer_local(request)["job"])
+                if edit:
+                    self.assertIn("changed", result["error"])
+                    send.assert_called_once()
+                    commands.assert_not_called()
+                else:
+                    self.assertIsNone(result["error"])
+                    self.assertEqual(send.call_count, 2)
+                    self.assertEqual(streams[1].received, b"payload")
+                    commands.assert_called_once()
+                wait.assert_called_once()
+
+    def assert_pinned_rsync(self, argv, kwargs, source):
+        self.assertEqual(argv[0], "rsync")
+        fd, = kwargs["pass_fds"]
+        self.assertEqual(Path(argv[-2]), Path(f"/dev/fd/{fd}"))
+        self.assertTrue(os.path.samestat(os.fstat(fd), source.stat()))
+
+    def test_desktop_copy_streams_selected_bytes_if_descriptor_path_identifies_another_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"selected")
+            other = Path(tmp) / "other.bin"
+            other.write_bytes(b"unrelated")
+            descriptor = mock.Mock(return_value=other.stat())
+            proc = FakeStreamProc([])
+            with _descriptor_paths(descriptor), mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.multiple(server, LINK=None, FRAME="sample-a", SSH=["ssh"]), \
+                    mock.patch.object(server.frame_host, "WINDOWS", False), \
+                    mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                    mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                    mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw:
+                                      "yes" if "command -v rsync" in cmd else "sample.bin\n") as commands, \
+                    mock.patch.object(server.subprocess, "Popen", return_value=proc) as send:
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+            self.assertIsNone(result["error"])
+            descriptor.assert_called_once()
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0][0], "ssh")
+            self.assertNotIn("pass_fds", send.call_args.kwargs)
+            self.assertEqual(proc.received, b"selected")
+            self.assertEqual(sum("before_send" in c.kwargs for c in commands.call_args_list), 1)
+
+    def test_rsync_identification_close_waits_quietly_then_saves_once(self):
+        self.check_copy_recovery(_IDENTIFICATION_CLOSED, [0, 1], rsync=True)
+
+    def check_copy_recovery(self, reason, expected_attempts, rsync=False):
+        waits, attempts = [], []
+        link = mock.Mock(gen=3)
+        link.routed_device = {"addresses": [{"host": "192.0.2.1"}]}
+        link.snapshot.return_value = {"phase": "failed"}
+
+        def wait(seconds):
+            waits.append(seconds)
+            if len(waits) == 16:
+                link.snapshot.return_value = {"phase": "failed", "retry_at": 123, "error": {"stage": "find"}}
+            if len(waits) in (40, expected_attempts[-1]):
+                link.snapshot.return_value = {"phase": "connected", "status_id": str(len(waits))}
+
+        def launch(argv, **kw):
+            attempts.append(len(waits))
+            if rsync:
+                self.assert_pinned_rsync(argv, kw, source)
+                failed = len(attempts) < len(expected_attempts)
+                trailer = "\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\n"
+                return FakeRsyncProc(argv, [], returncode=255 if failed else 0, stderr=kw["stderr"],
+                                     stderr_text=reason + trailer if failed else "")
+            if len(attempts) < len(expected_attempts):
+                return FakeStreamProc(argv, returncode=255, fail_on_write=True, stderr=kw["stderr"],
+                                      stderr_text=reason + "\r\n")
+            return FakeStreamProc(argv)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
+                mock.patch.object(server, "ssh", side_effect=lambda cmd, **kw:
+                                  "yes" if "command -v rsync" in cmd else "sample.bin\n") as commands, \
+                mock.patch.object(server._CancelHandle, "wait", side_effect=wait), \
+                mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
+            job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+            result = _wait_job(job)
+        self.assertIsNone(result["error"])
+        self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
+        self.assertEqual(attempts, expected_attempts)
+        self.assertEqual(sum("before_send" in c.kwargs for c in commands.call_args_list), 1)
+        diagnostic.assert_not_called()
+
+    def test_desktop_copy_does_not_replay_a_started_session(self):
+        for rsync in (False, True):
+            def launch(argv, **kw):
+                if rsync:
+                    self.assert_pinned_rsync(argv, kw, source)
+                    # Actual progress rules out a pre-command failure, regardless of stderr.
+                    return FakeRsyncProc(argv, [b"\r  4  50%\r"], returncode=255, stderr=kw["stderr"],
+                                         stderr_text=_IDENTIFICATION_CLOSED)
+                return FakeStreamProc(argv, returncode=255, stderr=kw["stderr"],
+                                      stderr_text="client_loop: send disconnect: Connection reset")
+
+            with self.subTest(rsync=rsync), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                    _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", not rsync), \
+                    mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                    mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                    mock.patch.object(server, "ssh", return_value="yes") as commands, \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=AssertionError("unexpected retry")), \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"original")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn("connection to the Frame dropped", _wait_job(job)["error"])
+                send.assert_called_once()
+                self.assertFalse(any("before_send" in c.kwargs for c in commands.call_args_list))
+                diagnostic.assert_called_once()
+
+    def test_handshake_failure_during_rsync_probe_waits_before_sending(self):
+        for reason in _HANDSHAKE_ERRORS:
+            failure = server.openssh_failure("ssh", subprocess.CompletedProcess([], 255, "", reason))
+            with self.subTest(reason), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                    mock.patch.object(server.frame_host, "WINDOWS", False), \
+                    mock.patch.object(server.shutil, "which", return_value="rsync"), \
+                    mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                    mock.patch.object(server, "ssh", side_effect=[failure, "", "sample.bin\n"]) as ssh, \
+                    mock.patch.object(server._CancelHandle, "wait") as wait, \
+                    mock.patch.object(server.subprocess, "Popen", side_effect=lambda argv, **kw: FakeStreamProc(argv)) as send, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIsNone(_wait_job(job)["error"])
+                wait.assert_called_once()
+                self.assertEqual(sum("command -v rsync" in c.args[0] for c in ssh.call_args_list), 2)
+                send.assert_called_once()
+                self.assertEqual(sum("size mismatch" in c.args[0] for c in ssh.call_args_list), 1)
+                diagnostic.assert_not_called()
+
+    def test_copy_can_be_cancelled_while_out_of_reach(self):
+        failure = server.frame_host.link_failure(server.Failure(
+            "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "LINK", None), \
+                mock.patch.object(server, "push_file", side_effect=failure) as push, \
+                mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
+            job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                state = server.job_status("id=" + job)
+                if state.get("stage") or state["done"]:
+                    break
+                time.sleep(0.01)
+            self.assertFalse(state["done"])
+            self.assertIn("out of reach", state["stage"])
+            recovered = server.server_ssh.active_transfers()["jobs"]
+            self.assertIn({"job": job, "label": state["label"], "cancellable": True}, recovered)
+            server.cancel_job({"job": job})
+            self.assertTrue(_wait_job(job)["cancelled"])
+            self.assertNotIn(job, [j["job"] for j in server.server_ssh.active_transfers()["jobs"]])
+            push.assert_called_once()
+            diagnostic.assert_not_called()
+
+    def test_changed_source_during_remote_probe_never_reaches_either_transport(self):
+        for remote, stage in (("", "probe"), ("yes", "probe"), ("yes", "mkdir")):
+            with self.subTest(rsync=remote, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.bin"
+                source.write_bytes(b"original")
+                other = source.with_name("other.bin")
+                other.write_bytes(b"replaced")
+                probes = []
+
+                def ssh(cmd, **kw):
+                    if "command -v rsync" in cmd:
+                        probes.append(cmd)
+                        if len(probes) == 1:
+                            raise server.frame_host.link_failure(server.Failure(
+                                "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                        if stage == "probe":
+                            other.replace(source)
+                        return remote
+                    if stage == "mkdir" and cmd.startswith("mkdir"):
+                        source.write_bytes(b"modified")
+                        os.utime(source, (100, 100))
+                    return "source.bin\n"
+
+                def launch(argv, **kw):
+                    if argv[0] == "rsync":
+                        return FakeRsyncProc(argv, [], stderr=kw["stderr"])
+                    return FakeStreamProc(argv)
+
+                with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                        mock.patch.multiple(server, LINK=None, FRAME="sample-a"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", False), \
+                        mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
+                        mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
+                        mock.patch.object(server._CancelHandle, "wait"), \
+                        mock.patch.object(server, "ssh", side_effect=ssh) as commands, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send:
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    result = _wait_job(job)
+                    self.assertEqual(len(probes), 2)
+                    send.assert_not_called()
+                    self.assertIn("changed", result["error"])
+                    self.assertFalse(any("size mismatch" in c.args[0] for c in commands.call_args_list))
+
+    def test_dot_prefixed_title_can_be_inspected_but_never_copied_to_downloads(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "LINK", None), mock.patch.object(server, "push_file") as send:
+            path = Path(tmp) / ".NET Demo.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("start.sh", "#!/bin/sh\necho demo\n")
+            info = path.stat()
+            file = {"path": str(path), "size": info.st_size, "modified": info.st_mtime_ns // 1_000_000}
+            selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+            self.assertIsInstance(selection, str)
+            inspect = {"action": "inspect", "path": str(path), "selection": selection}
+            staged = server.titles(inspect)
+            try:
+                self.assertEqual(staged["plan"]["source"], path.name)
+            finally:
+                server.titles({"action": "discard", "token": staged["token"]})
+            with self.assertRaisesRegex(server.Failure, "visible name"):
+                server.transfer_local(dict(inspect, action="copy-local"))
+            replacement = path.with_name("replacement.zip")
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+            with self.assertRaisesRegex(server.Failure, "changed"):
+                server.titles(inspect)
+            send.assert_not_called()
+
+    def test_mixed_drop_keeps_valid_selections_around_a_hidden_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "LINK", None), mock.patch.object(server, "ensure_master"), \
+                mock.patch.object(server, "push_file", return_value="Sent") as send:
+            paths = [Path(tmp) / name for name in ("video.bin", "._video.bin", "readme.txt")]
+            for path in paths:
+                path.write_bytes(b"original")
+            files = [{"path": str(p), "size": 8, "modified": p.stat().st_mtime_ns // 1_000_000} for p in paths]
+            batch = server.transfer_local({"action": "prepare", "files": files})
+            first, hidden, last = batch["selections"]
+            self.assertIn("visible name", hidden["error"])
+            for path, selection in ((paths[0], first), (paths[2], last)):
+                job = server.transfer_local({"action": "copy-local", "path": str(path), "selection": selection})["job"]
+                self.assertIsNone(_wait_job(job)["error"])
+            self.assertEqual([c.args[0].source for c in send.call_args_list], [paths[0], paths[2]])
+
+    def test_queued_file_replacement_requires_reselection(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                mock.patch.object(server, "push_file") as send:
+            paths = [Path(tmp) / name for name in ("first.bin", "second.bin")]
+            for path in paths:
+                path.write_bytes(b"original")
+            files = [{"path": str(p), "size": 8, "modified": p.stat().st_mtime_ns // 1_000_000} for p in paths]
+            for change in ({"size": 7}, {"modified": 0}):
+                batch = server.transfer_local({"action": "prepare", "files": [dict(files[1], **change)]})
+                self.assertIn("changed", batch["selections"][0]["error"])
+            batch = server.transfer_local({"action": "prepare", "files": files})
+            paths[0].replace(paths[1])  # same length and potentially the same timestamps
+            with self.assertRaisesRegex(server.Failure, "changed"):
+                server.transfer_local({"action": "copy-local", "path": str(paths[1]),
+                                       "selection": batch["selections"][1]})
+            send.assert_not_called()
+
+    def check_name_lookup(self, route):
+        fl = server.frame_link
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                mock.patch.object(server.frame_host, "make_private"), \
+                mock.patch.object(fl.frame_network, "current_network", return_value={"gateway": "192.0.2.1"}), \
+                mock.patch.object(fl, "probe_address", return_value={"state": "unresolved", "detail": "offline"}), \
+                mock.patch.object(fl, "ssh_g", return_value=("sample-a.local" if route == "ssh" else "sample-a",
+                                                             22, None, False)):
+            reg = fl.frame_devices.Registry(Path(tmp) / "devices.json")
+            if route == "saved":
+                device = reg.add_device("sample-a", hosts=["sample-a.local"])
+                fl.frame_devices.pin_key(device["id"], "ssh-ed25519", "QUFBQQ==")
+            link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *args: None,
+                           explain=server.unreachable)
+            link.bare = lambda alias: fl.Link.bare("sample-a")
+            link.connect(["start"])
+            self.assertEqual(link.snapshot()["error"]["stage"], "find")
+            self.assertTrue(link.snapshot()["retry_at"])  # even for an unconfigured default
+            host = "sample-a" if route == "empty" else "sample-a.local"
+            failure = server.openssh_failure("ssh", subprocess.CompletedProcess(
+                ["ssh"], 255, "", f"ssh: Could not resolve hostname {host}: No such host is known."))
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"payload")
+
+            def reconnect(seconds):
+                link.publish(phase="connected", status_id="new")
+
+            def check_copy():
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+                if route == "empty":
+                    self.assertIn("Set Up Connection", result["error"])
+                    send.assert_called_once()
+                    device = reg.add_device("sample-b", hosts=["192.0.2.2"])
+                    switched = fl.devices_action(link, {"action": "use", "id": device["id"]}, None,
+                                                 busy=lambda: server._work[0])
+                    self.assertEqual(switched["active"], device["id"])
+                else:
+                    self.assertEqual(result["message"], "sent", result)
+                    self.assertEqual(send.call_count, 2)
+                    diagnostic.assert_not_called()
+
+            def attempt(device):
+                self.assertIsNone(link.snapshot()["retry_at"])
+                check_copy()  # SSH resolution failed while Link.connect was probing again
+                return True
+
+            with mock.patch.object(server, "LINK", link), mock.patch.object(server, "ensure_master"), \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
+                    mock.patch.object(server, "push_file", side_effect=[failure, "sent"]) as send, \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                if route == "saved":
+                    with mock.patch.object(link, "attempt", attempt):
+                        link.connect(["retry"])
+                else:
+                    check_copy()
+
+    def test_saved_name_waits_during_another_probe(self):
+        self.check_name_lookup("saved")
+
+    def test_configured_ssh_name_waits_after_failed_probe(self):
+        self.check_name_lookup("ssh")
+
+    def test_implicit_default_does_not_hold_the_headset_switch(self):
+        self.check_name_lookup("empty")
+
+    def test_saved_headset_retry_requires_the_key_from_selection(self):
+        fl = server.frame_link
+        fd = fl.frame_devices
+        for reason in ("ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+                       "client_loop: send disconnect: Connection reset"):
+            for original in (None, "QUFBQQ=="):
+                with self.subTest(reason=reason, original=original), tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                        mock.patch.object(server.frame_host, "make_private"):
+                    reg = fd.Registry(Path(tmp) / "devices.json")
+                    device = reg.add_device("sample-a", hosts=["192.0.2.1"])
+                    if original:
+                        fd.pin_key(device["id"], "ssh-ed25519", original)
+                    link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *a: None,
+                                   explain=server.unreachable)
+                    link.routed_device = device
+                    source = Path(tmp) / "sample.bin"
+                    source.write_bytes(b"selected")
+                    streams = []
+
+                    def launch(argv, **kwargs):
+                        if not streams:
+                            fd.pin_key(device["id"], "ssh-ed25519", "QkJCQg==")
+                            proc = FakeStreamProc(argv, returncode=255, fail_on_write=True,
+                                                  stderr=kwargs["stderr"], stderr_text=reason)
+                        else:
+                            proc = FakeStreamProc(argv)
+                        streams.append(proc)
+                        return proc
+
+                    def reconnect(seconds):
+                        link.publish(phase="connected", status_id="new")
+
+                    with mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
+                            mock.patch.object(server.frame_host, "WINDOWS", True), \
+                            mock.patch.object(server, "ensure_master"), \
+                            mock.patch.object(server._CancelHandle, "wait", side_effect=reconnect), \
+                            mock.patch.object(server.subprocess, "Popen", side_effect=launch), \
+                            mock.patch.object(server, "ssh", return_value="sample.bin\n") as commands:
+                        job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                        result = _wait_job(job)
+                    self.assertEqual(len(streams), 1)
+                    self.assertFalse(streams[0].received)
+                    commands.assert_not_called()
+                    self.assertIn("key", result["error"] or "", result)
+                    self.assertIn("choose the file again", result["error"] or "", result)
+                    self.assertEqual(server._work[0], 0)
+
+    def test_queued_download_does_not_adopt_a_key_learned_after_selection(self):
+        fd = server.frame_link.frame_devices
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                mock.patch.object(server.frame_host, "make_private"), \
+                mock.patch.object(server, "LINK", mock.Mock(gen=1, routed_device={"id": "sample-a"})), \
+                mock.patch.object(server, "ensure_master"), mock.patch.object(server, "push_file") as send:
+            source = Path(tmp) / "sample.bin"
+            source.write_bytes(b"selected")
+            file = {"path": str(source), "size": 8, "modified": source.stat().st_mtime_ns // 1_000_000}
+            selection, = server.transfer_local({"action": "prepare", "files": [file]})["selections"]
+            fd.pin_key("sample-a", "ssh-ed25519", "QUFBQQ==")
+            with self.assertRaisesRegex(server.Failure, "choose the file again"):
+                server.transfer_local({"action": "copy-local", "path": str(source), "selection": selection})
+            send.assert_not_called()
+
+    def test_waiting_copy_can_use_only_a_new_address_for_the_same_pinned_headset(self):
+        fl = server.frame_link
+        fd = fl.frame_devices
+        old, new = "192.0.2.11", "192.0.2.12"
+        for case in ("added", "unpinned", "key changed", "late key change", "login changed",
+                     "switched", "install", "other headset", "wrong headset"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1", "FRAME_CONTROL_SSH_DIR": tmp}), \
+                    mock.patch.object(fd, "_keygen", return_value=None), \
+                    mock.patch.object(server.frame_host, "make_private"), \
+                    mock.patch.object(fl.frame_network, "current_network", return_value={"gateway": "192.0.2.1"}), \
+                    mock.patch.object(fl, "ssh_g", return_value=("sample-a", 22, None, False)), \
+                    mock.patch.object(fl, "probe_address", return_value={"state": "timeout", "detail": "offline"}):
+                reg = fd.Registry(Path(tmp) / "devices.json")
+                did = reg.add_device("sample-a", hosts=[old])["id"]
+                other = reg.add_device("sample-b", hosts=["192.0.2.21"])["id"]
+                if case != "unpinned":
+                    fd.pin_key(did, "ssh-ed25519", "QUFBQQ==")
+                link = fl.Link(reg, env_alias=None, mux_base=[], control=None, apply=lambda *a: None,
+                               explain=server.unreachable)
+                link.work_lock, link.work = server._work_lock, lambda: server._work[0]
+                link.connect(["start"])
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"original")
+                failure = server.frame_host.link_failure(server.Failure(
+                    f"ssh: connect to host {old} port 22: Connection timed out"))
+                waits = []
+
+                def ensure():
+                    if case == "late key change" and waits:
+                        fd.pin_key(did, "ssh-ed25519", "QkJCQg==")
+
+                def wait(seconds):
+                    waits.append(seconds)
+                    if len(waits) == 1:
+                        with self.assertRaises(server.Failure):
+                            server.devices_post({"action": "use", "id": other})
+                        server.devices_post({"action": "address-add", "host": new,
+                                             "id": other if case == "other headset" else did})
+                        if case == "key changed":
+                            fd.pin_key(did, "ssh-ed25519", "QkJCQg==")
+                        if case == "login changed":
+                            reg.update_device(did, port=2222)
+                        if case == "switched":
+                            reg.set_active(other)  # another server changed the registry
+                    if len(waits) > 2:
+                        raise AssertionError("copy still waiting on the old address")
+                    with mock.patch.object(link, "attempt", side_effect=lambda device:
+                                           any(a["host"] == new for a in device["addresses"])):
+                        link.connect(["retry"])
+                    if case == "wrong headset" and len(waits) == 2:
+                        link.publish(phase="failed", error={"stage": "identity", "hostkey": {"state": "changed"},
+                                                           "message": "Check the headset's key on the Devices tab."})
+                    if case == "other headset":
+                        self.assertEqual(link.snapshot()["phase"], "failed")
+                        link.publish(phase="connected", status_id="old address came back")
+
+                with mock.patch.multiple(server, LINK=link, FRAME="sample-a", PRIVATE=False), \
+                        mock.patch.object(server, "ensure_master", side_effect=ensure), \
+                        mock.patch.object(server._CancelHandle, "wait", side_effect=wait), \
+                        mock.patch.object(server, "push_file", side_effect=[failure, "sent"]) as send, \
+                        mock.patch.object(server, "_work", [int(case == "install")]):
+                    job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                    done = _wait_job(job)
+                    if case in ("added", "other headset"):
+                        self.assertEqual(done.get("message"), "sent", done)
+                        self.assertEqual(send.call_count, 2)
+                    else:
+                        self.assertIn("choose the file again", done["error"] or "", done)
+                        send.assert_called_once()
+                    expected = [old, new] if case in ("added", "late key change", "wrong headset") else [old]
+                    self.assertEqual([a["host"] for a in link.routed_device["addresses"]], expected)
+                    self.assertEqual(server._work[0], int(case == "install"))
+
+    def test_copy_rechecks_file_and_headset_before_retry(self):
+        for change in ("file", "headset"):
+            link = mock.Mock(gen=1)
+            link.snapshot.return_value = {"phase": "failed"}
+            failure = server.frame_host.link_failure(server.Failure(
+                "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+
+            def change_target(seconds):
+                if change == "file":
+                    source.write_bytes(b"changed payload")
+                else:
+                    link.gen = 2
+                link.snapshot.return_value = {"phase": "connected", "status_id": "new"}
+
+            with self.subTest(change), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", link), \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=change_target), \
+                    mock.patch.object(server, "push_file", side_effect=failure) as push:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                self.assertIn(change + " changed", _wait_job(job)["error"])
+                push.assert_called_once()
+
+    def test_copy_reports_real_errors_and_never_replays_publication(self):
+        cases = [
+            ("remote", "No space left on device", "No space left on device"),
+            ("remote", "Permission denied", "Permission denied"),
+            ("auth", "user@sample-a: Permission denied (publickey).", "didn't accept"),
+            ("auth", "Host key verification failed.", "identity has changed"),
+            ("session", "Connection closed by 192.0.2.1 port 22", "connection to the Frame dropped"),
+            ("session", "Connection to 192.0.2.1 closed by remote host.", "connection to the Frame dropped"),
+            ("saving", "ssh: connect to host 192.0.2.1 port 22: Connection timed out", "isn't answering"),
+            ("saving", "ssh: Could not resolve hostname sample-a.local: No such host is known.", "Can't find"),
+        ]
+        for reason in _WINDOWS_CONNECT_ERRORS:
+            expected = "connection to the Frame dropped" if reason.startswith("kex_exchange") else reason
+            cases.extend([("remote", reason, expected), ("output", reason, expected), ("saving", reason, expected)])
+        for stage, reason, expected in cases:
+            def fail(path, *, report, cancel):
+                if stage == "saving":
+                    cancel.begin_publication()
+                if stage == "remote":
+                    raise server.Failure(reason)
+                if stage == "output":
+                    raise server.openssh_failure("ssh", subprocess.CompletedProcess([], 255, "remote output", reason))
+                raise server.frame_host.link_failure(server.Failure(reason))
+
+            with self.subTest(stage=stage, reason=reason), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
+                    mock.patch.object(server, "LINK", None), \
+                    mock.patch.object(server, "push_file", side_effect=fail) as push, \
+                    mock.patch.object(server._CancelHandle, "wait", side_effect=AssertionError("unexpected retry")), \
+                    mock.patch.object(server.frame_telemetry, "diagnostic") as diagnostic:
+                source = Path(tmp) / "sample.bin"
+                source.write_bytes(b"payload")
+                job = server.transfer_local({"action": "copy-local", "path": str(source)})["job"]
+                result = _wait_job(job)
+                self.assertIn(expected, result["error"])
+                push.assert_called_once()
+                diagnostic.assert_called_once()
+
     def test_desktop_http_copy_runs_as_async_job_and_stays_on_selected_headset(self):
         with tempfile.TemporaryDirectory() as tmp, server.LoopbackServer(("127.0.0.1", 0), server.Handler) as httpd:
             source = Path(tmp) / "usb-file.bin"
@@ -191,6 +822,14 @@ class LargeTransfer(unittest.TestCase):
                     self.assertEqual(request("POST", "/api/transfer", body, device="frame-b")[0], 409)
                     push.assert_not_called()
 
+                    selected_file = {"path": str(source), "size": source.stat().st_size,
+                                     "modified": source.stat().st_mtime_ns // 1_000_000}
+                    prepare = json.dumps({"action": "prepare", "files": [selected_file, None]})
+                    status, batch = request("POST", "/api/transfer", prepare, device="frame-a")
+                    self.assertEqual(status, 200, batch)
+                    selection, skipped = batch["selections"]
+                    self.assertIsNone(skipped)
+                    body = json.dumps({"action": "copy-local", "path": str(source), "selection": selection})
                     status, started = request("POST", "/api/transfer", body, device="frame-a")
                     self.assertEqual(status, 200, started)
                     self.assertIn("job", started)
@@ -207,7 +846,21 @@ class LargeTransfer(unittest.TestCase):
                     self.assertIsNone(snap["error"])
                     self.assertEqual(snap["message"], "Sent to ~/Downloads/usb-file.bin")
                     push.assert_called_once()
-                    self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
+                    self.assertEqual(push.call_args.args, (server.server_ssh.Download(source, selected=selection),))
+
+                    push.side_effect = server.frame_host.link_failure(server.Failure(
+                        "ssh: connect to host 192.0.2.1 port 22: Connection timed out"))
+                    link.snapshot.return_value = {"phase": "failed"}
+                    status, waiting = request("POST", "/api/transfer", body, device="frame-a")
+                    self.assertEqual(status, 200, waiting)
+                    status, active = request("GET", "/api/job/transfers")
+                    self.assertEqual(status, 200, active)
+                    self.assertEqual(active["jobs"], [{"job": waiting["job"], "label": "Copy usb-file.bin to ~/Downloads",
+                                                      "cancellable": True}])
+                    cancel = json.dumps({"job": active["jobs"][0]["job"]})
+                    self.assertEqual(request("POST", "/api/job/cancel", cancel)[0], 200)
+                    self.assertTrue(_wait_job(waiting["job"])["cancelled"])
+                    self.assertEqual(request("GET", "/api/job/transfers"), (200, {"jobs": []}))
             finally:
                 httpd.shutdown()
                 worker.join(timeout=5)
@@ -215,7 +868,7 @@ class LargeTransfer(unittest.TestCase):
     def test_27_gib_local_file_reaches_direct_copy_job(self):
         source = Path(os.path.abspath("large-file.bin"))
         size = 27 * 1024 ** 3
-        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=size)
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_size=size, st_dev=1, st_ino=2, st_mtime_ns=3, st_ctime_ns=4)
         with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
              mock.patch.object(Path, "stat", return_value=info), \
              mock.patch.object(server, "ensure_master"), \
@@ -226,7 +879,7 @@ class LargeTransfer(unittest.TestCase):
             done = _wait_job(started["job"])
         self.assertEqual(done["message"], "Sent large-file.bin to ~/Downloads/")
         push.assert_called_once()
-        self.assertEqual(push.call_args.args, (server.server_ssh.Download(source),))
+        self.assertEqual(push.call_args.args, (server.server_ssh.Download(source, selected=f"1:2:{size}:3:4"),))
 
     def test_direct_copy_validates_desktop_file_before_ssh(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -324,6 +977,56 @@ class LargeTransfer(unittest.TestCase):
         cleanup_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[1].startswith("rm -f -- ") and ".part" in e[1])
         self.assertLess(events.index("ensure_master"), cleanup_idx)
         self.assertLess(cleanup_idx, events.index("popen:1"))
+
+    def test_windows_stream_rechecks_selection_and_headset_after_disconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "sample.bin"
+            for change in ("headset", "link", "alias", "file", "cancel", "during retry"):
+                source.write_bytes(b"original")
+                link = mock.Mock(gen=3)
+                cancel = server._CancelHandle(threading.Event(), threading.Lock())
+
+                def reconnect():
+                    if change == "headset":
+                        link.gen += 1
+                    elif change == "link":
+                        server.LINK = mock.Mock(gen=3)
+                    elif change == "alias":
+                        server.FRAME = "sample-b"
+                    elif change == "file":
+                        source.write_bytes(b"modified")
+                        os.utime(source, (100, 100))
+                    elif change == "cancel":
+                        cancel.trigger()
+
+                def launch(argv, **kw):
+                    if change == "during retry" and send.call_count == 2:
+                        link.gen += 1
+                        return FakeStreamProc(argv)
+                    return FakeStreamProc(argv, returncode=1, stderr=kw["stderr"],
+                                          stderr_text="client_loop: send disconnect: Connection reset")
+
+                with self.subTest(change), mock.patch.multiple(server, LINK=link, FRAME="sample-a"), \
+                        mock.patch.object(server.frame_host, "WINDOWS", True), \
+                        mock.patch.object(server, "ensure_master", side_effect=reconnect), \
+                        mock.patch.object(server, "ssh") as ssh, \
+                        mock.patch.object(server.subprocess, "Popen", side_effect=launch) as send:
+                    server_ssh = server.server_ssh
+                    selected = server_ssh._selection(server_ssh._source_stat(source))
+                    download = server_ssh.Download(source, selected=selected)
+                    if change == "cancel":
+                        with self.assertRaises(server.JobCancelled):
+                            server.push_file(download, cancel=cancel)
+                    else:
+                        expected = "file changed" if change == "file" else "headset changed"
+                        with self.assertRaisesRegex(server.Failure, expected):
+                            server.push_file(download, cancel=cancel)
+                    self.assertEqual(send.call_count, 2 if change == "during retry" else 1)
+                    if change in ("file", "cancel", "during retry"):
+                        ssh.assert_called_once()
+                        self.assertTrue(ssh.call_args.args[0].startswith("rm -f -- "))
+                    else:
+                        ssh.assert_not_called()
 
     def test_windows_copy_does_not_retry_a_remote_file_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -682,6 +1385,7 @@ class LargeTransfer(unittest.TestCase):
                 return "yes" if "command -v rsync" in cmd else ""
 
             def fake_popen(argv, **kw):
+                self.assert_pinned_rsync(argv, kw, source)
                 p = FakeRsyncProc(argv, [b"\r          1024  25%    1.00MB/s    0:00:03  \r"],
                                   stderr=kw.get("stderr"), gate=gate)
                 procs.append(p)
@@ -697,7 +1401,7 @@ class LargeTransfer(unittest.TestCase):
 
             orig_push = server.push_file
             with mock.patch.dict(os.environ, {"FRAME_CONTROL_APP": "1"}), \
-                 mock.patch.object(server.frame_host, "WINDOWS", False), \
+                 _descriptor_paths(), mock.patch.object(server.frame_host, "WINDOWS", False), \
                  mock.patch.object(server.shutil, "which", return_value="/usr/bin/rsync"), \
                  mock.patch.object(server, "_rsync_supports_progress2", return_value=True), \
                  mock.patch.object(server, "ensure_master"), \
