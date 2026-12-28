@@ -1167,8 +1167,9 @@
 </dialog>
 
 <dialog id="repDlg" aria-labelledby="repTitle">
-  <form method="dialog" id="repForm">
+  <form method="dialog" id="repForm" autocomplete="off">
     <h2 id="repTitle">Report an APK</h2>
+    <select id="repDraft" aria-label="Resume an unfinished report" style="max-width:100%" hidden></select>
     <div class="rep-file"><button type="button" class="small" id="repPick">Read details from an .apk file…</button>
       <input type="file" id="repFile" accept=".apk" hidden><span class="sub" id="repFileNote"></span></div>
     <label>App name<input type="text" id="repLabel" placeholder="e.g. AntennaPod" maxlength="120"></label>
@@ -1861,7 +1862,8 @@ async function api(path, body, device = window.connDevice, statusId) {
     err.offline = !!data.offline;
     err.frame = data.frame || null;
     err.retryable = !!data.retryable;
-    if (err.offline) setOnline(false, err.message);
+    // Status reads check that the connection is still current before showing an error.
+    if (err.offline && path !== "/api/status") setOnline(false, err.message);
     throw err;
   }
   return data;
@@ -2972,16 +2974,62 @@ async function loadReports() {
       <span class="vbadge v-${RCLASS[k] || "no"}">${esc(RLABEL[k] || k || "")}</span></div>`;
   }).join("") : `<div class="sub">No reports yet.</div>`;
 }
-function openReport(p = {}) {
-  const f = $("repForm");
+const reportDrafts = new Set();
+let reportEditor = null;
+function reportFields() {
+  const { repRating, repRuntime } = $("repForm").elements;
+  return { package: $("repPkg").value, version: $("repVer").value, label: $("repLabel").value,
+    source: $("repSrc").value, notes: $("repNotes").value, rating: repRating.value, runtime: repRuntime.value };
+}
+function parkReport() {
+  if (!$("repDlg").open || !reportEditor) return;
+  const { draft, initial } = reportEditor;
+  const fields = reportFields();
+  if (draft.device && draft.device !== "none" && JSON.stringify(fields) !== initial) {
+    draft.fields = fields;
+    reportDrafts.add(draft);
+  }
+  reportEditor = null;
+  $("repForm").reset();
+  $("repDraft").innerHTML = "";
+}
+function showReportChoices() {
+  const resume = $("repDraft");
+  const choices = reportEditor.choices.filter(draft => reportDrafts.has(draft));
+  resume.hidden = !choices.length;
+  resume.innerHTML = '<option value="">Resume an unfinished report…</option>' + choices.map(({fields}, index) =>
+    `<option value="${index}">${esc(fields.package || fields.label || "Unnamed APK")} · ${esc(fields.version || "No version")}</option>`).join("");
+  resume.onchange = () => {
+    const choice = choices[resume.value];
+    if (choice && choice.device === window.connDevice && reportDrafts.has(choice)) openReport(null, choice);
+  };
+}
+function openReport(app, selected) {
+  const f = $("repForm"), device = window.connDevice;
   f.reset();
+  const choices = [...reportDrafts].filter(draft => draft.device === device && (!app ||
+    (app.package && app.version && draft.fields.package === app.package && draft.fields.version === app.version)));
+  const draft = selected || (app && choices.length === 1 ? choices[0] : null);
+  if (draft) reportDrafts.delete(draft);
+  const p = draft?.fields || app || {};
   $("repPkg").value = p.package || ""; $("repVer").value = p.version || "";
   $("repLabel").value = p.label || ""; $("repSrc").value = p.source || "";
+  if (draft) {
+    $("repNotes").value = p.notes;
+    f.elements.repRating.value = p.rating;
+    f.elements.repRuntime.value = p.runtime;
+  }
+  reportEditor = {
+    draft: draft || { device }, initial: draft ? null : JSON.stringify(reportFields()), choices: draft ? [] : choices,
+  };
+  showReportChoices();
+  f.oninput = event => { if (event.target !== $("repDraft")) $("repDraft").hidden = true; };
+  $("repSave").disabled = !!draft?.saving;
   $("repMsg").textContent = ""; $("repFileNote").textContent = "";
   const known = new Map();
   (storeUI?.androidApps || []).forEach(a => known.set(a.package, a.label));
   $("repPkgs").innerHTML = [...known].map(([p, n]) => `<option value="${esc(p)}">${esc(n)}</option>`).join("");
-  $("repDlg").showModal();
+  if (!$("repDlg").open) $("repDlg").showModal();
   (p.package ? document.querySelector('input[name="repRating"]') : $("repPkg")).focus();
 }
 $("repNew").onclick = () => openReport();
@@ -2995,31 +3043,50 @@ $("repPkg").onchange = () => {
 $("repPick").onclick = () => $("repFile").click();
 $("repFile").onchange = async () => {
   const file = $("repFile").files[0]; if (!file) return;
+  const editor = reportEditor;
   $("repFileNote").textContent = "Reading…";
   try {
     const { apk } = await upload(file, "apkinfo");
+    if (editor !== reportEditor || !$("repDlg").open) return;
     $("repPkg").value = apk.package; $("repVer").value = apk.version; $("repLabel").value = apk.label;
     if (!$("repSrc").value) $("repSrc").value = file.name;
     if (apk.blocker) checkApkAlternatives(apk);
     $("repFileNote").textContent = apk.blocker ? `Note: ${apk.blocker}` : `${apk.package} ${apk.version}`;
-  } catch (e) { $("repFileNote").textContent = e.message; }
+  } catch (e) {
+    if (editor !== reportEditor || !$("repDlg").open) return;
+    $("repFileNote").textContent = e.message;
+  }
   $("repFile").value = "";
 };
+function retireSavedReport(draft, submitted) {
+  const active = reportEditor?.draft === draft && $("repDlg").open;
+  if (JSON.stringify(active ? reportFields() : draft.fields) !== JSON.stringify(submitted)) return;
+  if (active) return $("repDlg").close();
+  if (reportDrafts.delete(draft) && reportEditor?.choices.includes(draft) && !$("repDraft").hidden) showReportChoices();
+}
 $("repForm").onsubmit = async e => {
   e.preventDefault();
-  const rating = document.querySelector('input[name="repRating"]:checked');
+  const { draft } = reportEditor, fields = reportFields();
+  if (draft.saving) return;
   if (!$("repPkg").checkValidity()) return ($("repMsg").textContent = "Enter the package name, e.g. org.example.app");
-  if (!rating) return ($("repMsg").textContent = "Choose whether it worked");
-  const body = { action: "report", package: $("repPkg").value.trim(), version: $("repVer").value.trim(),
-    label: $("repLabel").value.trim(), source: $("repSrc").value.trim(), notes: $("repNotes").value.trim(),
-    rating: rating.value, runtime: document.querySelector('input[name="repRuntime"]:checked').value };
-  $("repSave").disabled = true;
+  if (!fields.rating) return ($("repMsg").textContent = "Choose whether it worked");
+  const body = { action: "report", package: fields.package.trim(), version: fields.version.trim(),
+    label: fields.label.trim(), source: fields.source.trim(), notes: fields.notes.trim(),
+    rating: fields.rating, runtime: fields.runtime };
+  draft.saving = $("repSave").disabled = true;
   try {
     const res = await api("/api/android", body);
-    $("repDlg").close(); toast(res.message); log(res.message, "ok");
+    retireSavedReport(draft, fields);
+    if (reportEditor?.draft !== draft) return;
+    toast(res.message); log(res.message, "ok");
     loadReports();
-  } catch (err) { $("repMsg").textContent = err.message; }
-  finally { $("repSave").disabled = false; }
+  } catch (err) {
+    if (err.stale && err.status >= 200 && err.status < 300) retireSavedReport(draft, fields);
+    else if (reportEditor?.draft === draft) $("repMsg").textContent = err.message;
+  } finally {
+    draft.saving = false;
+    if (reportEditor?.draft === draft) $("repSave").disabled = false;
+  }
 };
 loadReports();
 api("/api/host").then(applyHostWording).catch(() => {});
@@ -3640,8 +3707,9 @@ function mvHealth(st) {
   return bits.length ? " · " + esc(bits.join(" · ")) : "";
 }
 function mvRow(src, title, sub, w, h, streaming, st) {
+  const status = st ? 'in the headset' : 'reconnecting…';
   return `<div class="item"><div class="grow"><div class="t">${esc(title)}</div>
-      <div class="s">${esc(sub)}${streaming ? ' · <span class="mv-live">in the headset</span>' + mvHealth(st) : ""}</div></div>
+      <div class="s">${esc(sub)}${streaming ? ` · <span class="mv-live">${status}</span>` + mvHealth(st) : ""}</div></div>
     ${streaming ? `<button class="small" data-mv="stop" data-src="${esc(streaming)}">Stop</button>`
                 : `<button class="small action" data-mv="show" data-src="${esc(src)}" data-title="${esc(title)}" data-w="${w}" data-h="${h}">Show</button>`}
   </div>`;
@@ -3684,7 +3752,12 @@ async function loadMacView(restart) {
     <span class="sub">Then press Refresh. macOS may ask you to reopen Frame Control.</span></div>`;
   if (pc) $("mvPerm").hidden = true;  // Windows asks for no permission; elevated apps just refuse input
   const liveAs = src => live.has(src) ? src : src.startsWith("window:") && live.has("separate:" + src.slice(7)) ? "separate:" + src.slice(7) : "";
-  $("mvDisplays").innerHTML = (s.displays || []).map(d =>
+  const displays = s.displays || [], group = displays.find(d => d.src === "display:all");
+  const sharing = group?.authorized || live.has("display:all");
+  const switchRow = group || sharing ?
+    mvRow("display:all", "Switch screens in VR", "Share all connected PC screens, one at a time. Includes screens you connect later.",
+      group?.w, group?.h, sharing ? "display:all" : "", byStream("display:all")) : "";
+  $("mvDisplays").innerHTML = switchRow + displays.filter(d => d !== group).map(d =>
     mvRow(d.src, `Whole screen: ${d.name}`, `${d.w}×${d.h}${d.main ? " · main display" : ""}`, d.w, d.h, liveAs(d.src), byStream(liveAs(d.src)))).join("");
   const wins = s.windows || [];
   $("mvWinCount").textContent = wins.length ? `${wins.length}` : "";
@@ -3694,7 +3767,7 @@ async function loadMacView(restart) {
   // Keep the numbers fresh while something is in the headset and the card is on screen.
   clearTimeout(mvTimer);
   const tick = () => { mvTimer = document.hidden || !box.offsetParent ? setTimeout(tick, 3000) : (loadMacView(), 0); };
-  if (live.size) mvTimer = setTimeout(tick, 3000);
+  if (live.size || sharing) mvTimer = setTimeout(tick, 3000);
 }
 $("mvRefresh").onclick = () => loadMacView(true);
 // The choice is remembered on this computer; the server starts with it off.
@@ -4378,6 +4451,7 @@ connUI = FrameConnectionUI.mount({
   hooks: {
     onOnline: () => window.frameWhatNext?.connected(),  // the headset answers: maybe the first time ever
     getAndroidApps: () => storeUI?.androidApps || [],
+    parkReport,
     getGm: () => storeUI?.gm || null,
     getDisp: () => disp,
     getWi: () => wi,
