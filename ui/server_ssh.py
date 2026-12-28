@@ -203,6 +203,7 @@ frame_android.SSH_OPTS = SSH[1:]
 # Pad delivery reserves the route before its own locks; InputAgent.start()
 # captures that same route synchronously, so this lock must be reentrant.
 _route_lock = threading.RLock()
+_route_device_id = None  # the identity installed alongside FRAME and SSH, even when the alias is reused
 
 # Long-lived ssh processes (ADB forwards, live video, input agents, file transfers)
 # to terminate if the server stops mid-request.
@@ -222,8 +223,13 @@ def route(alias, host_opts):
     """Point every ssh, scp and rsync at `alias` with `host_opts` (frame_link calls this
     when it picks a headset and an address). The lists change in place, so code holding
     them follows; frame_titles reads frame_android.SSH_OPTS at call time."""
+    global _route_device_id
     with _get("_route_lock"):
-        moved = alias != _get("FRAME")
+        # Link holds its route lock and has already picked the destination. Don't
+        # consult the registry here: a saved login may still be deferred.
+        routed = getattr(_get("LINK"), "routed_device", None)
+        device_id = routed["id"] if routed and routed.get("alias") == alias else None
+        moved = alias != _get("FRAME") or device_id != _route_device_id
         if moved:
             power = _get_optional("_power")
             if power:
@@ -231,6 +237,7 @@ def route(alias, host_opts):
             for hook in list(_get("_route_hooks")):
                 hook()  # e.g. cancel queued input and both agents before publishing the new route
             _get("frame_catalog")._env.clear()  # the SteamOS and Lepton builds reports record are per headset
+        _route_device_id = device_id
         _set("FRAME", alias)
         fa = _get("frame_android")
         fa.FRAME = alias

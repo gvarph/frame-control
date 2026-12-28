@@ -324,12 +324,20 @@
     }
 
     // ---- Flatpak install ----
+    function flatpakInventory(sample) {
+      // Older servers only sent the array. A partial list cannot establish absence.
+      const apps = sample?.flatpaks;
+      if (!Array.isArray(apps) || (sample.flatpaksKnown !== undefined && sample.flatpaksKnown !== true)) return null;
+      const validId = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}$/;
+      return apps.every(app => typeof app?.id === "string" && validId.test(app.id)) ? apps : null;
+    }
+
     function installFlatpak(id, read) {
       // Quick picks depend on the installed list. A manually entered ID does not.
       const available = () => !read || (read === shared.stateRead && read.valid && read.connected &&
         shared.online === true && read.device === win.connDevice &&
         (!win.frameStart?.wentOn || (read.device && read.device !== "none")) &&
-        Array.isArray(shared.state?.flatpaks) && !shared.state.flatpaks.some(app => app.id === id));
+        flatpakInventory(shared.state)?.every(app => app.id !== id));
       if (installing.has(id) || !available()) return;
       const msg = $("fpMsg");
       if (msg) { msg.textContent = `Checking and installing ${id}…`; msg.className = "hint"; }
@@ -367,7 +375,8 @@
       if (!card) return;
       const connected = shared.online !== false && !!(sample && shared.stateRead.valid);
       if (!connected || firstDayDismissed()) { card.hidden = true; return; }
-      const have = new Set((sample.flatpaks || []).map(f => f.id));
+      const apps = flatpakInventory(sample);
+      const have = new Set((apps || []).map(f => f.id));
       const flatpakItems = FIRST_DAY_ITEMS.filter(item => item.kind === "flatpak");
       const installedCount = flatpakItems.filter(item => have.has(item.flatpak)).length;
       const androidCount = Array.isArray(androidApps) ? androidApps.length : 0;
@@ -378,13 +387,15 @@
       }
       const sub = $("firstDaySub");
       if (sub) {
-        sub.textContent = installedCount === flatpakItems.length
-          ? "All starter Linux apps are installed. Browse Android apps or sideload anytime."
+        sub.textContent = !apps ? "Couldn't check which Linux apps are installed."
+          : installedCount === flatpakItems.length ? "All starter Linux apps are installed. Browse Android apps or sideload anytime."
           : `Quick installs and tools for ${sample.hostname || "your connected Frame"}.`;
       }
       if ($("firstDayList")) {
-        $("firstDayList").innerHTML = FIRST_DAY_ITEMS.map(item => {
+        const retry = apps ? "" : '<button class="small" data-check-flatpaks>Check Linux apps</button>';
+        $("firstDayList").innerHTML = retry + FIRST_DAY_ITEMS.map(item => {
           if (item.kind === "flatpak") {
+            if (!apps) return "";
             const done = have.has(item.flatpak);
             const busy = installing.has(item.flatpak);
             const control = done
@@ -2379,7 +2390,7 @@
       set installedPackage(v) { installedPackage = v; },
       get installedImportedId() { return installedImportedId; },
       set installedImportedId(v) { installedImportedId = v; },
-      loadQueue, installFlatpak,
+      loadQueue, flatpakInventory, installFlatpak,
       firstDayDismissed, dismissFirstDay, renderFirstDay,
       openInstallChooser, installLinkRequest,
       loadOwned, renderChips, renderSteamTagOptions, renderSteamFilters,

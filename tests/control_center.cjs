@@ -1070,3 +1070,57 @@ test('retired Linux quick picks cannot start jobs on a new connection to the sam
   assert.doesNotMatch(f.element('fpQuick').innerHTML,/data-quick/);
   assert.equal(f.writes.filter(w=>w.path==='/api/flatpak').length,0);
 });
+
+test('unknown Linux inventory withholds both quick install surfaces until a successful retry', async t => {
+  const f=sharedPage(), c=f.context, $=f.element, jobs=[];
+  t.after(()=>f.connUI.destroy());
+  const id='org.videolan.VLC';
+  c.QUICK=[['VLC',id]];
+  let click;
+  c.document.body = {addEventListener(type,fn){if(type==='click')click=fn;}};
+  const start = pageSource.indexOf('document.body.addEventListener("click", async (e) => {',pageSource.indexOf('// ---- controls ----'));
+  vm.runInContext(pageSource.slice(start,pageSource.indexOf('// Installs run as server jobs:',start)),c);
+  const retry = () => click({target:{closest:()=>({dataset:{checkFlatpaks:''}})}});
+  c.runJob=(_,key,start)=>{jobs.push(start);return new Promise(()=>{});};
+  const status=async fields=>{
+    const pending=f.refresh();
+    f.requests.shift().resolve({...sample(),...fields});
+    await pending;
+  };
+  const known={flatpaks:[{id,name:'VLC',installation:'system'}]};
+  await status(known);
+  assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+  assert.match($('firstDayList').innerHTML,/Installed ✓/);
+  for(const bad of [{flatpaksKnown:false},{flatpaks:null},{flatpaks:undefined},{flatpaks:{}},{flatpaksKnown:null},{flatpaks:[{id:'invalid'}]},
+                    {flatpaks:[{}]},{flatpaks:[{id:'org.example.other'},null]}]){
+    await status(bad);
+    assert.equal(f.connUI.shared.online,true);
+    assert.match($('flatpaks').innerHTML,/Check Linux apps/);
+    assert.doesNotMatch($('flatpaks').innerHTML,/No Flatpak apps/);
+    assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+    assert.doesNotMatch($('firstDayList').innerHTML,/data-quick|Installed ✓/);
+    assert.match($('firstDayList').innerHTML,/data-firstday-nav/);
+    void f.storeUI.installFlatpak(id,f.connUI.shared.stateRead);
+    assert.equal(jobs.length,0);
+  }
+  void f.storeUI.installFlatpak('org.example.Manual');
+  assert.equal(jobs.length,1,'explicit manual install remains available');
+  await jobs[0]();
+  assert.deepEqual(f.writes.filter(w=>w.path==='/api/flatpak').map(w=>w.body.id),['org.example.Manual']);
+  const checking = retry();
+  assert.equal(f.requests.length,1);
+  assert.equal(jobs.length,1);
+  f.requests.shift().resolve({...sample(),flatpaksKnown:true});
+  await checking;
+  assert.match($('flatpaks').innerHTML,/No Flatpak apps/);
+  assert.match($('fpQuick').innerHTML,/VLC/);
+  assert.match($('firstDayList').innerHTML,/data-quick="org.videolan.VLC"/);
+  void f.storeUI.installFlatpak(id,f.connUI.shared.stateRead);
+  assert.equal(jobs.length,2);
+  await status({flatpaksKnown:false});
+  await assert.rejects(async()=>jobs[1](),/current headset/);
+  await status(known); // Older status payloads have a list and no availability flag.
+  assert.doesNotMatch($('fpQuick').innerHTML,/data-quick/);
+  assert.match($('firstDayList').innerHTML,/Installed ✓/);
+  assert.deepEqual(f.writes.filter(w=>w.path==='/api/flatpak').map(w=>w.body.id),['org.example.Manual']);
+});

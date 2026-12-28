@@ -342,15 +342,127 @@ class PicturesAcrossASwitch(HeadsetPair):
 
     def defer_alias(self):
         old, link = self.hold_alias(), self.link
+        self.save_alias()
+        saved = link.active_device()["id"]
+        self.assertNotEqual(saved, old)
+        return old, saved
+
+    def save_alias(self):
+        link = self.link
         fd = server.frame_devices
         fd.ssh_config().write_text("\n".join([fd.begin_mark("test-alias"), "Host test-alias",
             "  HostName 192.0.2.42", "  User tester", "  Port 22", fd.end_mark("test-alias"), ""]), encoding="utf-8")
         with mock.patch.object(fd, "_keygen", return_value=None):
             link.watch_config()
         self.assertTrue(link.deferred)
-        saved = link.active_device()["id"]
-        self.assertNotEqual(saved, old)
-        return old, saved
+
+    def check_input_handoff(self, control):
+        self.link.control = control
+        old = self.hold_alias()
+        touch, keyboard = server.TouchAgent(), server.InputAgent(packages=[])
+        workers = []
+
+        def start_touch():
+            proc = mock.Mock(stdin=io.BytesIO())
+            proc.poll.return_value = None
+            touch.proc, touch.status = proc, {"state": "ready"}
+            workers.append((self.connection([*server.SSH, server.FRAME, "touch"])[1], proc))
+
+        # Pause the Unicode batch during the normal delay after gamescope typing.
+        waiting, release = threading.Event(), threading.Event()
+
+        def wait_for_typing(timeout):
+            waiting.set()
+            release.wait(5)
+            return cancel.is_set()
+
+        def post(device, event):
+            return self.post("/api/input", {"events": [event]}, device)
+
+        with mock.patch.multiple(server, _touch=touch, _input=keyboard), \
+                mock.patch.object(touch, "start", start_touch), \
+                mock.patch.object(keyboard, "start") as launch, \
+                mock.patch.object(self.link, "attempt", return_value=True), \
+                mock.patch.object(self.link, "close_master"):
+            server.reset_pad_route()
+            try:
+                cancel = server._kde_cancel
+                cancel.wait = wait_for_typing
+                old_keyboard = mock.Mock(stdin=io.BytesIO())
+                old_keyboard.poll.return_value = None
+                keyboard.proc, keyboard.status = old_keyboard, {"state": "ready"}
+                self.assertEqual(self.get("/api/input?start=1", old)[0], 200)
+                self.assertTrue(post(old, {"key": "a" * 125})[1]["sent"])
+                self.assertEqual(post(old, {"key": "é"})[1]["queued"], 1)
+                worker = server._kde_worker[0]
+                self.assertTrue(waiting.wait(2))
+                generation = keyboard.generation
+                self.save_alias()
+                saved = self.link.active_device()["id"]
+                with mock.patch.object(server.frame_host, "make_private"):
+                    server.frame_devices.pin_key(saved, "ssh-ed25519", "QUFBQQ==")
+                self.assertFalse(cancel.is_set(), "saving a deferred alias leaves running work alone")
+                self.install.close()
+                self.link.watch_config()
+                self.assertEqual(self.link.snapshot()["device"]["id"], saved)
+                release.set()
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
+                with self.subTest(delivery="delayed text"):
+                    self.assertEqual(old_keyboard.stdin.tell(), 0)
+                    self.assertTrue(cancel.is_set())
+                    self.assertEqual(len(server._kde_queue), 0)
+                    self.assertGreater(keyboard.generation, generation)
+                    old_keyboard.terminate.assert_called_once()
+                    launch.assert_not_called()
+                self.assertEqual(post(old, {"singleclick": True})[0], 409)
+                self.assertEqual(self.get("/api/input?start=1", saved)[0], 200)
+                self.assertTrue(post(saved, {"singleclick": True})[1]["sent"])
+                self.assertEqual([host for host, _ in workers], ["192.0.2.41", "192.0.2.42"])
+                self.assertTrue(workers[0][1].stdin.closed)
+                self.assertEqual([e["down"] for e in json.loads(workers[1][1].stdin.getvalue())], [True, False])
+                # Re-applying the same identity must not interrupt the new helper.
+                self.link.connect(["network"])
+                self.assertIs(touch.proc, workers[1][1])
+                self.assertEqual(self.switch(self.b)[0], 200)
+                self.assertTrue(workers[1][1].stdin.closed)
+            finally:
+                release.set()
+                server.reset_pad_route()
+
+    def test_input_handoff_with_shared_connection(self):
+        self.check_input_handoff("shared")
+
+    def test_input_handoff_without_shared_connection(self):
+        self.check_input_handoff(None)
+
+    def test_input_launch_that_finishes_after_same_alias_handoff_is_closed(self):
+        self.hold_alias()
+        touch = server.TouchAgent()
+        entered, release = threading.Event(), threading.Event()
+        proc = mock.Mock(stdin=io.BytesIO(), stdout=[b'{"state":"ready"}\n'])
+
+        def launch(command, **kwargs):
+            self.assertIn("HostName=192.0.2.41", command)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return proc
+
+        with mock.patch.object(server, "_touch", touch), mock.patch.object(server.subprocess, "Popen", launch):
+            thread = threading.Thread(target=touch._launch, args=(touch.generation,))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self.save_alias()
+                self.install.close()
+                self.link.watch_config()
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(proc.stdin.closed)
+            self.assertIsNone(touch.proc)
+            self.assertEqual(touch.status["state"], "off")
 
     def test_wizard_save_keeps_the_alias_active_and_the_saved_headset_selectable(self):
         old = self.hold_alias()

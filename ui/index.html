@@ -2092,14 +2092,17 @@ function render(s) {
     tryArt([`${CDN}/${id}/library_600x900.jpg`, `${CDN}/${id}/header.jpg`]);
   });
 
-  $("flatpaks").innerHTML = s.flatpaks.length ? s.flatpaks.map(f => `
+  const apps = storeUI.flatpakInventory(s);
+  $("flatpaks").innerHTML = !apps
+    ? `<div class="sub">Couldn't read the installed apps. <button class="small" data-check-flatpaks>Check Linux apps</button></div>`
+    : apps.length ? apps.map(f => `
     <div class="item">
       <div class="grow"><div class="t">${esc(f.name)}</div><div class="s">${esc(f.id)} · ${esc(f.version || "")}</div></div>
       <span class="tag">${esc(f.installation)}</span>
       ${f.installation === "user" ? `<button class="small danger" data-uninstall="${esc(f.id)}" data-name="${esc(f.name)}">Remove</button>` : ""}
     </div>`).join("") : `<div class="sub">No Flatpak apps.</div>`;
-  const have = new Set(s.flatpaks.map(f => f.id));
-  const current = s === state && stateRead.valid && stateRead.connected && stateRead.device === window.connDevice &&
+  const have = new Set((apps || []).map(f => f.id));
+  const current = apps && s === state && stateRead.valid && stateRead.connected && stateRead.device === window.connDevice &&
     (!window.frameStart?.wentOn || (window.connDevice && window.connDevice !== "none"));
   $("fpQuick").innerHTML = !current ? "" : QUICK.filter(([, id]) => !have.has(id))
     .map(([n, id]) => installing.has(id) ? `<button class="small" disabled>Installing ${esc(n)}…</button>`
@@ -2120,6 +2123,8 @@ document.body.addEventListener("click", async (e) => {
   else if (b.dataset.uninstall) {
     if (confirm(`Remove ${b.dataset.name} from the Frame?`))
       act(`Remove ${b.dataset.name}`, () => api("/api/flatpak", { action: "uninstall", id: b.dataset.uninstall }), b).then(refresh);
+  } else if ("checkFlatpaks" in b.dataset) {
+    await refresh();
   } else if (b.dataset.quick) {
     if (b.disabled || !b.isConnected || Number(b.dataset.quickRead) !== stateRead.request) return;
     installFlatpak(b.dataset.quick, stateRead);
