@@ -176,11 +176,11 @@ class AutoSync:
             frame_host.before_saving(self.path, self._problem)
             self._problem = None
 
-    def _refresh(self):
+    def _refresh(self, *, force=False):
         """Retire a stale pass and use the same validation as startup. Keep completed work."""
         current = frame_host.load_saved(self.path)
         # Python considers True and 1 equal. A change of JSON type needs startup validation too.
-        if json.dumps(current) == json.dumps(self._disk):
+        if not force and json.dumps(current) == json.dumps(self._disk):
             return False
         self._revision += 1
         copied, self._s = self._s["synced"], self._load(current)
@@ -251,6 +251,7 @@ class AutoSync:
     def _save(self, changes=None, *, resume=None):
         if self._problem:
             return
+        enables = {k: True for k, v in (changes or {}).items() if v}
         if changes is not None:
             self._apply_switches(changes)
         try:
@@ -264,11 +265,10 @@ class AutoSync:
                 with _WRITERS, frame_devices.file_lock(self.path.with_suffix(".lock")):
                     if self._refresh():
                         if self._problem:
-                            if resume is not None:
+                            if resume is not None or enables:
                                 raise frame_host.CantReplace("Can't read the copy settings. Check them and try again.")
                             return
                         # _refresh already applied the disables that still belong to this period.
-                        enables = {k: True for k, v in (changes or {}).items() if v}
                         if enables:
                             self._apply_switches(enables)
                         elif resume is None and not self._pending_pause and not self._pending_off:
@@ -282,8 +282,13 @@ class AutoSync:
                     self._pending_pause = None
                     self._pending_off.clear()
                     self._replacing_damage = False
+                    enables = {}  # cleanup failure after publication cannot undo the save
         except OSError as e:
-            if self._replacing_damage:
+            if enables:
+                # Discard uncommitted starts even if the file hasn't changed. Refresh
+                # keeps completed copies and reapplies any still-pending disables.
+                self._refresh(force=True)
+            elif self._replacing_damage:
                 self._problem = frame_host.DAMAGED
                 self._s["screenshots"] = self._s["clips"] = False
                 self._manual_device = None
@@ -291,7 +296,7 @@ class AutoSync:
             elif self._pending_off:
                 # Even a later request to turn it back on must save successfully first.
                 self._apply_switches(dict.fromkeys(self._pending_off, False))
-            if resume is not None:
+            if resume is not None or enables:
                 raise frame_host.CantReplace(f"Couldn't save the copy settings ({e.strerror or e}). Try again.") from e
 
     def enabled(self):

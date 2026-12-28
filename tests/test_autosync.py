@@ -5,7 +5,9 @@ record what they were asked to copy. No SSH, no headset.
 """
 import sandbox  # noqa: F401  (first: keeps tests off real data and services)
 import errno
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -689,6 +691,105 @@ class AutoSyncTest(unittest.TestCase):
                     sync.resume()
                     sync.tick()
                     self.assertTrue(getattr(self.frame, kind)[0]["saved"])
+
+    def _post_settings(self, sync, changes):
+        import server
+        handler = server.Handler.__new__(server.Handler)
+        body = json.dumps({"action": "settings", **changes}).encode()
+        handler.path, handler.rfile = "/api/autosync", io.BytesIO(body)
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.local_request = lambda: True
+        replies = []
+        handler.send_json = lambda data, status=200: replies.append((status, data))
+        with mock.patch.object(server, "LOCAL", False), mock.patch.object(server, "autosync", sync):
+            handler.do_POST()
+        self.assertEqual(len(replies), 1)
+        return replies[0]
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid(), "needs directory permission denial")
+    def test_failed_enable_at_rename_reports_failure_and_needs_an_explicit_retry(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for other_on in (False, True):
+                with self.subTest(kind=kind, other_on=other_on):
+                    self.frame, self.now[0] = FakeFrame(), NOW
+                    other = "clips" if key == "screenshots" else "screenshots"
+                    sync = self.make(self.dir / f"{kind}-{other_on}" / "auto-sync.json")
+                    sync.update({key: False, other: other_on})
+                    replace = os.replace
+
+                    def deny(tmp, path):
+                        if path == sync.path:
+                            path.parent.chmod(0)
+                        replace(tmp, path)
+
+                    try:
+                        with mock.patch.object(os, "replace", deny):
+                            status, reply = self._post_settings(sync, {key: True})
+                        self.frame.device = None
+                        sync.tick()
+                        self.assertTrue(sync.state()["problem"])
+                    finally:
+                        sync.path.parent.chmod(0o700)
+                    self.assertEqual(status, 409)
+                    self.assertIn("Couldn't save", reply["error"])
+                    self.frame.device = "frame-a"
+                    setattr(self.frame, kind, [item(1, NOW + 15)])
+                    self.now[0] += 60
+                    sync.tick()
+                    for state in (sync.state(), self.make(sync.path).state()):
+                        self.assertFalse(state[key])
+                        self.assertEqual(state[other], other_on)
+                        self.assertIsNone(state["sinceByKind"][kind])
+                    status, retry = self._post_settings(sync, {key: True})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(retry["sinceByKind"][kind], NOW + 60)
+                    getattr(self.frame, kind).append(item(2, NOW + 70))
+                    sync.tick()
+                    self.assertEqual([i["saved"] for i in getattr(self.frame, kind)], [False, True])
+
+    def test_failed_enable_cannot_leak_into_a_later_history_save(self):
+        for key, other in (("screenshots", "clips"), ("clips", "screenshots")):
+            for failure in ("write", "lock", "replace"):
+                with self.subTest(key=key, failure=failure):
+                    sync = self.make(self.dir / f"{key}-{failure}.json")
+                    before = sync.update({other: True})
+                    peer = self.make(sync.path)
+                    target, name = {"write": (Path, "write_text"), "lock": (fa.frame_devices, "file_lock"),
+                                    "replace": (fa.os, "replace")}[failure]
+                    with mock.patch.object(target, name, side_effect=OSError(errno.ENOSPC, "disk full")):
+                        status, reply = self._post_settings(sync, {key: True})
+                    self.assertEqual(status, 409)
+                    self.assertIn("disk full", reply["error"])
+                    self.assertFalse(sync.state()[key])
+                    self.assertEqual(sync.state()["sinceByKind"], before["sinceByKind"])
+                    peer.tick()
+                    sync.tick()
+                    self.assertTrue(sync.state()[other])
+                    self.assertFalse(self.make(sync.path).state()[key])
+
+    def test_failed_enable_reports_unreadable_history_at_the_locked_recheck(self):
+        self.sync.update({"clips": True})
+        status, _ = self._during_stage(self.sync, lambda: self.sync.path.write_bytes(b"{"),
+                                       lambda: self._post_settings(self.sync, {"screenshots": True}))
+        self.assertEqual(status, 409)
+        self.assertFalse(self.sync.enabled())
+        self.assertEqual(self.sync.path.read_bytes(), b"{")
+
+    def test_failed_enable_preserves_an_unsaved_disable(self):
+        for key in ("screenshots", "clips"):
+            with self.subTest(key=key):
+                sync = self.make(self.dir / f"{key}.json")
+                before = sync.update({key: True})
+                self.now[0] += 10
+                with mock.patch.object(fa.os, "replace", side_effect=PermissionError(13, "Denied")):
+                    sync.update({key: False})
+                    status, _ = self._post_settings(sync, {key: True})
+                self.assertEqual(status, 409)
+                self.assertFalse(sync.state()[key])
+                self.assertIn("off here", sync.state()["error"])
+                self.assertEqual(sync.state()["sinceByKind"], before["sinceByKind"])
+                sync.tick()
+                self.assertFalse(self.make(sync.path).state()[key])
 
     def test_failed_disable_expires_when_a_peer_restarts_that_kind(self):
         for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):

@@ -13,7 +13,8 @@
   while they load. An earlier reply can no longer undo what the checkboxes
   show after you save a change. Copy and Resume commands run only once.
   If turning off automatic copying fails, a retry now respects a later
-  decision to turn it back on in another window.
+  decision to turn it back on in another window. If turning it on fails,
+  Settings reports the problem and checks the saved choices again.
 
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream
