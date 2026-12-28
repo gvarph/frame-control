@@ -337,11 +337,24 @@ class VersionsTest(unittest.TestCase):
     def test_recent_reports_skips_malformed_rows_and_handles_non_string_dates(self):
         rows = ['bad', {'date': '2026-01-01'}, {'package': 'org.example.app', 'date': 12345},
                 {'package': 'org.example.app', 'date': '2026-02-01'}]
-        with patch.object(frame_catalog, 'catalog'), \
+        with patch.object(frame_catalog.os.path, 'getmtime', return_value=1), \
+                patch.object(frame_catalog.catalog_build, 'load_catalog', return_value=[]), \
+                patch.dict(frame_catalog._cache, mtime=None), \
                 patch.object(frame_catalog.compat_db, 'load', return_value=rows):
             recent = frame_catalog.recent_reports()
         self.assertEqual(len(recent), 2)
         self.assertEqual(recent[0]['date'], '2026-02-01')
+
+    def test_recent_reports_reads_one_snapshot_per_request(self):
+        app = {'p': 'org.example.app', 'n': 'Example', 'pr': 'maybe', 'pw': []}
+        first = {'package': app['p'], 'date': '2026-01-01', 'rating': 'works'}
+        newer = {'package': 'org.example.other', 'date': '2026-01-02', 'label': 'Other'}
+        with patch.object(frame_catalog.os.path, 'getmtime', return_value=1), \
+                patch.object(frame_catalog.catalog_build, 'load_catalog', return_value=[app]), \
+                patch.dict(frame_catalog._cache, mtime=None), \
+                patch.object(frame_catalog.compat_db, 'load', side_effect=[[first], [first, newer]]):
+            self.assertEqual(frame_catalog.recent_reports(), [dict(first, name='Example', inCatalog=True)])
+            self.assertEqual(frame_catalog.recent_reports(1), [dict(newer, name='Other', inCatalog=False)])
 
     def test_android_name_and_describe_ignore_bool_or_unhashable_sdk(self):
         self.assertEqual(versions.android_name(True), 'Android API True')
@@ -408,13 +421,13 @@ class VersionsTest(unittest.TestCase):
                 frame_catalog.install('org.example.demo')
 
         # recent_reports() with negative or zero limit returns empty list (not all-but-last).
-        with patch.object(frame_catalog, 'catalog'), \
-                patch.object(frame_catalog.compat_db, 'load', return_value=[
-                    {'package': 'org.example.a', 'date': '2026-01-01'},
-                    {'package': 'org.example.b', 'date': '2026-02-01'},
-                ]):
+        with patch.object(frame_catalog.compat_db, 'load', return_value=[
+                {'package': 'org.example.a', 'date': '2026-01-01'},
+                {'package': 'org.example.b', 'date': '2026-02-01'},
+        ]) as load:
             self.assertEqual(frame_catalog.recent_reports(limit=-1), [])
             self.assertEqual(frame_catalog.recent_reports(limit=0), [])
+            load.assert_not_called()
 
 
 class UploadVersionsTest(unittest.TestCase):

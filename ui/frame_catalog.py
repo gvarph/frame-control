@@ -171,8 +171,7 @@ def load_index(repo, cached_only=False):
                     pass
 
 
-def catalog():
-    """Rated apps with the database's reports applied."""
+def _catalog_snapshot():
     path = os.path.join(CATALOG, 'site', 'apps.js')
     raw_reps = compat_db.load()
     reps = [r for r in raw_reps if isinstance(r, dict)] if isinstance(raw_reps, list) else []
@@ -187,12 +186,18 @@ def catalog():
                 catalog_build.finalize(a, by.get(a['p']))
             _cache['apps'].sort(key=lambda a: (catalog_build.RANK[a['r']], a['n'].lower()))
             _cache.update(sig=sig, by_pkg={a['p']: a for a in _cache['apps']})
-        return _cache['apps']
+        return _cache['apps'], _cache['by_pkg'], reps
+
+
+def catalog():
+    """Rated apps with the database's reports applied."""
+    apps, _, _ = _catalog_snapshot()
+    return apps
 
 
 def app(pkg):
-    catalog()
-    a = _cache['by_pkg'].get(pkg) if isinstance(pkg, str) else None
+    _, by_pkg, _ = _catalog_snapshot()
+    a = by_pkg.get(pkg) if isinstance(pkg, str) else None
     if not a:
         raise frame_android.FrameError(f'{pkg} is not in the catalogue')
     return a
@@ -316,16 +321,16 @@ def add_report(pkg, version, result=None, rating=None, notes='', via='user', run
 
 def recent_reports(limit=200):
     """Newest first, with a display name from the report or the catalogue."""
-    catalog()
     cap = limit if type(limit) is int else 200
     if cap <= 0:
         return []
-    names = {p: a['n'] for p, a in (_cache['by_pkg'] or {}).items()}
-    rows = [r for r in compat_db.load() if isinstance(r, dict) and isinstance(r.get('package'), str) and r['package']]
+    _, by_pkg, reps = _catalog_snapshot()
+    rows = [r for r in reps if isinstance(r.get('package'), str) and r['package']]
     out = []
     for r in sorted(rows, key=lambda r: r.get('date') if isinstance(r.get('date'), str) else '', reverse=True)[:cap]:
-        out.append({**r, 'name': r.get('label') or names.get(r['package']) or r['package'],
-                    'inCatalog': r['package'] in names})
+        entry = by_pkg.get(r['package'])
+        out.append({**r, 'name': r.get('label') or (entry and entry['n']) or r['package'],
+                    'inCatalog': entry is not None})
     return out
 
 
