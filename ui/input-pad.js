@@ -106,6 +106,17 @@
     const watchPanels = () => (hooks.watchPanels ? hooks.watchPanels() : undefined);
     const setZoom = z => { if (hooks.setZoom) hooks.setZoom(z); };
 
+    // A computer can change headsets before the first connection event arrives.
+    // Single-headset pages are never marked and don't need a device header.
+    const inputReady = () => !(win.frameStart?.waiting || win.frameStart?.wentOn) ||
+      (!!win.connDevice && win.connDevice !== "none");
+    function inputGuard() {
+      const device = win.connDevice, generation = shared.devGen;
+      return () => inputReady() && device === win.connDevice && generation === shared.devGen;
+    }
+    const waitingForDevice = "Wait for the headset name or choose a headset in Devices before typing.";
+    let padComposition = null, ctrlComposition = null, lockRequest = null;
+
     // ---- Control on the live view ----
     const ctrl = {
       on: false, queue: [], sending: false, state: "off", message: "", move: null, rel: [0, 0], raf: 0,
@@ -153,6 +164,7 @@
     }
 
     function ctrlToggle(on) {
+      if (on && !inputReady()) return toast(waitingForDevice, true);
       if (!on) ctrlRelease();
       ctrl.on = on;
       if (on) {
@@ -165,16 +177,16 @@
       ctrlShow();
     }
 
-    async function ctrlPoll(n, gen = shared.devGen) {
-      if (!ctrl.on || gen !== shared.devGen) return;
+    async function ctrlPoll(n, current = inputGuard()) {
+      if (!ctrl.on || !current()) return;
       try {
         const r = await api(n ? "/api/touch" : "/api/touch?start=1");
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         ctrl.state = r.state; ctrl.message = r.message || "";
-      } catch (e) { if (gen !== shared.devGen) return; ctrl.state = "error"; ctrl.message = e.message; }
+      } catch (e) { if (!current()) return; ctrl.state = "error"; ctrl.message = e.message; }
       if (!ctrl.on) return;
       ctrlShow();
-      if (ctrl.state !== "ready" && ctrl.state !== "error" && n < 30) return setTimer(() => ctrlPoll(n + 1, gen), 500);
+      if (ctrl.state !== "ready" && ctrl.state !== "error" && n < 30) return setTimer(() => ctrlPoll(n + 1, current), 500);
       if (ctrl.state === "ready") return ctrlFlush();
       if (ctrl.state !== "error") {
         ctrl.state = "error"; ctrl.message = "The Frame didn't answer. Turn Control off and on to try again.";
@@ -183,9 +195,11 @@
     }
 
     function ctrlReset() {
+      ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
       ctrl.on = false; ctrl.queue = []; ctrl.sending = false; ctrl.state = "off"; ctrl.message = "";
+      if ($("ctrlType")) { $("ctrlType").value = ""; $("ctrlType").blur?.(); }
       ctrl.move = null; ctrl.rel = [0, 0]; ctrl.raf = 0; ctrl.retryAt = 0;
       ctrl.held.clear(); ctrl.keys.clear(); ctrl.pointers.clear(); ctrl.g = null;
       const desk = getDesk();
@@ -203,6 +217,7 @@
     }
 
     function ctrlSend(events) {
+      if (!inputReady()) return;
       ctrl.queue.push(...events.map(e => isMoveEvent(e) ? e : ctrlAim(e)).filter(Boolean));
       if (ctrl.queue.length > 300) {
         const q = ctrlKeepable(ctrl.queue), keep = new Set();
@@ -214,7 +229,7 @@
     }
 
     async function ctrlFlush() {
-      if (ctrl.sending || !ctrl.queue.length) return;
+      if (!inputReady() || ctrl.sending || !ctrl.queue.length) return;
       const wait = (ctrl.retryAt || 0) - Date.now();
       if (wait > 0) {
         clearTimer(ctrl.retry);
@@ -222,7 +237,7 @@
         return;
       }
       ctrl.sending = true;
-      const gen = shared.devGen;
+      const current = inputGuard();
       let n = 0, chars = 0;
       while (n < ctrl.queue.length && n < 200 && (n === 0 || chars + (ctrl.queue[n].text?.length || 0) <= 100)) {
         chars += ctrl.queue[n].text?.length || 0;
@@ -232,7 +247,7 @@
       let again = 0;
       try {
         const r = await api("/api/touch", { events: batch });
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
@@ -243,12 +258,12 @@
           again = 300;
         }
       } catch (e) {
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         ctrl.state = "error"; ctrl.message = e.message;
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
       } finally {
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         ctrl.sending = false;
         ctrlShow();
         clearTimer(ctrl.retry);
@@ -433,12 +448,17 @@
     let gesture = null;
 
     function padShow(status) {
+      const waiting = !inputReady();
+      if (waiting) status = { state: "off" };
+      if ($("padType")) $("padType").disabled = waiting;
       pad.state = status.state || "off";
       pad.queued = status.queued || 0;
       const ready = pad.state === "ready";
       const busy = !ready && pad.state !== "off" && pad.state !== "error";
-      if ($("padState")) $("padState").textContent = pad.state === "error" ? "" : PAD_STATES[pad.state] || "";
+      if ($("padState")) $("padState").textContent = waiting ? waitingForDevice
+        : pad.state === "error" ? "" : PAD_STATES[pad.state] || "";
       if ($("padOn")) {
+        $("padOn").disabled = waiting;
         $("padOn").hidden = ready || busy;
         $("padOn").textContent = pad.state === "error" ? "Try again" : "Turn on";
       }
@@ -456,25 +476,28 @@
       clearTimer(pad.poll);
       if (ready && pad.queue.length) padFlush();
       if (busy || status.queued) {
-        const gen = shared.devGen;
+        const current = inputGuard();
         pad.poll = setTimer(async () => {
+          if (!current()) return;
           const nextStatus = await api("/api/input").catch(e => ({ state: "error", message: e.message }));
-          if (gen === shared.devGen) padShow(nextStatus);
+          if (current()) padShow(nextStatus);
         }, 1000);
       }
     }
 
     async function padStart() {
-      const gen = shared.devGen;
+      if (!inputReady()) return padShow({ state: "off" });
+      const current = inputGuard();
       padShow({ state: "starting" });
       const status = await api("/api/input?start=1").then(s => {
-        clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
+        if (current()) clientPreferences.set("padUsed", "1");  // it starts by itself next time, once a start has been accepted
         return s;
       }, e => ({ state: "error", message: e.message }));
-      if (gen === shared.devGen) padShow(status);
+      if (current()) padShow(status);
     }
 
     function padSend(event) {
+      if (!inputReady()) return;
       const releasing = event.singlerelease || (event.keyCode && event.down === false);
       const room = pad.queue.length < 200 || releasing;
       const reconnecting = ["starting", "pairing", "installing", "waiting"].includes(pad.state) && room;
@@ -491,6 +514,7 @@
     }
 
     function padReset() {
+      padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;
       pad.queue = []; pad.sending = false; pad.held = false; pad.captured = false;
       pad.keys.clear();
@@ -504,21 +528,21 @@
     }
 
     async function padFlush() {
-      if (pad.sending || !pad.queue.length || pad.state !== "ready") return;
+      if (!inputReady() || pad.sending || !pad.queue.length || pad.state !== "ready") return;
       pad.sending = true;
-      const gen = shared.devGen;
+      const current = inputGuard();
       const events = pad.queue.splice(0, 200);
       try {
         const status = await api("/api/input", { events });
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         if (!status.sent) padKeep(events);
         if (status.state !== "ready" || status.queued) padShow(status);
       } catch (e) {
-        if (gen !== shared.devGen) return;
+        if (!current()) return;
         padKeep(events);
         padShow({ state: "error", message: e.message });
       } finally {
-        if (gen === shared.devGen) {
+        if (current()) {
           pad.sending = false;
           if (pad.queue.length) padFlush();
         }
@@ -538,6 +562,7 @@
     }
 
     function padStopCapture() {
+      lockRequest = null;
       padReleaseKeys();
       if (pad.held) { padSend({ singlerelease: true }); pad.held = false; }
       pad.captured = false;
@@ -595,17 +620,20 @@
 
     function padCaret() {
       const padType = $("padType");
-      if (padType) raf(() => padType.setSelectionRange?.(1, 1));
+      const current = inputGuard();
+      if (padType) raf(() => { if (current()) padType.setSelectionRange?.(1, 1); });
     }
 
-    function initFromPreferences() {
-      return clientPreferences.ready.then(async () => {
-        const gen = shared.devGen;
-        const status = await api("/api/input").catch(() => ({ state: "off" }));
-        if (gen !== shared.devGen) return;
-        if (status.state === "off" && clientPreferences.get("padUsed") === "1") padStart();
-        else padShow(status);
-      });
+    async function initFromPreferences() {
+      if (win.frameStart?.waiting) await win.frameStart.ready;
+      if (!inputReady()) return padShow({ state: "off" });
+      const current = inputGuard();
+      await clientPreferences.ready;
+      if (!current()) return;
+      const status = await api("/api/input").catch(() => ({ state: "off" }));
+      if (!current()) return;
+      if (status.state === "off" && clientPreferences.get("padUsed") === "1") padStart();
+      else padShow(status);
     }
 
     function bindEvents() {
@@ -653,7 +681,9 @@
         canvasEl.addEventListener("contextmenu", e => { if (ctrl.on) e.preventDefault(); });
       }
       if ($("ctrlType")?.addEventListener) {
+        $("ctrlType").addEventListener("compositionstart", () => { ctrlComposition = inputGuard(); });
         $("ctrlType").addEventListener("beforeinput", e => {
+          if (!ctrl.on || !inputReady()) return e.preventDefault();
           if (e.isComposing) return;
           e.preventDefault();
           if (!ctrlTarget().ok) return ctrlShow();
@@ -663,7 +693,11 @@
           const text = e.data ?? e.dataTransfer?.getData("text/plain") ?? "";
           if (text) ctrlText(text);
         });
-        $("ctrlType").addEventListener("compositionend", e => { if (e.data) ctrlText(e.data); $("ctrlType").value = ""; });
+        $("ctrlType").addEventListener("compositionend", e => {
+          if (ctrl.on && ctrlComposition?.() && e.data) ctrlText(e.data);
+          ctrlComposition = null;
+          $("ctrlType").value = "";
+        });
       }
       if ($("ctrlKeys")?.addEventListener) {
         $("ctrlKeys").addEventListener("click", e => {
@@ -685,7 +719,10 @@
           if (e.pointerType === "mouse") {
             if (pad.captured) return;
             if (e.button === 0 && !pad.noLock && padArea.requestPointerLock) {
-              if (!padKeyboardBusy()) padArea.requestPointerLock();
+              if (inputReady() && !padKeyboardBusy()) {
+                lockRequest = inputGuard();
+                padArea.requestPointerLock();
+              }
               return;
             }
             if (e.button === 1 || e.button === 2) { padSend(e.button === 2 ? { rightclick: true } : { middleclick: true }); return; }
@@ -734,7 +771,9 @@
       }
       const padType = $("padType");
       if (padType?.addEventListener) {
+        padType.addEventListener("compositionstart", () => { padComposition = inputGuard(); });
         padType.addEventListener("beforeinput", e => {
+          if (!inputReady()) return e.preventDefault();
           if (e.inputType === "insertCompositionText") return;
           e.preventDefault();
           if (pad.state === "off" || pad.state === "error") padStart();
@@ -746,7 +785,13 @@
           else if (e.inputType === "deleteWordForward") padSend({ specialKey: 13, ctrl: true });
           else if (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph") padSend({ specialKey: 12 });
         });
-        padType.addEventListener("compositionend", e => { if (e.data) padText(e.data); padType.value = " "; padCaret(); });
+        padType.addEventListener("compositionend", e => {
+          const current = padComposition;
+          padComposition = null;
+          if (!current?.()) { padType.value = ""; return; }
+          if (e.data) padText(e.data);
+          padType.value = " "; padCaret();
+        });
         padType.addEventListener("keydown", e => {
           if (e.isComposing) return;
           if (e.getModifierState?.("AltGraph")) return;
@@ -784,9 +829,14 @@
       }
       if (doc?.addEventListener) {
         doc.addEventListener("visibilitychange", () => { if (doc.hidden) { ctrlRelease(); padStopCapture(); } });
-        doc.addEventListener("pointerlockerror", () => { pad.noLock = true; });
+        doc.addEventListener("pointerlockerror", () => {
+          if (lockRequest?.()) pad.noLock = true;
+          lockRequest = null;
+        });
         doc.addEventListener("pointerlockchange", () => {
-          pad.captured = doc.pointerLockElement === $("padArea");
+          const acquired = doc.pointerLockElement === $("padArea");
+          if (acquired && !lockRequest?.()) { doc.exitPointerLock?.(); return; }
+          pad.captured = acquired;
           win.frameApp?.captureKeys?.(pad.captured);
           if (!pad.captured) padStopCapture();
           $("padArea")?.classList.toggle("captured", pad.captured);

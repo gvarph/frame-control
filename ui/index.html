@@ -1952,7 +1952,7 @@ function setUpActive() { return connUI?.setUpActive(); }
 function openTrust(id) { return connUI?.openTrust(id); }
 function loadAndroid() { return storeUI?.loadAndroid(); }
 function loadQueue() { return storeUI?.loadQueue(); }
-function installFlatpak(id) { return storeUI?.installFlatpak(id); }
+function installFlatpak(id, read) { return storeUI?.installFlatpak(id, read); }
 function renderFirstDay(sample) { return storeUI?.renderFirstDay(sample); }
 function openInstallChooser() { return storeUI?.openInstallChooser(); }
 function offerTest(m) { return storeUI?.offerTest(m); }
@@ -2099,9 +2099,11 @@ function render(s) {
       ${f.installation === "user" ? `<button class="small danger" data-uninstall="${esc(f.id)}" data-name="${esc(f.name)}">Remove</button>` : ""}
     </div>`).join("") : `<div class="sub">No Flatpak apps.</div>`;
   const have = new Set(s.flatpaks.map(f => f.id));
-  $("fpQuick").innerHTML = QUICK.filter(([, id]) => !have.has(id))
+  const current = s === state && stateRead.valid && stateRead.connected && stateRead.device === window.connDevice &&
+    (!window.frameStart?.wentOn || (window.connDevice && window.connDevice !== "none"));
+  $("fpQuick").innerHTML = !current ? "" : QUICK.filter(([, id]) => !have.has(id))
     .map(([n, id]) => installing.has(id) ? `<button class="small" disabled>Installing ${esc(n)}…</button>`
-                                         : `<button class="small" data-quick="${esc(id)}">+ ${esc(n)}</button>`).join("");
+                                         : `<button class="small" data-quick="${esc(id)}" data-quick-read="${stateRead.request}">+ ${esc(n)}</button>`).join("");
   if (typeof renderFirstDay === "function") renderFirstDay(s);
 }
 
@@ -2118,8 +2120,10 @@ document.body.addEventListener("click", async (e) => {
   else if (b.dataset.uninstall) {
     if (confirm(`Remove ${b.dataset.name} from the Frame?`))
       act(`Remove ${b.dataset.name}`, () => api("/api/flatpak", { action: "uninstall", id: b.dataset.uninstall }), b).then(refresh);
-  } else if (b.dataset.quick) installFlatpak(b.dataset.quick);
-  else if (b.dataset.open) {
+  } else if (b.dataset.quick) {
+    if (b.disabled || !b.isConnected || Number(b.dataset.quickRead) !== stateRead.request) return;
+    installFlatpak(b.dataset.quick, stateRead);
+  } else if (b.dataset.open) {
     const what = b.dataset.open, label = b.textContent.trim();
     // On the phone, power needs the password here, and the rest opens other apps.
     if (HOST.mobile && POWER[what]) return askPower(what);

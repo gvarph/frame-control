@@ -324,15 +324,23 @@
     }
 
     // ---- Flatpak install ----
-    function installFlatpak(id) {
-      if (installing.has(id)) return;
+    function installFlatpak(id, read) {
+      // Quick picks depend on the installed list. A manually entered ID does not.
+      const available = () => !read || (read === shared.stateRead && read.valid && read.connected &&
+        shared.online === true && read.device === win.connDevice &&
+        (!win.frameStart?.wentOn || (read.device && read.device !== "none")) &&
+        Array.isArray(shared.state?.flatpaks) && !shared.state.flatpaks.some(app => app.id === id));
+      if (installing.has(id) || !available()) return;
       const msg = $("fpMsg");
       if (msg) { msg.textContent = `Checking and installing ${id}…`; msg.className = "hint"; }
       toast(`Installing ${id}. This can take a few minutes…`);
       const done = runJob(
         `Install ${id}`,
         id,
-        () => api("/api/flatpak", { action: "install", id }),
+        () => {
+          if (!available()) throw new Error("Refresh Linux apps on the current headset first.");
+          return api("/api/flatpak", { action: "install", id }, read?.device);
+        },
         () => {},
         e => { if (msg) { msg.textContent = e.message; msg.className = "hint err"; } }
       ).then(res => {
@@ -383,7 +391,7 @@
               ? `<span class="essentials-badge done" aria-label="${esc(item.name)} installed">Installed ✓</span>`
               : busy
                 ? `<button type="button" class="small" disabled>Installing…</button>`
-                : `<button type="button" class="small action" data-quick="${esc(item.flatpak)}">Install</button>`;
+                : `<button type="button" class="small action" data-quick="${esc(item.flatpak)}" data-quick-read="${shared.stateRead.request}">Install</button>`;
             return `<div class="essentials-item${done ? " done" : ""}" data-firstday-item="${esc(item.id)}">
               <div class="grow"><div class="t">${esc(item.name)}</div><div class="s">${esc(item.desc)}</div></div>
               <div class="essentials-act">${control}</div>

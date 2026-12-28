@@ -93,6 +93,11 @@
 
 - The **keyboard and trackpad** no longer start by themselves next time if turning
   them on was refused, for example because another window had just switched headsets.
+  On a computer, wait for the headset name before typing. Switching headsets
+  stops capture and clears queued input so it can't go to the next headset.
+
+- **Linux apps** refreshes quick picks when a headset is identified or switched.
+  Apps already installed for all users stay off the list.
 
 - **Report a problem** no longer gives the SteamOS version of the headset you used
   before. It gives the one you're on, or says it isn't known yet.

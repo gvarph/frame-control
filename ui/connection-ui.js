@@ -216,6 +216,7 @@
       }
       if ($("offline")) $("offline").hidden = ok;
       if (!ok) {
+        retireQuickPicks();
         desktopBattery.invalidate();
         if ($("offMsg")) $("offMsg").textContent = why || "Can't reach the Frame";
         setConn(false, "Offline");
@@ -256,6 +257,12 @@
       schedule();
     }
 
+    function retireQuickPicks() {
+      // A job can redraw the last sample or start after the buttons themselves have gone.
+      if (shared.stateRead?.valid) shared.stateRead.connected = false;
+      if ($("fpQuick")) $("fpQuick").innerHTML = "";
+    }
+
     function dropStatus(keepDraft = false) {
       statusGeneration++;  // retire unnamed reads too, even when devGen stays the same
       clearTimer(shared.volTimer); shared.volTimer = null;
@@ -265,6 +272,7 @@
       hooks.dropMod?.();
       win.frameCustomArtwork?.close();
       shared.state = null;
+      retireQuickPicks();
       shared.stateReceivedAt = null;
       shared.stateRead = { valid: false, error: null };
       shared.online = null;
@@ -291,6 +299,7 @@
     function dropLists(name, keepDraft = false) {
       markTabsDirty();
       if (hooks.getLive && hooks.getLive() && hooks.toggleLive) hooks.toggleLive(false);
+      if (hooks.padReset) hooks.padReset();
       if (hooks.ctrlReset) hooks.ctrlReset();
       if (hooks.clearViewerState) hooks.clearViewerState();
       if ($("mediaFile")) $("mediaFile").innerHTML = '<option value="">Refresh to load your media</option>';
@@ -381,6 +390,7 @@
           desktopBattery.invalidate();
           renderPerformance(null);
           shared.stateRead = { valid: false, error: e };
+          retireQuickPicks();
           if (!e.offline) win.frameSetupWizard?.connectionChanged(link.s, false);
           renderHome();
           win.frameControlCenter?.unavailable(e);
@@ -1128,7 +1138,6 @@
         // Keep the cooldown across switches, but a new headset can start its own charge episode.
         desktopBattery.latched = false;
         if ($("desktopBatteryStatus")) $("desktopBatteryStatus").textContent = "Off. Headset changed; enable for this headset if wanted.";
-        if (hooks.padReset) hooks.padReset();
         if (hooks.clearStoreOnSwitch) hooks.clearStoreOnSwitch();
         hooks.parkReport?.();
         dropLists(s.device.name);
@@ -1149,6 +1158,7 @@
       // Retire only status work on a reconnect. Other reads and drafts still belong to this headset.
       const disconnected = prev?.phase === "connected" && prev.status_id && s.phase !== "connected";
       if (disconnected || (prev && reconnected)) {
+        retireQuickPicks();
         statusGeneration++;
         if (refreshing) finishRefresh();
       }

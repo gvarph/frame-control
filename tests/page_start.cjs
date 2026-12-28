@@ -133,7 +133,7 @@ test('a headset named only after the page went on without: every list is dropped
     assert.equal(list.innerHTML.includes('Waiting for Frame B'), wait, title);
     p.on('B');
     p.c.connUI.onConnection({ ...state('B'), phase: 'connected' });
-    assert.deepEqual(seen, wait ? ['dropStoreLists', 'ctrlReset', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
+    assert.deepEqual(seen, wait ? ['dropStoreLists', 'padReset', 'ctrlReset', 'resetShots', 'forgetHeadsetTools', 'readHeadsetTool'] : [], title + ': once, and nothing typed');
     assert.equal(report.open, true);
     p.on('A');
     assert.equal(report.open, false, 'a switch closes it, as before');
@@ -1296,4 +1296,155 @@ test('a pending install stays unique across a route change and only a fresh list
   lists.shift().resolve({apps:[app]}); await retry;
   assert.equal(els.detailInstall.textContent,'View installed app');
   assert.equal(starts,1);
+});
+
+function typingPage(p) {
+  const events = {}, polls = [], posts = [], timers = [], saved = [], captures = [];
+  const listen = (id,name,fn) => {events[id + name] = fn;};
+  const element = id => ({value:'',classList:{toggle(){},remove(){}},
+    addEventListener:(name,fn)=>listen(id,name,fn)});
+  for (const id of ['padOn','padState','padArea','padType','padBody','ctrlType']) p.els[id] = element(id);
+  const doc = {...element('doc'),exitPointerLock(){this.pointerLockElement=null;}};
+  p.els.padArea.requestPointerLock = () => {};
+  const win = p.c.window;
+  win.frameApp = {captureKeys:on=>captures.push(on)};
+  const input = InputPad.mount({document:doc,window:win,$:id=>p.els[id],api:(...args)=>p.c.api(...args),
+    shared:p.c.connUI.shared, setTimeout:fn=>timers.push(fn),clearTimeout(){},requestAnimationFrame(){},
+    clientPreferences:{ready:Promise.resolve(),get:()=>null,set:key=>saved.push(key)}});
+  p.hooks.padReset = input.padReset;
+  p.hooks.ctrlReset = input.ctrlReset;
+  const fetch = p.c.fetch;
+  p.c.fetch = (url,opts) => {
+    if (!/^\/api\/(input|touch)/.test(url)) return fetch(url,opts);
+    const target = opts.headers['X-Frame-Device'] || '';
+    return new Promise(resolve => (opts.body ? posts : polls).push({
+      target, count:opts.body ? JSON.parse(opts.body).events.length : 0,
+      reply:body=>resolve(Response.json(body)),
+    }));
+  };
+  const type = () => events.padTypebeforeinput({preventDefault(){},inputType:'insertText',data:'x'});
+  return {input,events,doc,posts,polls,timers,captures,saved,type};
+}
+
+test('fallback never accepts typing or capture for an unidentified headset', async () => {
+  const p = latePage(), f = typingPage(p);
+  const init = f.input.initFromPreferences();
+  await tick();
+  f.polls[0]?.reply({state:'starting'});
+  await init;
+  f.type(); f.type();
+  f.input.ctrlToggle(true);
+  f.input.ctrlText('x');
+  const held = f.timers.at(-1)?.();
+  await tick();
+  const old = f.polls.at(-1);
+  p.on('B');
+  old?.reply({state:'off'}); await tick();
+  if (f.polls.at(-1) !== old) f.polls.at(-1).reply({state:'ready'});
+  await held; await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.polls.length,0);
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.input.pad.captured,false);
+  assert.equal(f.captures.includes(true),false);
+  assert.deepEqual(f.saved,[]);
+  assert.equal(p.els.padOn.disabled,false);
+  const start = f.input.padStart();
+  f.polls[0].reply({state:'ready'}); await start;
+  assert.equal(f.posts.length,0);
+  f.type(); assert.equal(f.posts[0].target,'B');
+});
+
+test('unidentified keyboard explains the wait and leaves no input pending for the first name', async () => {
+  const p = latePage(), f = typingPage(p);
+  await f.input.padShow({state:'ready'});
+  assert.match(p.els.padState.textContent,/headset|Devices/i);
+  assert.ok(p.els.padType.disabled && p.els.padOn.disabled);
+  f.type(); f.type();
+  f.posts[0]?.reply({sent:true,state:'ready'});
+  p.on('A'); await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(p.els.padType.disabled,false);
+});
+
+for (const back of [false,true]) test(`delayed input and capture callbacks cannot follow a switch, return to A: ${back}`, async () => {
+  const p = latePage(), f = typingPage(p);
+  p.on('A');
+  f.input.padShow({state:'ready'});
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  f.events.padTypecompositionstart?.({});
+  f.type(); f.type();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.pad.queue.length,1);
+  p.on('B'); if (back) p.on('A');
+  f.input.padShow({state:'ready'});
+  f.posts[0].reply({sent:false,state:'ready'});
+  f.events.padTypecompositionend({data:'x'});
+  f.doc.pointerLockElement = p.els.padArea;
+  f.events.docpointerlockchange();
+  await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.input.pad.captured,false);
+  assert.equal(f.doc.pointerLockElement,null);
+  f.type();
+  assert.equal(f.posts.length,2);
+  assert.equal(f.posts[1].target,back?'A':'B');
+});
+
+for (const named of [true,false]) test(`typing during keyboard startup stays on its original target, named: ${named}`, async () => {
+  const p = page({marked:named}), f = typingPage(p);
+  p.begin();
+  const init = f.input.initFromPreferences();
+  if (named) p.on('A');
+  await tick();
+  const target = named?'A':'';
+  assert.equal(f.polls[0].target,target);
+  f.polls[0].reply({state:'starting'}); await init;
+  f.type(); f.type();
+  assert.equal(f.posts.length,0);
+  const poll = f.timers.at(-1)();
+  f.polls.at(-1).reply({state:'ready'}); await poll;
+  assert.deepEqual(f.posts.map(post=>[post.target,post.count]),[[target,2]]);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+});
+
+test('old keyboard poll and late startup cannot enable capture or send queued keys on another Frame', async () => {
+  const p = latePage(), f = typingPage(p);
+  p.on('A');
+  const startup = f.input.padStart();
+  const start = f.polls.shift();
+  f.type();
+  const check = f.timers.at(-1)(), poll = f.polls.shift();
+  p.on('B');
+  start.reply({state:'ready'}); poll.reply({state:'ready'});
+  await startup; await check;
+  assert.equal(f.input.pad.state,'off');
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,0);
+  assert.deepEqual(f.saved,[]);
+  assert.equal(f.captures.includes(true),false);
+});
+
+test('capture and completed text composition work on the named headset only', async () => {
+  const p = latePage(), f = typingPage(p);
+  p.on('A');
+  f.input.padShow({state:'ready'});
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  f.doc.pointerLockElement = p.els.padArea;
+  f.events.docpointerlockchange();
+  assert.equal(f.input.pad.captured,true);
+  f.input.ctrl.on=true;
+  f.events.ctrlTypecompositionstart();
+  p.on('B');
+  assert.equal(f.captures.at(-1),false);
+  f.input.ctrl.on=true;
+  f.events.ctrlTypecompositionend({data:'x'});
+  assert.equal(f.posts.length,0);
+  f.input.padShow({state:'ready'});
+  f.events.padTypecompositionstart();
+  f.events.padTypecompositionend({data:'x'});
+  assert.deepEqual(f.posts.map(post=>[post.target,post.count]),[['B',1]]);
 });

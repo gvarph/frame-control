@@ -126,7 +126,7 @@ function sharedPage({productionApi=false} = {}) {
     onConnection: s => connUI.onConnection(s),
     setUpActive: () => connUI.setUpActive(),
     renderFirstDay: s => storeUI.renderFirstDay(s),
-    installFlatpak: id => storeUI.installFlatpak(id),
+    installFlatpak: (id,read) => storeUI.installFlatpak(id,read),
   });
   context.act = (_, run) => run();
   vm.runInContext(pageSource.slice(pageSource.indexOf('function renderPerformance('),pageSource.indexOf('$("hudStart").onclick')) +
@@ -991,4 +991,82 @@ test('Home mute waits for the connected attempt if the write finishes while reco
   assert.equal(button.disabled,true);
   f.requests.shift().resolve(sample()); await current;
   assert.equal(button.disabled,false);
+});
+
+for (const late of [true,false]) test(`Linux quick picks require current status after ${late ? 'late identification' : 'a switch'}`, async t => {
+  const f = sharedPage(), c = f.context, $ = f.element, actions = [], jobs = [];
+  t.after(()=>f.connUI.destroy());
+  const firefox = 'org.mozilla.firefox', vlc = 'org.videolan.VLC';
+  c.QUICK = [['Firefox',firefox],['VLC',vlc]];
+  let click;
+  c.document.body = {addEventListener(type,fn){if(type==='click')click=fn;}};
+  vm.runInContext(pageSource.slice(pageSource.indexOf('document.body.addEventListener("click", async (e) => {',pageSource.indexOf('// ---- controls ----')),
+    pageSource.indexOf('// Installs run as server jobs:')),c);
+  c.runJob = (_,id,start) => {jobs.push({id,start}); return new Promise(()=>{});};
+  const api = c.api;
+  c.api = async (path,body,device) => {
+    if (path === '/api/flatpak') {actions.push([body.id,device]);return {};}
+    return api(path,body,device);
+  };
+  const installed = (id,installation) => ({...sample(),flatpaks:[{name:id,id,installation}]});
+  const picks = () => $('fpQuick').innerHTML;
+  const read = () => String(vm.runInContext('stateRead.request',c));
+  const press = (quick,quickRead,connected=true) => click({target:{closest:()=>({dataset:{quick,quickRead},isConnected:connected})}});
+  if (late) {
+    f.connUI.link.device = null;
+    c.window.connDevice = undefined;
+    c.window.frameStart = {wentOn:true};
+  }
+  const first = f.refresh(); f.requests.shift().resolve(installed(firefox,'user')); await first;
+  const oldRead = read();
+  if (!late) assert.match(picks(),/VLC/);
+  const stale = f.refresh(), old = f.requests.shift();
+  f.switchHeadset();
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(vlc,oldRead);
+  const failed = f.refresh(); f.requests.shift().reject(Error('offline')); await failed;
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(vlc,oldRead);
+  const fresh = f.refresh(); f.requests.shift().resolve(installed(vlc,'system')); await fresh;
+  old.resolve(installed(firefox,'user')); await stale;
+  assert.doesNotMatch(picks(),/VLC/);
+  assert.match(picks(),/Firefox/);
+  await press(vlc,read());
+  await press(firefox,oldRead);
+  await press(firefox,read(),false);
+  assert.equal(jobs.length,0);
+  await press(firefox,read());
+  assert.equal(jobs.length,1);
+  await jobs[0].start();
+  assert.deepEqual(actions,[[firefox,'frame-b']]);
+  const offline = f.refresh(); f.requests.shift().reject(Error('offline')); await offline;
+  assert.doesNotMatch(picks(),/data-quick/);
+  await press(firefox,read());
+  assert.equal(jobs.length,1);
+});
+
+test('retired Linux quick picks cannot start jobs on a new connection to the same Frame', async t => {
+  const f = sharedPage(), c=f.context, jobs=[];
+  t.after(()=>f.connUI.destroy());
+  const id='org.videolan.VLC';
+  c.QUICK=[['VLC',id]];
+  c.runJob=(_,key,start)=>{jobs.push(start);return new Promise(()=>{});};
+  const event=(phase,status_id)=>f.connUI.onConnection({phase,status_id,route_generation:1,
+    device:{id:'frame-a',name:'First'},devices_rev:0,now:1});
+  event('connected','one');
+  const first=f.refresh(); f.requests.shift().resolve(sample()); await first;
+  assert.match(f.element('fpQuick').innerHTML,/VLC/);
+  const read=f.connUI.shared.stateRead;
+  void f.storeUI.installFlatpak(id,read);
+  assert.equal(jobs.length,1);
+  event('connecting',null); event('connected','two');
+  assert.doesNotMatch(f.element('fpQuick').innerHTML,/data-quick/);
+  await assert.rejects(async()=>jobs[0](),/current headset/);
+  void f.storeUI.installFlatpak(id,read);
+  assert.equal(jobs.length,1);
+  const next=f.refresh();
+  f.requests.shift().resolve({...sample(),flatpaks:[{id,name:'VLC',installation:'system'}]}); await next;
+  await assert.rejects(async()=>jobs[0](),/current headset/);
+  assert.doesNotMatch(f.element('fpQuick').innerHTML,/data-quick/);
+  assert.equal(f.writes.filter(w=>w.path==='/api/flatpak').length,0);
 });
