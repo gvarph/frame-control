@@ -298,6 +298,67 @@ class AutoSyncTest(unittest.TestCase):
                 self.assertEqual(fresh._synced("frame-a", kind), {saved["id"]})
                 self.assertEqual(fresh._synced("frame-b", kind), set())
 
+    def test_peer_check_during_listing_keeps_hand_saves_and_uses_current_history(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for history in (False, True):
+                with self.subTest(kind=kind, history=history):
+                    self.frame = FakeFrame()
+                    path = self.dir / f"{kind}-{history}.json"
+                    sync = self.make(path)
+                    sync.update({key: True})
+                    peer = fa.AutoSync(lambda _: {"shots": []}, mock.Mock(), lambda _: {"clips": []}, mock.Mock(),
+                                       lambda: "frame-b", lambda: False, path=path, clock=lambda: NOW + 10)
+                    saved, elsewhere, new = [item(i, NOW + i) for i in (1, 2, 3)]
+                    saved["saved"] = True
+                    setattr(self.frame, kind, [saved, elsewhere, new] if history else [saved])
+                    original = getattr(sync, "list_" + kind)
+
+                    def listing(device):
+                        result = original(device)
+                        peer.tick()
+                        if history:
+                            peer._mark(device, kind, [elsewhere["id"]])
+                            peer._mark("frame-b", kind, [new["id"]])
+                        return result
+
+                    sync.clock = lambda: NOW + 20
+                    with mock.patch.object(sync, "list_" + kind, listing):
+                        sync.tick()
+                    self.assertEqual(new["saved"], history)
+                    self.assertFalse(elsewhere["saved"])
+                    saved["saved"] = new["saved"] = False  # delete local copies and restart
+                    fresh = self.make(path)
+                    fresh.clock = lambda: NOW + 80
+                    fresh.tick()
+                    self.assertFalse(any(i["saved"] for i in (saved, elsewhere, new)))
+                    self.assertEqual(len(self.frame.saved) + len(self.frame.exported), int(history))
+                    self.assertEqual(fresh._synced("frame-b", kind), {new["id"]} if history else set())
+
+    def test_peer_restart_or_pause_during_listing_retires_the_old_pass(self):
+        for kind, key, item in (("shots", "screenshots", shot), ("clips", "clips", clip)):
+            for change in ("restart", "pause"):
+                with self.subTest(kind=kind, change=change):
+                    self.frame = FakeFrame()
+                    sync = self.make(self.dir / f"{kind}-{change}.json")
+                    sync.update({key: True})
+                    peer = self.make(sync.path)
+                    setattr(self.frame, kind, [item(1, NOW + 5)])
+
+                    def listing(device):
+                        if change == "restart":
+                            peer.update({key: False})
+                            peer.update({key: True})  # same clock, different enabled period
+                        else:
+                            with mock.patch.object(peer, "space", return_value=0):
+                                peer.tick()
+                        return {kind: [item(2, NOW + 6, saved=True), item(3, NOW + 7)]}
+
+                    with mock.patch.object(sync, "list_" + kind, listing):
+                        sync.tick()
+                    self.assertEqual((self.frame.saved, self.frame.exported), ([], []))
+                    self.assertFalse(self.make(sync.path)._synced("frame-a", kind))
+                    self.assertEqual(bool(sync.state()["paused"]), change == "pause")
+
     def test_observed_history_keeps_peer_choices_pause_and_other_captures(self):
         self.sync.update({"screenshots": True, "clips": True})
         self.frame.shots = [shot(1, NOW + 5, saved=True), shot(2, NOW + 6)]

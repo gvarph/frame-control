@@ -817,12 +817,17 @@ def _run_checked_ssh(command, *, copy_target=None, before_send=None, **kwargs):
         return _get("frame_host").run_ssh(argv, **kwargs)
 
 
-def open_channel(command, *, rsync=None, copy_target=None, **kwargs):
+def open_channel(command, *, rsync=None, copy_source=None, cancel=None, **kwargs):
     """Keep the checked key available after Popen, until the channel owner releases it."""
     with contextlib.ExitStack() as lifetime:
-        argv = _checked_command(command, lifetime, copy_target=copy_target)
+        argv = _checked_command(command, lifetime, copy_target=copy_source.target if copy_source else None)
         if rsync is not None:
             argv = [*rsync[0], "-e", shlex.join(argv), *rsync[1]]
+        # The selected file or its path may have changed while we waited for the registry lock.
+        if copy_source:
+            copy_source.check()
+        if cancel:
+            cancel.check()
         proc = _get("subprocess").Popen(argv, **kwargs)
         proc._frame_ssh_files = lifetime.pop_all()
         return proc
@@ -1261,7 +1266,7 @@ def _push_file_rsync(path, name, dest_dir, total_bytes, timeout, emit, cancel, r
     try:
         inherit = {"pass_fds": (source.fd,)} if source else {}
         proc = open_channel(command, rsync=(argv, paths), stdin=sub.DEVNULL, stdout=sub.PIPE,
-                            stderr=errors, copy_target=source.target if source else None, **inherit)
+                            stderr=errors, copy_source=source, cancel=cancel, **inherit)
         tunnels.add(proc)
         if cancel:
             stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))
@@ -1395,7 +1400,8 @@ def _push_file_ssh_stream(path, name, dest_dir, total_bytes, timeout, emit, canc
         deadline_timer = None
         timed_out = th.Event()
         try:
-            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors, copy_target=target)
+            proc = open_channel(argv, stdin=sub.PIPE, stdout=sub.DEVNULL, stderr=errors,
+                                copy_source=source, cancel=cancel)
             tunnels.add(proc)
             if cancel:
                 stop_hook = cancel.on_cancel(lambda p=proc: _get("_stop_proc")(p))

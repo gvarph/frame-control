@@ -176,15 +176,19 @@ class AutoSync:
             frame_host.before_saving(self.path, self._problem)
             self._problem = None
 
-    def _refresh(self, *, force=False):
+    def _refresh(self, *, force=False, listing=False):
         """Return whether we reloaded the file and whether we added local IDs to that snapshot."""
         current = frame_host.load_saved(self.path)
         # Python considers True and 1 equal. A change of JSON type needs startup validation too.
         if not force and json.dumps(current) == json.dumps(self._disk):
             return False, False
-        self._revision += 1
         previous = self._disk[0] if not self._replacing_damage else None
-        copied, self._s = self._s["synced"], self._load(current)
+        prior, self._s = self._s, self._load(current)
+        # While listing we haven't chosen what to copy yet, so we can use the
+        # peer's updated history. Once work is planned, any refresh retires it.
+        if (not listing or self._problem or self._s["paused"] or
+                any(_enabled_period(prior, kind) != _enabled_period(self._s, kind) for kind in SWITCHES)):
+            self._revision += 1
         if self._problem:
             self._manual_device = None
         elif self._pending_off:
@@ -201,7 +205,7 @@ class AutoSync:
         # additions, so older IDs the peer evicted don't displace its newer ones.
         baseline = previous.get("synced") if previous and not self._problem else None
         history_added = False
-        for device, per in copied.items():
+        for device, per in prior["synced"].items():
             before = (baseline or {}).get(device) or {}
             for kind, ids in per.items():
                 known = self._s["synced"].get(device, {}).get(kind, [])
@@ -498,11 +502,11 @@ class AutoSync:
             self._errors.append(self._failures[key])
             return False
 
-    def _interrupted(self, device, revision):
+    def _interrupted(self, device, revision, *, listing=False):
         if self.busy() or self.device() != device:
             return True
         with self._lock:
-            self._refresh()
+            self._refresh(listing=listing)
             if self._problem or self._s["paused"]:
                 return True
             # A peer's history or toggle change doesn't cancel a manual request.
@@ -515,14 +519,14 @@ class AutoSync:
         """-> (copied, clips still being written, finished without stopping for other work)."""
         copied = waiting = 0
         if shots:
-            if self._interrupted(device, revision):
+            if self._interrupted(device, revision, listing=True):
                 return copied, waiting, False
             raw_shots = self.list_shots(device)
             raw_list = raw_shots.get("shots") if isinstance(raw_shots, dict) else []
             listing = [s for s in (raw_list if isinstance(raw_list, list) else [])
                        if isinstance(s, dict) and isinstance(s.get("id"), str) and s["id"]
                        and _finite_timestamp(s.get("time")) is not None]
-            if self._interrupted(device, revision):
+            if self._interrupted(device, revision, listing=True):
                 return copied, waiting, False
             done = self._synced(device, "shots")
             self._mark(device, "shots", [s["id"] for s in listing if s.get("saved")])
@@ -547,7 +551,7 @@ class AutoSync:
                 self._mark(device, "shots", batch)
                 copied += len(batch)
         if clips:
-            if self._interrupted(device, revision):
+            if self._interrupted(device, revision, listing=True):
                 return copied, waiting, False
             raw_clips = self.list_clips(device)
             raw_list = raw_clips.get("clips") if isinstance(raw_clips, dict) else []
@@ -555,7 +559,7 @@ class AutoSync:
                        if isinstance(c, dict) and c.get("kind") == "clip"
                        and isinstance(c.get("id"), str) and c["id"]
                        and _finite_timestamp(c.get("time")) is not None]
-            if self._interrupted(device, revision):
+            if self._interrupted(device, revision, listing=True):
                 return copied, waiting, False
             done = self._synced(device, "clips")
             self._mark(device, "clips", [c["id"] for c in listing if c.get("saved")])

@@ -11,9 +11,10 @@
   on your computer even when you share error details. The app can try a
   new address you add for the same verified headset. On Windows, the app
   can retry an interrupted transfer once before saving. You can cancel
-  after reloading the app. If a file changes or moves while waiting or
-  copying, the app keeps the previous copy and asks you to choose the file
-  again. Error details for reading the selected file omit its name.
+  after reloading the app. The app rechecks the selected file just before
+  sending it. If the file changes or moves while waiting or copying, the
+  app keeps the previous copy and asks you to choose the file again.
+  Error details for reading the selected file omit its name.
   You can select thousands of files at once. The app names any it skips
   and sends the others. Game ZIPs with names that start with a dot can still
   be added to your library. **Open** tells you which program or file is missing
@@ -37,7 +38,8 @@
   decision to turn it back on in another window. If turning it on fails,
   Settings reports the problem and checks the saved choices again.
   Screenshots and clips you saved by hand stay deleted if you remove them,
-  even when another window was checking for new captures at the same time.
+  even if another window finishes a check while the app is listing captures
+  or saving the copy history.
 
 - **Live video** now says when switching headsets or starting another view
   interrupts startup. It used to report a 20-second wait even when the stream

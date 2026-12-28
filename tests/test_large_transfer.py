@@ -351,6 +351,45 @@ class CheckedDownload(unittest.TestCase):
                 self.assertEqual(self.commands.call_count, int(stage == "retry"))
                 self.assertEqual(self.tm.flush(), 0)
 
+    def test_checked_copy_rechecks_the_open_file_and_path_after_waiting(self):
+        for rsync in (False, True):
+            for change in ("edit", "replace", "unchanged"):
+                if change == "replace" and os.name == "nt":
+                    continue  # Windows can deny replacement of an open file
+                with self.subTest(rsync=rsync, change=change):
+                    self.which.return_value = "rsync" if rsync else None
+                    self.source.write_bytes(b"selected")
+                    before = self.source.stat()
+                    self.sent.clear()
+                    self.launch.reset_mock()
+                    stages = iter(["probe", "mkdir", "send"] if rsync else ["send"])
+                    read = self.reg.pin_snapshot
+
+                    def after_writer():
+                        if next(stages, None) == "send":
+                            self.peer.update_device(self.did, name="Renamed")
+                            if change == "edit":
+                                self.source.write_bytes(b"revised!")
+                                os.utime(self.source, (100, 100))
+                            elif change == "replace":
+                                replacement = self.source.with_suffix(".new")
+                                replacement.write_bytes(b"revised!")
+                                replacement.replace(self.source)
+                        return read()
+
+                    with mock.patch.object(self.reg, "pin_snapshot", after_writer):
+                        result = self.copy()
+                    self.assertEqual(os.path.samestat(before, self.source.stat()), change != "replace")
+                    if change == "unchanged":
+                        self.assertEqual(result["message"], "Sent to ~/Downloads/sample.bin")
+                        self.assertEqual([data for _, data in self.sent], [b"selected"])
+                    else:
+                        self.assertEqual(self.sent, [])
+                        self.launch.assert_not_called()
+                        self.assertIn("file changed", result["error"])
+                    self.assertEqual(self.tm.flush(), 0)
+                    self.sink.assert_not_called()
+
     def test_checked_copy_missing_key_stays_local(self):
         self.fd.known_hosts(self.did).unlink()
         for diagnostics in (True, False):
