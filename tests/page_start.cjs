@@ -1301,10 +1301,10 @@ test('a pending install stays unique across a route change and only a fresh list
 function typingPage(p,padUsed=null) {
   const events = {}, polls = [], posts = [], timers = [], saved = [], captures = [];
   const listen = (id,name,fn) => {events[id + name] = fn;};
-  const element = id => ({value:'',classList:{toggle(){},remove(){}},
+  const element = id => ({value:'',focus(){},classList:{toggle(){},remove(){}},
     addEventListener:(name,fn)=>listen(id,name,fn)});
-  for (const id of ['padOn','padState','padArea','padType','padBody','ctrlType']) p.els[id] = element(id);
-  const doc = {...element('doc'),exitPointerLock(){this.pointerLockElement=null;}};
+  for (const id of ['padOn','padState','padArea','padType','padBody','padHint','ctrlType','viewer']) p.els[id] = element(id);
+  const doc = {...element('doc'),activeElement:p.els.viewer,exitPointerLock(){this.pointerLockElement=null;}};
   p.els.padArea.requestPointerLock = () => {};
   const win = p.c.window;
   win.frameApp = {captureKeys:on=>captures.push(on)};
@@ -1317,8 +1317,9 @@ function typingPage(p,padUsed=null) {
   p.c.fetch = (url,opts) => {
     if (!/^\/api\/(input|touch)/.test(url)) return fetch(url,opts);
     const target = opts.headers['X-Frame-Device'] || '';
-    return new Promise(resolve => (opts.body ? posts : polls).push({
-      target, count:opts.body ? JSON.parse(opts.body).events.length : 0,
+    const batch = opts.body ? JSON.parse(opts.body).events : [];
+    return new Promise((resolve,reject) => (opts.body ? posts : polls).push({
+      target, count:batch.length, batch, disconnect:()=>reject(Error('connection closed')),
       reply:(body,status=200)=>resolve(Response.json(body,{status})),
       truncate:()=>resolve(new Response('{"state":"',{status:200})),
     }));
@@ -1684,4 +1685,145 @@ test('touch does not replay an uncertain press but still releases the held key o
   assert.equal(f.posts.length,2);
   f.posts[1].reply({state:'ready',sent:true}); await tick();
   assert.equal(f.input.ctrl.queue.length,0);
+});
+
+for (const released of [false,true]) test(`unreadable scroll immediately releases acknowledged controls only, blur first: ${released}`, async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  const key={code:'ControlLeft',preventDefault(){},stopPropagation(){}};
+  f.events.viewerkeydown(key);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlButton('left',true);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  f.input.ctrlText('x');
+  f.input.ctrlClick('right');
+  if (released) f.events.viewerblur();
+  f.posts[2].truncate(); await tick();
+  assert.equal(f.input.ctrl.on,false);
+  assert.equal(f.posts.length,4);
+  const cleanup=f.posts[3];
+  assert.equal(cleanup.target,'A');
+  assert.deepEqual(cleanup.batch,[{key:29,down:false},{button:'left',down:false}]);
+  f.events.viewerkeyup(key); f.events.viewerblur();
+  cleanup.reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,4);
+  assert.deepEqual(f.input.ctrl.queue.map(e=>Object.keys(e)),[['text']]);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,5);
+  assert.equal(f.posts[4].count,1);
+  assert.ok(f.posts[4].batch[0].text);
+  f.posts[4].reply({state:'ready',sent:true}); await tick();
+});
+
+for (const phase of ['before failure','during cleanup']) test(`Live releases never follow a switch away and back ${phase}`, async () => {
+  const p=latePage(), f=typingPage(p);
+  p.on('A');
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(29,true);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  if (phase==='during cleanup') {
+    f.posts[1].truncate(); await tick();
+    assert.equal(f.posts.length,3);
+    assert.deepEqual(f.posts[2].batch,[{key:29,down:false}]);
+    assert.equal(f.posts[2].target,'A');
+  }
+  p.on('B'); p.on('A');
+  f.posts.at(-1).truncate(); await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.equal(f.posts.length,phase==='during cleanup'?3:2);
+});
+
+for (const failure of ['disconnect','truncated','server error','refused']) test(`keyboard retry after ${failure} sends only known unsent input`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  f.input.padText('x'); f.input.padText('y');
+  const first=f.posts[0];
+  if (failure==='disconnect') first.disconnect();
+  else if (failure==='truncated') first.truncate();
+  else first.reply({error:'request failed'},failure==='refused'?409:500);
+  await tick();
+  assert.equal(f.input.pad.state,'error');
+  assert.equal(f.posts.length,1);
+  if (failure!=='refused') assert.match(p.els.padHint.textContent,/confirm delivery/);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  assert.equal(f.posts[1].target,'A');
+  assert.deepEqual(f.posts[1].batch.map(e=>e.key),failure==='refused'?['x','y']:['y']);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,2);
+});
+
+test('keyboard transport loss preserves releases without replaying a press or click',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'starting'});
+  for (const e of [{keyCode:29,down:true},{singleclick:true},{keyCode:29,down:false},{singlerelease:true}]) f.input.padSend(e);
+  f.input.padShow({state:'ready'});
+  f.posts[0].disconnect(); await tick();
+  assert.deepEqual(f.input.pad.queue,[{keyCode:29,down:false},{singlerelease:true}]);
+  p.on('B');
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,1);
+});
+
+test('an immediate Control restart cannot send waiting text ahead of the release', async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(29,true);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  f.input.ctrlText('x');
+  f.posts[1].truncate(); await tick();
+  assert.deepEqual(f.posts[2].batch,[{key:29,down:false}]);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,3);
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,4);
+  assert.equal(f.posts[3].count,1);
+  assert.ok(f.posts[3].batch[0].text);
+});
+
+test('an unconfirmed cleanup cannot release waiting text even if Control was restarted', async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlButton('left',true);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  f.input.ctrlText('x');
+  f.posts[1].truncate(); await tick();
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.posts[2].disconnect(); await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.input.ctrl.on,false);
+  assert.deepEqual(f.input.ctrl.queue[0],{button:'left',down:false});
+  assert.ok(f.input.ctrl.queue[1].text);
+  p.on('B');
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+test('acknowledged keyup and pointer cancellation leave no cleanup to replay',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  for (const action of [()=>f.input.ctrlKeyEvent(29,true),()=>f.input.ctrlKeyEvent(29,false),
+                        ()=>f.input.ctrlButton('left',true),()=>f.input.ctrlTouchCancel({pointerId:1})]) {
+    action();
+    f.posts.at(-1).reply({state:'ready',sent:true}); await tick();
+  }
+  assert.equal(f.posts.length,4);
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  f.posts[4].truncate(); await tick();
+  assert.equal(f.posts.length,5);
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.equal(f.input.ctrl.on,false);
 });

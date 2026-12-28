@@ -98,7 +98,9 @@
   stops capture and clears queued input, even when two headsets share
   the same SSH alias. If a keyboard check fails or its reply is cut
   short, waiting text stays on this computer until you choose **Try again**
-  for the same headset.
+  for the same headset. If delivery is uncertain, check the headset before
+  typing again. Frame Control won't resend the attempted text. Live Control
+  releases held keys and buttons when a broken reply stops it.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list

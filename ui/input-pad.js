@@ -142,17 +142,44 @@
       return () => current() && attempt === ctrlAttempt;
     }
 
-    function unreadableControl() {
-      // Never replay a click or an unconfirmed write. Keep waiting text and
-      // key releases for an explicit restart on this headset only.
-      const pending = [
-        ...[...ctrl.keys].map(key => ({ key, down: false })),
-        ...[...ctrl.held].map(button => ({ button, down: false })),
-        ...ctrl.queue.filter(e => e.text || isRelease(e)),
-      ];
+    // Local keyup or blur can remove a hold while its release is still queued.
+    // Track what the helper has acknowledged separately from local key state.
+    const remoteHolds = new Map();
+    function releaseFor(event) {
+      return "key" in event ? { key: event.key, down: false } : { button: event.button, down: false };
+    }
+
+    async function unreadableControl(batch = [], sent) {
+      const device = win.connDevice, releases = [...remoteHolds.values()];
+      const pending = ctrl.queue.filter(e => e.text);
+      if (sent === false) pending.unshift(...batch.filter(e => e.text));
+      // Only an explicit restart can retry an uncertain press's release.
+      if (sent !== true) {
+        for (const event of batch) {
+          const code = event.key ?? event.button;
+          if (code != null && !remoteHolds.has(code) && (sent !== false || isRelease(event)))
+            pending.unshift(releaseFor(event));
+        }
+      }
       ctrlReset();
       ctrl.queue = pending;
       toast("Couldn't confirm input. Check the Frame before turning Control on again.", true);
+      if (!releases.length) return;
+      // Bypass the ordinary queue: no text, clicks, moves or key-downs can follow these releases.
+      const current = ctrlGuard(), attempt = ctrlAttempt;
+      ctrl.sending = true; // a fast restart must not type while the modifier is still down
+      const result = await api("/api/touch", { events: releases }, device).catch(() => null);
+      if (attempt !== ctrlAttempt) return;
+      ctrl.sending = false;
+      if (!current()) return;
+      if (result?.sent !== true) {
+        const waiting = ctrl.queue.filter(e => e.text || isRelease(e));
+        ctrlReset();
+        ctrl.queue = [...releases, ...waiting];
+        toast("Couldn't confirm that the Frame released the keys and buttons. Check before typing.", true);
+        return;
+      }
+      if (ctrl.on && ctrl.state === "ready") ctrlFlush();
     }
 
     function ctrlMode() {
@@ -232,6 +259,7 @@
 
     function ctrlReset() {
       ctrlAttempt++;
+      remoteHolds.clear();
       ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -285,10 +313,15 @@
       try {
         const r = await api("/api/touch", { events: batch });
         if (!current()) return;
-        if (!validStatus(r, true)) {
-          if (r?.sent !== true) ctrl.queue.unshift(...(r?.sent === false ? batch : batch.filter(isRelease)));
-          return unreadableControl();
+        if (r?.sent === true) {
+          for (const event of batch) {
+            const code = event.key ?? event.button;
+            if (code == null) continue;
+            if (event.down) remoteHolds.set(code, releaseFor(event));
+            else remoteHolds.delete(code);
+          }
         }
+        if (!validStatus(r, true)) return unreadableControl(batch, r?.sent);
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
@@ -586,6 +619,14 @@
       padShow({ state: "off" });
     }
 
+    function failedPadWrite(events, sent, message) {
+      // The write may have arrived even if the connection closed before headers.
+      // Only a definite refusal permits replay of text or presses.
+      if (sent === false) padKeep(events);
+      else if (sent !== true) padKeep(events.filter(e => e.singlerelease || (e.keyCode && e.down === false)));
+      padShow({ state: "error", message: message || "Couldn't confirm delivery. Check the Frame before choosing Try again." });
+    }
+
     async function padFlush() {
       if (!inputReady() || pad.sending || !pad.queue.length || pad.state !== "ready") return;
       pad.sending = true;
@@ -594,20 +635,14 @@
       try {
         const status = await api("/api/input", { events });
         if (!current()) return;
-        if (!validStatus(status, true)) {
-          // The batch may already have arrived. Never type it twice. Later
-          // keystrokes are still in the queue and wait for Try again.
-          if (status?.sent === false) padKeep(events);
-          else if (status?.sent !== true) padKeep(events.filter(e => e.singlerelease || (e.keyCode && !e.down)));
-          padShow({ state: "error", message: "Couldn't confirm delivery. Check the Frame before choosing Try again." });
-          return;
-        }
+        if (!validStatus(status, true)) return failedPadWrite(events, status?.sent);
         if (!status.sent) padKeep(events);
         if (pad.state !== "error" && (status.state !== "ready" || status.queued)) padShow(status);
       } catch (e) {
         if (!current()) return;
-        padKeep(events);
-        padShow({ state: "error", message: e.message });
+        // The local handler rejects these requests before input reaches the helper.
+        if ([400, 403, 404, 409, 413].includes(e.status)) failedPadWrite(events, false, e.message);
+        else failedPadWrite(events);
       } finally {
         if (current()) {
           pad.sending = false;
