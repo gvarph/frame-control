@@ -365,11 +365,15 @@ class FindingPanels(unittest.TestCase):
         with mock.patch.object(t.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, partial, "")):
             self.assertEqual(self.real_read_props(":0"), {})
 
+    partial_lists = ("hidden twin", "slow twin", "other hidden", "other timeout", "other malformed")
+
     def x_lookup(self, case):
         """Run the real panel reader, replacing only gamescope properties and X tool results."""
         self.t.window_info = self.real_window_info
         self.t.displays = lambda: [":0"] if case == "undiscovered" else [":0", ":1"]
         windows = [7, 1, 100] + ([6, 2, 200] if case == "background" else [])
+        if case.startswith("other ") or case == "partial native":
+            windows = [5, 2, 300] + windows
         self.props[(":0", "GAMESCOPE_FOCUSABLE_WINDOWS")] = windows
         self.props[(":0", "GAMESCOPE_FOCUSED_WINDOW")] = [7]
         self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x313A]
@@ -378,6 +382,14 @@ class FindingPanels(unittest.TestCase):
         def probe(args, **kw):
             self.assertEqual(args[0], "xwininfo")
             display = kw["env"]["DISPLAY"]
+            if display == ":0" and args[1] == "-id":
+                if ((args[-1] == "7" and case in ("hidden twin", "hidden only")) or
+                        (args[-1] == "5" and case == "other hidden")):
+                    return subprocess.CompletedProcess(args, 0, geometry.replace("IsViewable", "IsUnMapped"), "")
+                if case == "slow twin" or (case in ("other timeout", "partial native") and args[-1] == "5"):
+                    raise subprocess.TimeoutExpired(args, 1)
+                if case == "other malformed" and args[-1] == "5":
+                    return subprocess.CompletedProcess(args, 0, "unreadable", "")
             if display == ":1":
                 if case in ("inaccessible", "undiscovered", "collision"):
                     return subprocess.CompletedProcess(args, 1, "", "cannot open display")
@@ -399,7 +411,7 @@ class FindingPanels(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, geometry.replace("80", "?"), "")
                     if case == "unreadable":
                         return subprocess.CompletedProcess(args, 0, "junk IsViewable\nWidth: 5\nHeight: 8", "")
-                    if case == "visible":
+                    if case == "visible" or case in self.partial_lists:
                         return subprocess.CompletedProcess(args, 0, geometry, "")
             if args[1] == "-root" or (display == ":0" and (args[-1] == "6" or case == "collision")):
                 return subprocess.CompletedProcess(args, 0, geometry, "")
@@ -408,8 +420,24 @@ class FindingPanels(unittest.TestCase):
         with mock.patch.object(self.t.subprocess, "run", side_effect=probe):
             return self.t.panels()
 
+    def test_local_probe_failure_does_not_hide_a_visible_panel(self):
+        for case in self.partial_lists:
+            with self.subTest(case=case):
+                result = self.x_lookup(case)
+                self.assertEqual([(p["window"], p["display"], p["focused"]) for p in result["panels"]],
+                                 [(7, ":1", True)])
+                self.assertEqual(result["focus_kind"], "named")
+                self.assertIsNone(self.t.DEADLINE[0])
+
+    def test_same_id_on_another_display_is_listed_without_focus(self):
+        result = self.x_lookup("collision")
+        self.assertEqual(result["focus_kind"], "unknown")
+        self.assertIsNone(result["focus"])
+        self.assertIsNone(result["focus_display"])
+        self.assertEqual([(p["display"], p["focused"]) for p in result["panels"]], [(":0", False)])
+
     def test_display_errors_are_not_missing_windows(self):
-        for case in ("inaccessible", "undiscovered", "collision", "bad root", "failed root",
+        for case in ("inaccessible", "undiscovered", "collision", "bad root", "failed root", "hidden only", "partial native",
                      "nonzero with output", "empty", "incomplete", "malformed", "unreadable", "timeout"):
             with self.subTest(case=case):
                 self.assertEqual(self.x_lookup(case)["focus_kind"], "unknown")
@@ -423,6 +451,7 @@ class FindingPanels(unittest.TestCase):
     def test_panel_json_controls_live_text_entry(self):
         results = {case: self.x_lookup(case) for case in
                    ("inaccessible", "collision", "empty", "malformed", "timeout", "visible", "absent", "background")}
+        results["desktop"] = {case: self.x_lookup(case) for case in self.partial_lists}
         run = subprocess.run(["node", "--test", "--test-name-pattern=panel JSON", str(ROOT / "tests/page_start.cjs")],
                              env={**os.environ, "FRAME_TEST_PANEL_JSON": json.dumps(results)},
                              capture_output=True, text=True, timeout=30)

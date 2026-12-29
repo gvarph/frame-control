@@ -112,10 +112,9 @@ def window_info(display, window):
         result = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
                                 capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 timeout=budget())
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError):
         if DEADLINE[0] is not None:
-            if isinstance(exc, subprocess.TimeoutExpired):
-                raise OutOfTime from None
+            budget()  # a single tool can time out before the whole list does
             raise PanelReadError from None
         return None
     # A missing id is normal when checking several displays. Only a
@@ -206,15 +205,16 @@ def window_pid(display, window):
     return int(value) if _ascii_digits(value) else None
 
 
-def locate(window, pid):
+def locate(window, pid, probe=None):
     """The display a focusable window is on, with its name and geometry.
 
     Window ids are per X server, so :0 and :1 can both have one; the pid gamescope
     lists with it (GAMESCOPE_FOCUSABLE_WINDOWS) tells them apart.
     """
+    probe = probe or window_info
     found = []
     for display in displays():
-        info = window_info(display, window)
+        info = probe(display, window)
         if info:
             found.append((display, info))
     if len(found) > 1 and pid:
@@ -222,7 +222,7 @@ def locate(window, pid):
     if not found:
         return None
     display, info = found[0]
-    root = window_info(display, "root") or {}
+    root = probe(display, "root") or {}
     return {"window": window, "display": display, **info,
             "root": [root.get("width", info["width"]), root.get("height", info["height"])]}
 
@@ -254,7 +254,7 @@ def focus_now():
     return (window or None, focus_display(props) if window else None)
 
 
-def focus(props=None):
+def focus(props=None, probe=None):
     """The panel that has focus in the headset: window, display, name and sizes (gamescope
     publishes the window and its display on its root display, :0 so far). props: gamescope's
     properties if already read."""
@@ -265,18 +265,19 @@ def focus(props=None):
         return {"window": None}
     app, pid = next(((a, p) for w, a, p in focusable(props) if w == window), (None, None))
     display = focus_display(props)
-    info = window_info(display, window) if display else None
+    probe = probe or window_info
+    info = probe(display, window) if display else None
     if info:
-        root = window_info(display, "root") or {}
+        root = probe(display, "root") or {}
         panel = {"window": window, "display": display, **info,
                  "root": [root.get("width", info["width"]), root.get("height", info["height"])]}
     else:
-        panel = locate(window, pid)  # no display published: tell them apart by pid
+        panel = locate(window, pid, probe)  # no display published: tell them apart by pid
     return {**panel, "app": app} if panel else {"window": None}
 
 
-def _focus_kind(props, now, found):
-    """Classify only a complete lookup of a window gamescope says is focused."""
+def _focus_kind(props, now, found, failed, probe):
+    """Named focus needs a positive match. Native focus needs a complete search."""
     focused = props.get("GAMESCOPE_FOCUSED_WINDOW", [])
     windows = props.get("GAMESCOPE_FOCUSABLE_WINDOWS", [])
     if len(focused) != 1 or not focused[0] or len(windows) % 3 or focused[0] not in windows[::3]:
@@ -285,16 +286,19 @@ def _focus_kind(props, now, found):
     if props.get("GAMESCOPE_FOCUS_DISPLAY") and not reported:
         return "unknown"
     if now.get("window"):
-        matches = reported in (None, now.get("display")) and any(p["focused"] for p in found)
-        return "named" if matches else "unknown"
-    if any(p["window"] == focused[0] for p in found) or not shutil.which("xwininfo"):
+        # A positive match on the reported display survives an unrelated
+        # failure. Without a display, a failed probe could hide a duplicate.
+        if failed and (not reported or (reported, "root") in failed):
+            return "unknown"
+        return "named" if any(p["focused"] for p in found) else "unknown"
+    if failed or any(p["window"] == focused[0] for p in found) or not shutil.which("xwininfo"):
         return "unknown"
     # Both a missing id and an inaccessible display can give exit 1. Verify
     # every candidate display independently before concluding native focus.
     candidates = set(displays())
     if reported:
         candidates.add(reported)  # the socket might not be discoverable
-    if candidates and all(window_info(d, "root") for d in sorted(candidates)):
+    if candidates and all(probe(d, "root") for d in sorted(candidates)):
         return "native"
     return "unknown"
 
@@ -306,34 +310,48 @@ def panels(limit=None):
     it, the panels found so far come back with a "why" saying the headset was too slow.
     """
     DEADLINE[0] = time.monotonic() + (PANELS_DEADLINE if limit is None else limit)
-    props, now, found, unfound = {}, {}, [], 0
-    kind, late, failed = "unknown", False, False
+    props, found, unfound = {}, [], 0
+    target = (None, None)
+    kind, late, failed = "unknown", False, set()
+
+    def probe(display, window):
+        # An unreadable or hidden window is not evidence of native focus.
+        # Skip that probe for the rest of this run, not the other panels.
+        if (display, window) in failed:
+            return None
+        try:
+            return window_info(display, window)
+        except PanelReadError:
+            failed.add((display, window))
+            return None
+
     try:
         budget()
         props = gamescope()[1]
-        now = focus(props)
+        now = focus(props, probe)
+        # A fallback on another X server may have the same numeric id.
+        # Keep it available for Capture without marking it as in use.
+        if focus_display(props) in (None, now.get("display")):
+            target = (now.get("window"), now.get("display"))
         for window, app, pid in focusable(props):
-            panel = locate(window, pid)
+            panel = locate(window, pid, probe)
             unfound += panel is None
             if panel and panel["width"] > 1 and panel["height"] > 1 and \
                     not any(f["window"] == window and f["display"] == panel["display"] for f in found):
                 panel.pop("root", None)
-                found.append({**panel, "app": app, "focused": (window, panel["display"]) ==
-                              (now.get("window"), now.get("display"))})
-        outcome = _focus_kind(props, now, found)
+                found.append({**panel, "app": app, "focused": (window, panel["display"]) == target})
+        outcome = _focus_kind(props, now, found, failed, probe)
         budget()  # the final lookup may have exhausted the deadline
         kind = outcome
     except OutOfTime:
         late = True
-    except PanelReadError:
-        failed = True
     finally:
         DEADLINE[0] = None
-    out = {"focus_kind": kind, "focus": now.get("window"), "focus_display": now.get("display"), "panels": found}
+    out = {"focus_kind": kind, "focus": target[0], "focus_display": target[1], "panels": found}
     if late:
         out["why"] = ("The headset took too long to list its panels (its X tools didn't answer in time). "
                       + ("Some may be missing. " if found else "") + "Try again, or use the Headset view.")
-    elif failed and shutil.which("xwininfo"):
+    elif failed and not found and shutil.which("xwininfo"):
         out["why"] = "Couldn't read the headset's display. Check the app and try again."
     elif not found:
         out["why"] = why_none(unfound, props)

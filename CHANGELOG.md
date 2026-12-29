@@ -122,6 +122,8 @@
   in a native app with Desktop panels open behind it. If the check fails
   before any text goes out, choose **Check app and resume** to try again.
   Control checks the app again before continuing an interrupted paste.
+  Desktop can still capture a visible panel when another window is hidden
+  or takes too long to respond.
   If Control can't start, turn it on again. Long pastes keep all
   their unsent lines for retry. Live Control keeps every key press and
   release in order while another window finishes typing.

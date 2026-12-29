@@ -3731,7 +3731,25 @@ test('a named suffix cannot use a native foreground with its original panel in t
 
 // test_touch.py supplies frame_touch.panels() output from simulated X displays.
 if(process.env.FRAME_TEST_PANEL_JSON){
-  const results=JSON.parse(process.env.FRAME_TEST_PANEL_JSON);
+  const {desktop={},...results}=JSON.parse(process.env.FRAME_TEST_PANEL_JSON);
+  for(const [name,result] of Object.entries(desktop)){
+    test(`panel JSON keeps Desktop capture available: ${name}`,async()=>{
+      const requests=[];
+      const cap=require('../ui/capture-ui.js').mount({
+        bind:false,startPolling:false,api:async()=>result,
+        Image:class{set src(url){this.onload()}},
+        fetch:async url=>{
+          requests.push(url);
+          return new Response('image',{headers:{'X-Capture-Source':'panel'}});
+        }
+      });
+      cap.view='flat';
+      await cap.loadPanels();
+      assert.equal(await cap.capture(),true);
+      assert.equal(cap.desk.shown,':1/7');
+      assert.deepEqual(requests,['/api/screenshot?view=panel&window=7&display=%3A1']);
+    });
+  }
   for(const during of [true,false]) for(const [name,result] of Object.entries(results)){
     test(`panel JSON gates fresh text: ${name}, during start: ${during}`,async()=>{
       const f=await newHeadsetEntry(during,'b'.repeat(100)+'second line\n');
@@ -3755,3 +3773,95 @@ if(process.env.FRAME_TEST_PANEL_JSON){
     });
   }
 }
+
+const staleReady={state:'ready',focus:8,display:':1',stale:true,focusRevision:2};
+async function staleEntry(during){
+  const f=liveOrderingPage();
+  const paste=()=>f.paste('a'.repeat(100)+'second line\n');
+  if(during)paste();
+  f.polls.shift().reply(staleReady);await tick();
+  if(!during){
+    assert.equal(f.checks.length,0,'stale startup alone still permits pointer use');
+    paste();
+  }
+  assert.equal(f.posts.length,0);
+  assert.equal(f.checks.length,1);
+  assert.equal(f.checks[0].target,'A');
+  return f;
+}
+for(const during of [false,true])for(const kind of ['named','native','unknown']){
+  test(`stale Live startup checks ${kind} before typing, during: ${during}`,async()=>{
+    const f=await staleEntry(during);
+    f.checks.shift().reply(kind==='native'?nativeFocus(true):kind==='named'?panelFocus():
+      {focus_kind:'unknown',focus:null,panels:[]});await tick();
+    if(kind==='unknown'){
+      assert.equal(f.posts.length,0);
+      assert.equal(f.ctrlCheckFocus.disabled,false);
+      const retry=f.ctrlCheckFocus.onclick();
+      f.checks.shift().reply(panelFocus());await retry;
+    }
+    const target=kind==='native'?{}:{window:7,display:':1'};
+    assert.deepEqual(f.posts[0].batch,[{text:'a'.repeat(100),...target}]);
+    f.posts[0].reply({...staleReady,sent:true});await tick();
+    assert.deepEqual(f.posts[1].batch,[{text:'second line\n',...target}]);
+    f.posts[1].reply({state:'ready',sent:true,focus:kind==='native'?null:7,display:':1',focusRevision:3});await tick();
+    assert.equal(f.input.ctrl.queue.length,0);
+    assert.equal(f.ctrlPending.hidden,true);
+    assert.equal(f.posts.length,2);
+  });
+}
+
+for(const delivery of ['accepted','uncertain','refused'])test(`stale Live startup retains only unsent text on restart: ${delivery}`,async()=>{
+  const f=await staleEntry(true);
+  f.checks.shift().reply(panelFocus());await tick();
+  f.toggle();
+  if(delivery==='uncertain')f.posts[0].disconnect();
+  else f.posts[0].reply({...staleReady,sent:delivery==='accepted'});
+  await tick();
+  f.toggle();f.polls.shift().reply(staleReady);await tick();
+  f.checks.shift().reply(panelFocus(8));await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,true);
+  const retry=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await retry;
+  const remaining=delivery==='refused'?['a'.repeat(100),'second line\n']:['second line\n'];
+  for(const [i,text] of remaining.entries()){
+    assert.deepEqual(f.posts[i+1].batch,[{window:7,display:':1',text}]);
+    f.posts[i+1].reply({state:'ready',focus:7,display:':1',sent:true,focusRevision:3});await tick();
+  }
+  assert.equal(f.posts.length,1+remaining.length);
+});
+
+test('stale Live startup never uses the old check after A-B-A',async()=>{
+  const f=await staleEntry(false);
+  const check=f.checks.shift();
+  f.p.on('B');f.p.on('A');f.toggle();await f.ready(7);
+  check.reply(panelFocus());await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+test('stale Live startup still checks a fresh paste after a repeated pointer report',async()=>{
+  const f=liveOrderingPage();
+  f.polls.shift().reply(staleReady);await tick();
+  f.input.ctrlMoveBy(20,0);f.input.ctrlFlushMoves();
+  f.posts[0].reply({...staleReady,sent:true});await tick();
+  f.paste('fresh');
+  assert.equal(f.posts.length,1);
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'fresh'}]);
+});
+
+for(const focus of [7,8])test(`stale Live startup clears on the first write with focus ${focus}`,async()=>{
+  const f=await staleEntry(false);
+  f.checks.shift().reply(panelFocus());await tick();
+  f.posts[0].reply({state:'ready',sent:true,focus,display:':1',focusRevision:3});await tick();
+  if(focus===8){
+    assert.equal(f.posts.length,1);
+    assert.equal(f.ctrlResume.disabled,true);
+    const retry=f.ctrlCheckFocus.onclick();
+    f.checks.shift().reply(panelFocus());await retry;
+  }
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'second line\n'}]);
+});

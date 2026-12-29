@@ -362,7 +362,7 @@
       if (status.stale) {
         // Fresh relative input can continue, but this report cannot authorize
         // any retained input or supply a destination for a previous start.
-        helperFocus = { window: null, stale: true };
+        if (!helperFocus?.lookup) helperFocus = { window: null, stale: true };
         return;
       }
       if (status.state !== "ready") return;
@@ -627,9 +627,13 @@
           const mismatch = text?.window && "focus" in r &&
             (r.focus !== text.window || (r.display && r.display !== text.display));
           if (acceptReport(r)) {
-            if (text && (r.stale || mismatch)) stalePanel([text]);
+            // A stale snapshot cannot identify the app for a new paste.
+            // Keep the first usable binding and any earlier attempt intact.
+            const staleEntry = r.stale && textStarting && !startupFocus.window && ctrlMode() === "rel" &&
+              (!text || headsetFocus.get(text) === startupFocus);
+            if (text && !staleEntry && (r.stale || mismatch)) stalePanel([text]);
             observeFocus(r);
-            if (!r.stale && "focus" in r && !r.focus && !startupFocus.window) {
+            if (staleEntry || (!r.stale && "focus" in r && !r.focus && !startupFocus.window)) {
               helperFocus = Object.assign(startupFocus, { window: null, lookup: true });
             }
           } else if (!helperFocus) {
