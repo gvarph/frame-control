@@ -586,6 +586,7 @@ _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _MAX_PACKAGES = 24_000
 _indexes = {}
 _index_lock = threading.Lock()
+_disable_epoch = 0
 
 
 def _index(raw, start, wanted):
@@ -668,8 +669,17 @@ def _packages(source, cache, raw, wanted):
     indexed = _index(raw, len(prefix), wanted) if raw.isascii() else None
     if indexed is not None:
         offsets, apps = indexed
+        # A queued reader can have an old source descriptor. Recheck only
+        # on admission, outside the lock. A disable during the settings read
+        # invalidates this admission too, without blocking the caller.
+        epoch = _disable_epoch
+        try:
+            if not _read()['enabled'].get(key, True):
+                return apps
+        except SourceError:
+            return apps
         with _index_lock:
-            if key not in _indexes and _fits(raw, len(offsets)):
+            if epoch == _disable_epoch and key not in _indexes and _fits(raw, len(offsets)):
                 _indexes[key] = cache, raw, offsets
         return apps
     return None
@@ -866,6 +876,7 @@ def remove_repo(source_id):
 
 
 def set_enabled(source_id, enabled):
+    global _disable_epoch
     if not isinstance(enabled, bool):
         raise SourceError('enabled must be a boolean')
     with _LOCK:
@@ -880,8 +891,10 @@ def set_enabled(source_id, enabled):
                 if s['id'] == source_id:
                     s['enabled'] = enabled
         _write(_storage(), settings)
-        if not enabled:
-            _forget(source_id)
+        if not enabled and source['builtin']:
+            with _index_lock:
+                _disable_epoch += 1
+                _indexes.pop(source_id, None)
 
 
 def _showcase(a):

@@ -290,6 +290,52 @@ class Repositories(unittest.TestCase):
             self.assertIn(pkg, fdroid.lookup(b, [pkg]))
             self.assertEqual(list(fdroid._indexes), [b['id']])
 
+    def test_disabling_during_decode_keeps_capacity_for_the_other_source(self):
+        self.check_disable_during_admission('_index')
+
+    def test_disabling_after_settings_read_prevents_late_admission(self):
+        self.check_disable_during_admission('_read')
+
+    def check_disable_during_admission(self, stage):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        a, path = self.builtin()
+        b, other = self.builtin('izzyondroid')
+        pkg = 'org.example.app'
+        decoded, resume = threading.Event(), threading.Event()
+        original = getattr(fdroid, stage)
+
+        def pause(*args):
+            result = original(*args)
+            if threading.current_thread().name.startswith('reader'):
+                decoded.set()
+                self.assertTrue(resume.wait(5))
+            return result
+
+        with patch.object(fdroid, '_MAX_INDEX_BYTES', max(path.stat().st_size, other.stat().st_size)), \
+                ThreadPoolExecutor(1, thread_name_prefix='reader') as pool:
+            with patch.object(fdroid, stage, pause):
+                pending = pool.submit(fdroid.details, a, pkg)
+                try:
+                    self.assertTrue(decoded.wait(5))
+                    fdroid.set_enabled(a['id'], False)
+                finally:
+                    resume.set()
+                self.assertEqual(pending.result(5)['source'], a['id'])
+            self.assertFalse(fdroid.sources()[0]['enabled'])
+            self.assertEqual(fdroid.lookup(dict(a, enabled=False), [pkg]), {})
+            self.assertFalse(fdroid._indexes)
+            fdroid.details(a, pkg)  # another queued read with the earlier source descriptor
+            self.assertFalse(fdroid._indexes)
+            self.assertEqual(fdroid.details(b, pkg)['source'], b['id'])
+            self.assertEqual(list(fdroid._indexes), [b['id']])
+            fdroid.set_enabled(b['id'], False)
+            fdroid.set_enabled(a['id'], True)
+            self.assertTrue(fdroid.sources()[0]['enabled'])
+            self.assertEqual(fdroid.details(a, pkg)['source'], a['id'])
+            self.assertEqual(list(fdroid._indexes), [a['id']])
+
     def test_index_boundaries_and_eviction(self):
         a, _ = self.builtin()
         pkg = 'org.example.app'
