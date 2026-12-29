@@ -1872,7 +1872,7 @@ const savesToDevice = () => !!(window.frameApp && window.frameApp.saveImages);
 let devGen = 0;
 // Answers that don't depend on the headset (this computer's data, the catalogue, jobs).
 const HEADSET_FREE = /^\/api\/(power|devices|connection|host|setup|job|titles\/job|webinstall\/job|apk-versions|telemetry|contact|android\/(catalog|reports)|steam\/(search|browse|details))\b/;
-async function api(path, body, device, statusId) {
+async function api(path, body, device, statusId, inputCurrent) {
   // A Quest scan reads this computer's USB device. An import at the same URL writes to a Frame.
   const headsetFree = HEADSET_FREE.test(path) || (path === "/api/quest" && body === undefined);
   if (globalThis.frameStart?.waiting && !headsetFree) await frameStart.ready;
@@ -1880,8 +1880,9 @@ async function api(path, body, device, statusId) {
   // These two list reads use POST. Never replay an action such as Play or Show.
   const list = (path === "/api/panels" || path === "/api/media") && body?.action === "list";
   const gen = devGen, unnamed = (body === undefined || list) && !device && globalThis.frameStart?.wentOn;
+  // Input follows the selected headset across address edits. Its own guard also retires A-B-A.
   const checkGeneration = status => {
-    if (gen !== devGen && !headsetFree) {
+    if (gen !== devGen && !headsetFree && !inputCurrent?.()) {
       const err = new Error("Switched headsets");
       err.offline = err.stale = true;  // leave the panel for the new headset's answer
       err.status = status;

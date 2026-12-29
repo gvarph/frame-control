@@ -2100,3 +2100,85 @@ for (const switched of [false,true]) test(`uncertain Live click needs confirmed 
     assert.deepEqual(f.input.pad.queue,[{key:'x'}]);
   }
 });
+
+for (const phase of ['late down','lost down','acknowledged up','pad write']) {
+  test(`input survives an address edit on the same headset during ${phase}`,async()=>{
+    const p=latePage(), f=typingPage(p);
+    p.on('A'); f.input.padShow({state:'ready'});
+    const pad=phase==='pad write', up=phase==='acknowledged up';
+    if (pad) f.type();
+    else {
+      f.input.ctrlToggle(true);
+      const start=f.polls.shift();
+      if (up) { start.reply({state:'ready'}); await tick(); }
+      f.input.ctrlKeyEvent(29,true);
+      if (up) {
+        f.posts[0].reply({state:'ready',sent:true}); await tick();
+        f.input.ctrlKeyEvent(29,false);
+      } else { start.truncate(); await tick(); }
+    }
+    p.c.connUI.onConnection({...state('A'),route_generation:2});
+    f.events.viewerblur();
+    f.type();
+    assert.equal(f.posts.length,up?2:1);
+    if (phase==='lost down') f.posts[0].truncate();
+    else f.posts.at(-1).reply({state:'ready',sent:true});
+    await tick();
+    if (!pad) {
+      assert.ok(f.posts[1], 'release must reach the same headset');
+      assert.equal(f.posts[1].target,'A');
+      assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+      if (!up) { f.posts[1].reply({state:'ready',sent:true}); await tick(); }
+    }
+    assert.equal(f.input.ctrl.sending,false);
+    assert.equal(f.posts.length,pad?2:3);
+    assert.deepEqual(f.posts.at(-1).batch,[{key:'x'}]);
+    f.posts.at(-1).reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.input.pad.sending,false);
+    assert.equal(f.input.pad.queue.length,0);
+  });
+}
+
+for (const name of ['copy','undo']) for (const refused of [true,false]) {
+  test(`shortcut ${name} stays whole on retry, refused: ${refused}`,async()=>{
+    const p=latePage(), f=typingPage(p);
+    p.on('A'); f.input.padShow({state:'ready'});
+    const codes=[29,name==='copy'?46:44];
+    const chord=[...codes.map(keyCode=>({keyCode,down:true})),...codes.reverse().map(keyCode=>({keyCode,down:false}))];
+    f.input.padShortcut(name); f.type();
+    assert.deepEqual(f.posts[0].batch,chord);
+    if (refused) f.posts[0].reply({state:'error',sent:false});
+    else f.posts[0].disconnect();
+    await tick();
+    const retry=p.els.padOn.onclick();
+    f.polls.shift().reply({state:'ready'}); await retry;
+    assert.deepEqual(f.posts[1].batch, [...(refused?chord:chord.slice(2)),{key:'x'}]);
+    f.posts[1].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.posts.length,2);
+  });
+}
+
+test('lost captured modifier never retries the dependent key as a letter',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  f.input.padKeyState(29,true); f.input.padKeyState(46,true);
+  f.input.padKeyState(46,false); f.input.padKeyState(29,false);
+  f.type();
+  f.posts[0].disconnect(); await tick();
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  assert.deepEqual(f.posts[1].batch,[{keyCode:46,down:false},{keyCode:29,down:false},{key:'x'}]);
+});
+
+test('Live text refused during a handoff waits for an explicit restart',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlText('a'); f.input.ctrlText('b');
+  f.posts[0].reply({state:'error',sent:false}); await tick();
+  assert.equal(f.input.ctrl.on,false);
+  assert.equal(f.posts.length,1);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{text:'a'},{text:'b'}]);
+});

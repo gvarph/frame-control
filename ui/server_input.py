@@ -449,7 +449,8 @@ class InputAgent:
                                    **({"offline": True} if friendly else {})}
             return
         tunnels.add(proc)
-        with self.lock:
+        # Publish under the same lock that ties a batch and its holds to one process.
+        with _get("_route_lock"), self.lock:
             if self.launching == generation:
                 self.launching = None
             stale = self.generation != generation
@@ -645,11 +646,9 @@ def remote_input(body):
             # Refuse the WHOLE batch before sending its clicks/moves. The page
             # retains it and polls, so a retry cannot duplicate pointer events.
             return _get("pad_status")({"state": "waiting", "sent": False})
-        status = _get("_touch").send(touch)
-        if touch and not status.get("sent"):
+        status = _send_touch(body, "pad", touch, slow)
+        if (touch or slow) and not status.get("sent"):
             return status
-        if touch:
-            _get("_note_typed")(touch)
         if slow:
             _get("_queue_for_kde")(slow)
         # Poll at least once after accepting text, even if its worker finished
@@ -907,6 +906,7 @@ class TouchAgent(InputAgent):
 
     def __init__(self):
         super().__init__(source=_get("HERE") / "frame_touch.py", packages=[])
+        self.hold_proc, self.holds, self.owner = None, {}, None
 
     def close(self, proc):
         # EOF lets the helper release held keys/buttons in finally, including
@@ -931,6 +931,65 @@ class TouchAgent(InputAgent):
 _touch = TouchAgent()
 
 
+def _send_touch(body, tool, events, slow=()):
+    """Both tools share one ordered pipe. Called under the route and pad send locks."""
+    agent = _get("_touch")
+    proc = getattr(agent, "proc", None)
+    page = body.get("inputId")
+    if page is not None and (not isinstance(page, str) or not 0 < len(page) <= 64):
+        raise Failure("Invalid input window", 400)
+    owner = (tool, page)
+    # Holds belong to this process, not to its address or a particular renderer.
+    # An old client without a window id still has separate Live and pad streams.
+    if proc is None or getattr(agent, "hold_proc", None) is not proc:
+        agent.hold_proc, agent.holds, agent.owner = proc, {}, None
+    writing = slow or any(e.get("down") is not False for e in events)
+    if agent.holds and writing and owner != agent.owner:
+        releases = list(agent.holds.values())
+        if not agent.send(releases).get("sent"):
+            return {"state": "error", "sent": False, "message": "Couldn't release the previous controls. Try again."}
+        agent.holds.clear()
+        _get("_note_typed")(releases)
+
+    # A late release from a different window or an old worker must not lift
+    # another person's key. Within a batch, keep an intentional down/up pair.
+    held = agent.holds.copy() if owner == agent.owner else {}
+    batch = []
+    for event in events:
+        # Preserve a physical chord earlier in the same batch. Plain text is
+        # independent of captured keys, including on clients without a page id.
+        if "text" in event and held:
+            batch.extend(held.values())
+            held.clear()
+        if event.get("down") is False and event.get("key") not in held and event.get("button") not in held:
+            continue
+        for field in ("key", "button"):
+            if field in event:
+                code = event[field]
+                if event["down"]:
+                    held[code] = {field: code, "down": False}
+                else:
+                    held.pop(code, None)
+        batch.append(event)
+    if slow and held:
+        batch.extend(held.values())
+        held.clear()
+    if events and not batch:
+        return {**agent.status, "sent": True}
+    if any(e.get("down") and (held or "key" in e) for e in batch):
+        # KDE Connect types asynchronously. A later hold must not overtake it.
+        with _get("_kde_lock"):
+            if _get("_kde_queue") or _get("time").time() < _get("_kde_until"):
+                return {"state": "waiting", "sent": False}
+    status = agent.send(batch)
+    if status.get("sent"):
+        agent.holds, agent.owner = held, owner
+        _get("_note_typed")(batch)
+    if slow and not batch:
+        return {**status, "sent": True}
+    return status
+
+
 def remote_touch(body):
     """{"events": [...]} points, clicks, scrolls and types into the focused panel."""
     batch_limit = _get("INPUT_BATCH_LIMIT")
@@ -938,7 +997,9 @@ def remote_touch(body):
     if not isinstance(events, list) or len(events) > batch_limit:
         raise Failure(f"events must be a list of at most {batch_limit}", 400)
     validate = _get("touch_event")
-    return _get("_touch").send([validate(e) for e in events])
+    batch = [validate(e) for e in events]
+    with _get("_route_lock"), _get("_pad_send_lock"):
+        return _send_touch(body, "live", batch)
 
 
 def _on_route_change():

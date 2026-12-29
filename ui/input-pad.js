@@ -125,9 +125,18 @@
     // Single-headset pages are never marked and don't need a device header.
     const inputReady = () => !(win.frameStart?.waiting || win.frameStart?.wentOn) ||
       (!!win.connDevice && win.connDevice !== "none");
+    // An address edit invalidates status reads, but the input helper can survive.
+    // A new page or a headset switch (even A-B-A) starts a separate input stream.
+    const newInputId = () => globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+    let inputId = newInputId();
     function inputGuard() {
-      const device = win.connDevice, generation = shared.devGen;
-      return () => inputReady() && device === win.connDevice && generation === shared.devGen;
+      const device = win.connDevice, id = inputId, generation = shared.devGen;
+      // Without a name there is no evidence the route still points to the same headset.
+      return () => inputReady() && device === win.connDevice && id === inputId &&
+        (generation === shared.devGen || (!!device && device !== "none"));
+    }
+    function inputRequest(path, events, device = win.connDevice) {
+      return api(path, events ? { events, inputId } : undefined, device, undefined, inputGuard());
     }
     const waitingForDevice = "Wait for the headset name or choose a headset in Devices before typing.";
     let padComposition = null, ctrlComposition = null, lockRequest = null;
@@ -156,7 +165,7 @@
     let ctrlWrite = null, ctrlClosing = false, failedRelease = null;
     const releaseWarning = "Couldn't confirm that the Frame released the keys and buttons. Choose Try again before typing.";
     function sendControl(batch, device) {
-      const reply = api("/api/touch", { events: batch }, device);
+      const reply = inputRequest("/api/touch", batch, device);
       ctrlWrite = { batch, reply };
       return reply;
     }
@@ -177,7 +186,7 @@
       if (failed.retrying || failed.device !== win.connDevice) return;
       failed.retrying = true;
       const releases = ctrl.queue.filter(isRelease);
-      const result = await api("/api/touch", { events: releases }, failed.device).catch(() => null);
+      const result = await inputRequest("/api/touch", releases, failed.device).catch(() => null);
       if (failed !== failedRelease) return;
       failed.retrying = false;
       if (!current()) return;
@@ -285,7 +294,7 @@
     async function ctrlPoll(n, current = ctrlGuard()) {
       if (!ctrl.on || !current()) return;
       try {
-        const r = await api(n ? "/api/touch" : "/api/touch?start=1");
+        const r = await inputRequest(n ? "/api/touch" : "/api/touch?start=1");
         if (!current()) return;
         if (!validStatus(r) || (!n && r.state === "off")) return unreadableControl();
         ctrl.state = r.state; ctrl.message = r.message || "";
@@ -366,6 +375,7 @@
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
+          if (batch.some(e => e.text)) return unreadableControl();
           ctrl.queue.unshift(...batch.filter(isRelease));
           again = 2000;
         } else if (!r.sent) {
@@ -374,7 +384,7 @@
         }
       } catch (e) {
         if (!current()) return;
-        if (!refused(e)) return unreadableControl();
+        if (!refused(e) || batch.some(event => event.text)) return unreadableControl();
         ctrl.state = "error"; ctrl.message = e.message;
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
@@ -573,7 +583,7 @@
     }
 
     async function readPadStatus(start = false) {
-      const status = await api(start ? "/api/input?start=1" : "/api/input")
+      const status = await inputRequest(start ? "/api/input?start=1" : "/api/input")
         .catch(e => ({ state: "error", message: e.message }));
       if (validStatus(status) && !(start && status.state === "off")) return status;
       return { state: "error", message: "Couldn't check the keyboard. Choose Try again." };
@@ -652,6 +662,7 @@
     }
 
     function padReset() {
+      inputId = newInputId();
       padAttempt++;
       padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;
@@ -670,8 +681,21 @@
       // The write may have arrived even if the connection closed before headers.
       // Only a definite refusal permits replay of text or presses.
       if (sent === false) padKeep(events);
-      else if (sent !== true) padKeep(events.filter(e => e.singlerelease || (e.keyCode && e.down === false)));
+      else if (sent !== true) {
+        // A captured modifier can span POSTs. Retire dependent presses until
+        // its matching up, keeping releases and independently queued text.
+        const modifiers = new Set();
+        for (const e of events) if (PAD_MODIFIER_CODES.has(e.keyCode)) {
+          if (e.down) modifiers.add(e.keyCode); else modifiers.delete(e.keyCode);
+        }
+        if (modifiers.size) pad.queue = pad.queue.filter(e => {
+          if (e.keyCode && !e.down) modifiers.delete(e.keyCode);
+          return !(modifiers.size && e.keyCode && e.down);
+        });
+        padKeep(events.filter(e => e.singlerelease || (e.keyCode && e.down === false)));
+      }
       padShow({ state: "error", message: message || "Couldn't confirm delivery. Check the Frame before choosing Try again." });
+      if (sent !== true && sent !== false && (pad.keys.size || pad.held)) padStopCapture();
     }
 
     async function padFlush() {
@@ -682,7 +706,7 @@
       const current = inputGuard();
       const events = pad.queue.splice(0, 200);
       try {
-        const status = await api("/api/input", { events });
+        const status = await inputRequest("/api/input", events);
         if (!current()) return;
         if (!validStatus(status, true)) return failedPadWrite(events, status?.sent);
         if (!status.sent) padKeep(events);
@@ -748,9 +772,12 @@
 
     function padShortcut(name) {
       const codes = PAD_SHORTCUTS[name] || (/^F([1-9]|1[0-2])$/.test(name) ? [EVDEV[name]] : null);
-      if (!codes || pad.state !== "ready" || padKeyboardBusy()) return;
-      codes.forEach(code => padSend({ keyCode: code, down: true }));
-      [...codes].reverse().forEach(code => padSend({ keyCode: code, down: false }));
+      if (!inputReady() || !codes || pad.state !== "ready" || padKeyboardBusy()) return;
+      // The queue is empty. Submit the whole chord before starting its POST so
+      // losing a modifier request cannot leave a bare letter waiting for retry.
+      for (const keyCode of codes) pad.queue.push({ keyCode, down: true });
+      for (const keyCode of [...codes].reverse()) pad.queue.push({ keyCode, down: false });
+      padFlush();
     }
 
     function padLift(e) {
@@ -997,7 +1024,7 @@
         win.addEventListener("keydown", e => padPhysicalKey(e, true), true);
         win.addEventListener("keyup", e => padPhysicalKey(e, false), true);
         win.addEventListener("blur", () => { ctrlRelease(); padStopCapture(); });
-        win.addEventListener("pagehide", padStopCapture);
+        win.addEventListener("pagehide", () => { ctrlRelease(); padStopCapture(); });
       }
     }
 

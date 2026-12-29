@@ -675,6 +675,105 @@ class PadEvents(unittest.TestCase):
         self.assertEqual([e["key"] for e in out], [29, 42, 30, 30, 42, 29])
 
 
+class SharedInput(unittest.TestCase):
+    """The two tools, old clients and other windows write to the same helper."""
+
+    def setUp(self):
+        import server
+        self.s = server
+        self.agent = server.TouchAgent()
+        self.replace()
+        patch = mock.patch.multiple(server, _touch=self.agent, _typed_until=0.0, _kde_until=0.0,
+                                    _kde_queue=[], _kde_error=None, _kde_worker=[None])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def replace(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        self.agent.proc, self.agent.status = proc, {"state": "ready"}
+
+    def batches(self):
+        return [json.loads(call.args[0]) for call in self.agent.proc.stdin.write.call_args_list]
+
+    def live(self, *events, page="first"):
+        return self.s.remote_touch({"events": list(events), "inputId": page})
+
+    def pad(self, *events, page="first"):
+        return self.s.remote_input({"events": list(events), "inputId": page})
+
+    def test_handoff_releases_before_typing_in_either_direction(self):
+        for button in (False, True):
+            for reverse in (False, True):
+                for page in ("first", "second", None):
+                    self.replace()
+                    down = {"button": "left", "down": True} if button else {"key": 29, "down": True}
+                    if reverse:
+                        self.pad({"singlehold": True} if button else {"keyCode": 29, "down": True})
+                        result = self.live({"text": "x"}, page=page)
+                    else:
+                        self.live(down)
+                        result = self.pad({"key": "x"}, page=page)
+                    self.assertTrue(result["sent"])
+                    self.assertEqual(self.batches(), [[down], [{**down, "down": False}], [{"text": "x"}]])
+
+    def test_other_window_preserves_its_own_hold_against_late_cleanup(self):
+        down = {"key": 29, "down": True}
+        up = {**down, "down": False}
+        self.live(down)
+        self.live(down, page="next")
+        self.assertTrue(self.live(up)["sent"])
+        self.live({"key": 46, "down": True}, {"key": 46, "down": False}, page="next")
+        self.live(up, page="next")
+        self.assertEqual(self.batches(), [[down], [up], [down],
+                                          [{"key": 46, "down": True}, {"key": 46, "down": False}], [up]])
+
+    def test_legacy_live_and_keyboard_are_separate_streams(self):
+        down = {"key": 29, "down": True}
+        self.s.remote_touch({"events": [down]})
+        self.s.remote_input({"events": [{"key": "x"}]})
+        self.assertEqual(self.batches(), [[down], [{"key": 29, "down": False}], [{"text": "x"}]])
+
+    def test_chord_stays_modified_when_unrelated_text_follows_in_same_batch(self):
+        self.pad({"keyCode": 29, "down": True})
+        self.pad({"keyCode": 46, "down": True}, {"keyCode": 46, "down": False},
+                 {"keyCode": 29, "down": False}, {"key": "x"})
+        self.assertEqual(self.batches(), [[{"key": 29, "down": True}],
+                                          [{"key": 46, "down": True}, {"key": 46, "down": False},
+                                           {"key": 29, "down": False}, {"text": "x"}]])
+
+    def test_refused_press_does_not_create_a_hold(self):
+        with mock.patch.object(self.agent, "send", return_value={"sent": False, "state": "starting"}):
+            self.assertFalse(self.live({"key": 29, "down": True})["sent"])
+        self.pad({"key": "x"})
+        self.assertEqual(self.batches(), [[{"text": "x"}]])
+
+    def test_replaced_helper_never_gets_old_release(self):
+        self.live({"button": "left", "down": True})
+        self.replace()
+        self.assertTrue(self.live({"button": "left", "down": False})["sent"])
+        self.pad({"key": "x"})
+        self.assertEqual(self.batches(), [[{"text": "x"}]])
+
+    def test_failed_release_stops_text_until_recovery(self):
+        down = {"key": 29, "down": True}
+        self.live(down)
+        with mock.patch.object(self.agent.proc.stdin, "write", side_effect=BrokenPipeError) as write:
+            self.assertFalse(self.pad({"key": "x"})["sent"])
+            self.assertEqual(json.loads(write.call_args.args[0]), [{"key": 29, "down": False}])
+        self.assertTrue(self.pad({"key": "x"})["sent"])
+        self.assertEqual(self.batches(), [[down], [{"key": 29, "down": False}], [{"text": "x"}]])
+
+    def test_unicode_waits_for_release_and_no_new_hold_can_overtake_it(self):
+        self.live({"key": 29, "down": True})
+        with mock.patch.object(self.s, "_start_kde_locked"):
+            self.assertTrue(self.pad({"key": "é"})["sent"])
+            self.assertEqual(self.batches()[-1], [{"key": 29, "down": False}])
+            self.assertFalse(self.live({"button": "left", "down": True})["sent"])
+            self.assertEqual(self.s._kde_queue, [{"key": "é"}])
+            self.assertEqual(len(self.batches()), 2)
+
+
 class PadDelivery(unittest.TestCase):
     """remote_input's promises: "sent" means the whole batch is taken; accents go once, in order."""
 

@@ -99,10 +99,11 @@
   the same SSH alias. If a keyboard check fails or its reply is cut
   short, waiting text stays on this computer until you choose **Try again**
   for the same headset. If delivery is uncertain, check the headset before
-  typing again. Frame Control won't resend the attempted text. If a reply
-  is lost, Live Control releases any keys or buttons that might still be
-  held before the keyboard can type. If that fails, choose **Try again**
-  to release them first. Long pastes keep all their unsent lines for retry.
+  typing again. Frame Control won't resend the attempted text. Live Control
+  and the keyboard release held keys and buttons before another window
+  types, even after a lost reply, reload or address edit. If that fails,
+  choose **Try again** to release them first. **Send shortcut** sends the
+  whole combination together. Long pastes keep all their unsent lines for retry.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list
