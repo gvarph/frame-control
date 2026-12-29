@@ -115,7 +115,10 @@
   a different app, return to the original app and choose **Check app and
   resume**. That check applies to the waiting text. You can type in another
   app afterward and use Headset view even when Desktop lists no panels.
-  A waiting click keeps the pointer movement that came before it.
+  A waiting click keeps the pointer movement that came before it, including
+  when the trackpad has captured your mouse. If delivery is uncertain,
+  waiting clicks are canceled. After restarting Control, a new paste gets
+  its own app check when the previous focus is out of date.
   Control checks the app again before continuing an interrupted paste.
   If Control can't start, turn it on again. Long pastes keep all
   their unsent lines for retry. Live Control keeps every key press and

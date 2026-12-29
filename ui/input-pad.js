@@ -67,6 +67,23 @@
   const isMove = e => Object.keys(e).every(k => k === "dx" || k === "dy");
 
   const MOVE_LIMIT = 2000; // per axis, matching INPUT_MOVE_LIMIT on the server
+  function relativeMoves(dx, dy) {
+    // Split before the helper clamps either axis. Keep fractional pad deltas.
+    const steps = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / MOVE_LIMIT);
+    if (steps <= 1) return [{ dx, dy }];
+    const moves = [];
+    let x = 0, y = 0;
+    for (let i = 1; i <= steps; i++) {
+      // Round cumulative endpoints, not individual steps, so they add up
+      // exactly even after /api/input rounds each delta to hundredths.
+      const nextX = i === steps ? dx : Math.round(dx * i / steps);
+      const nextY = i === steps ? dy : Math.round(dy * i / steps);
+      moves.push({ dx: nextX - x, dy: nextY - y });
+      x = nextX; y = nextY;
+    }
+    return moves;
+  }
+
   function ctrlKeepable(events, buttons = new Set(), combine) {
     const out = [];
     for (const e of events) {
@@ -427,13 +444,13 @@
       const busy = ctrl.sending || ctrlClosing || !!failedRelease;
       const original = headsetFocus.get(text);
       const unknown = original && !original.window && !textStarting;
-      const canConfirm = unknown && helperFocus && !helperFocus.stale && !helperFocus.window &&
+      const canConfirm = unknown && !original.lookup && helperFocus && !helperFocus.stale && !helperFocus.window &&
         getView() === "headset" && !getDesk().shown;
       const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
         !textStarting && !busy && !focusCheck;
       const missingDisplay = original?.window && !original.display;
       const recheck = original?.window && original.display && getView() === "headset" && !getDesk().shown;
-      const canResume = ready && !missingDisplay && (matches || canConfirm);
+      const canResume = ready && !original?.lookup && !missingDisplay && (matches || canConfirm);
       if ($("ctrlCheckFocus")) {
         $("ctrlCheckFocus").hidden = !recheck || !ctrl.on || matches;
         $("ctrlCheckFocus").disabled = !ready;
@@ -463,10 +480,12 @@
       focusMessage = "";
     }
 
-    async function readFocus() {
+    async function readFocus(fresh = false) {
       const result = await api("/api/panels", undefined, win.connDevice).catch(() => null);
-      if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels) ||
-          !Number.isSafeInteger(result.focus) || result.focus <= 0 || typeof result.focus_display !== "string" ||
+      if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels)) return null;
+      // Only a fresh entry can use a confirmed absence of a Desktop panel.
+      if (fresh && result.focus === null && !result.panels.length) return { window: null };
+      if (!Number.isSafeInteger(result.focus) || result.focus <= 0 || typeof result.focus_display !== "string" ||
           !result.focus_display || !result.panels.some(p => p?.window === result.focus &&
             p.display === result.focus_display && p.focused === true)) return null;
       return { window: result.focus, display: result.focus_display };
@@ -497,7 +516,9 @@
 
     async function checkAndResume(automatic = false) {
       const text = ctrl.queue.find(e => e.text), target = headsetFocus.get(text);
-      if (!ctrl.on || (!automatic && !textPaused) || !target?.window || !target.display || textStarting || ctrl.sending ||
+      const fresh = automatic && target?.lookup && target === helperFocus;
+      if (!ctrl.on || (!automatic && !textPaused) || (!fresh && (!target?.window || !target.display)) ||
+          textStarting || ctrl.sending ||
           (!automatic && !["ready", "waiting"].includes(ctrl.state)) || failedRelease || focusCheck ||
           getView() !== "headset" || getDesk().shown) return;
       const current = ctrlGuard();
@@ -508,7 +529,7 @@
         pauseForFocus("Couldn't check the app. Try again or discard the text.");
       }, 25000);
       ctrlShow();
-      const focus = await readFocus();
+      const focus = await readFocus(fresh);
       if (focusCheck !== request || !current()) return;
       clearFocusCheck();
       if (request.paused !== textPaused || !ctrl.on || ctrl.queue.find(e => e.text) !== text ||
@@ -516,7 +537,14 @@
       if (!focus || report !== lastReport) {
         return pauseForFocus("Couldn't confirm the original app. Return to it and try again, or discard the text.");
       }
-      confirmFocus(focus);
+      if (fresh) {
+        // Only this attempt's fresh chunks share the placeholder. A restart
+        // creates another one and cannot attach old input to a later app.
+        if (helperFocus !== target) return pauseForFocus("The app changed. Check it before typing again.");
+        Object.assign(target, focus, { lookup: false });
+        if (!focus.window) rememberFocus(target);
+        else confirmFocus(target);
+      } else confirmFocus(focus);
       if (!textTargetMatches(text)) return pauseForFocus("Return to the original app and check again.");
       needsFocusCheck = false;
       textPaused = false;
@@ -606,7 +634,7 @@
                 focusMessage = "Couldn't confirm the original app. Return to it and try again, or discard the text.";
               }
             } else {
-              helperFocus = { window: null };
+              helperFocus = { window: null, lookup: true };
             }
           }
           clearTimer(startDeadline);
@@ -700,9 +728,11 @@
         return;
       }
       checkText();
-      if (needsFocusCheck && !textPaused && !textStarting && !focusCheck && ctrl.queue[0]?.text) {
+      if (!textPaused && !textStarting && !focusCheck && ctrl.queue[0]?.text) {
         const target = headsetFocus.get(ctrl.queue[0]);
-        if (target?.window && target.display) return checkAndResume(true);
+        if ((target?.lookup && target === helperFocus) || (needsFocusCheck && target?.window && target.display)) {
+          return checkAndResume(true);
+        }
         needsFocusCheck = false;
       }
       // Only releases of existing holds may pass a pending app check.
@@ -794,12 +824,7 @@
       const out = [];
       if (ctrl.move) { out.push(ctrl.move); ctrl.move = null; }
       if (ctrl.rel[0] || ctrl.rel[1]) {
-        const [dx, dy] = ctrl.rel.map(Math.round);
-        const steps = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / MOVE_LIMIT);
-        for (let i = 1; i <= steps; i++) {
-          out.push({ dx: Math.round(dx * i / steps) - Math.round(dx * (i - 1) / steps),
-            dy: Math.round(dy * i / steps) - Math.round(dy * (i - 1) / steps) });
-        }
+        out.push(...relativeMoves(Math.round(ctrl.rel[0]), Math.round(ctrl.rel[1])));
         ctrl.rel = [0, 0];
       }
       if (out.length) ctrlSend(out);
@@ -1053,22 +1078,34 @@
       padShow(status);
     }
 
+    const capturedMoves = new WeakSet();
+    const padClick = e => e.singlehold || e.singleclick || e.doubleclick || e.rightclick || e.middleclick;
     function padSend(event) {
       if (!inputReady()) return;
       const releasing = event.singlerelease || (event.keyCode && event.down === false);
-      const room = pad.queue.length < 200 || releasing || "keyCode" in event || "key" in event || "specialKey" in event;
+      const capturedPointer = pad.captured && (isMove(event) || padClick(event));
+      const room = capturedPointer || pad.queue.length < 200 || releasing ||
+        "keyCode" in event || "key" in event || "specialKey" in event;
       const reconnecting = ["starting", "pairing", "installing", "waiting"].includes(pad.state) && room;
       const release = releasing && pad.state !== "off";
-      if (pad.state !== "ready" && !(reconnecting && !isMove(event)) && !release) return;
-      const last = pad.queue[pad.queue.length - 1];
-      if (last && isMove(last) && isMove(event)) { last.dx = (last.dx || 0) + (event.dx || 0); last.dy = (last.dy || 0) + (event.dy || 0); }
-      else pad.queue.push(event);
+      if (pad.state !== "ready" && !(reconnecting && (capturedPointer || !isMove(event))) && !release) return;
+      if (isMove(event)) {
+        for (const move of relativeMoves(event.dx || 0, event.dy || 0)) {
+          const last = pad.queue[pad.queue.length - 1];
+          const merged = !pad.held && last && isMove(last) && combineMoves(last, move);
+          if (pad.captured) capturedMoves.add(merged || move);
+          if (merged) pad.queue[pad.queue.length - 1] = merged;
+          else pad.queue.push(move);
+        }
+      } else pad.queue.push(event);
       padFlush();
     }
 
     function padKeep(events) {
-      // The 200-event limit applies to each POST in padFlush, not the unsent tail.
-      pad.queue = [...events, ...pad.queue].filter(e => !isMove(e));
+      // A definite refusal covers the entire batch, including movement.
+      // A click or drag may be in a later POST. Never strip its displacement.
+      const queue = [...events, ...pad.queue];
+      pad.queue = queue.some(padClick) ? queue : queue.filter(e => !isMove(e) || capturedMoves.has(e));
     }
 
     function padReset() {
@@ -1103,6 +1140,12 @@
           if (e.keyCode && !e.down) modifiers.delete(e.keyCode);
           return !(modifiers.size && e.keyCode && e.down);
         });
+        if (events.some(e => isMove(e) || padClick(e))) {
+          // The pointer may already have moved. A second movement or a
+          // queued click could land elsewhere after an explicit retry.
+          if (pad.queue.some(padClick)) toast("Pointer position uncertain. Waiting clicks were canceled.", true);
+          pad.queue = pad.queue.filter(e => !isMove(e) && !padClick(e));
+        }
         padKeep(events.filter(e => e.singlerelease || (e.keyCode && e.down === false)));
       }
       padShow({ state: "error", message: message || "Couldn't confirm delivery. Check the Frame before choosing Try again." });

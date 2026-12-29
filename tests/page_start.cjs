@@ -3199,7 +3199,9 @@ test('fresh Headset starts work without Desktop panels after recovery',async()=>
     const click=f.posts.at(-1);
     assert.deepEqual(click.batch,[{button:'left',down:true},{button:'left',down:false}]);
     click.reply({...f.cached,sent:true});await tick();
-    f.paste('native');assert.deepEqual(f.posts.at(-1).batch,[{text:'native'}]);
+    f.paste('native');
+    f.checks.shift().reply({focus:null,panels:[]});await tick();
+    assert.deepEqual(f.posts.at(-1).batch,[{text:'native'}]);
     f.posts.at(-1).reply({...f.cached,sent:true});await tick();
   }
 });
@@ -3364,4 +3366,196 @@ test('a changed destination cancels a deferred drag but keeps the original butto
   f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
   assert.deepEqual(f.posts[4].batch,[{button:'left',down:false}]);
   assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+for(const when of ['before','after','split','drag','large','second refusal']) {
+  test(`captured motion and click stay ordered through KDE waiting: ${when}`,async()=>{
+    const {f,key}=waitingCapture();
+    if(when!=='before')await tick();
+    if(when==='split'){
+      for(let i=0;i<99;i++){key('KeyB',true);key('KeyB',false);}
+    }
+    const x=when==='large'?4400:80;
+    const move=movementX=>f.events.padAreapointermove({movementX,movementY:0});
+    move(x);
+    f.events.padAreamousedown({button:0});
+    if(when==='drag'){move(45);move(-10);}
+    f.events.padAreamouseup({button:0});
+    await tick();
+    const ready=async()=>{
+      const poll=f.timers.at(-1)();f.polls.shift().reply({state:'ready'});await poll;
+    };
+    await ready();
+    f.posts.shift();
+    if(when==='second refusal'){
+      f.posts.shift().reply({state:'waiting',sent:false});await tick();await ready();
+    }
+    let at=0;const buttons=[],keys=[],sizes=[],path=[];
+    while(f.posts.length){
+      const post=f.posts.shift();sizes.push(post.count);
+      assert.ok(post.count<=200);
+      for(const e of post.batch){
+        if('dx' in e){assert.ok(Math.abs(e.dx)<=2000);at+=e.dx;path.push(at);}
+        if(e.keyCode)keys.push(e.keyCode);
+        if(e.singlehold||e.singlerelease)buttons.push([!!e.singlehold,at]);
+      }
+      post.reply({state:'ready',sent:true});await tick();
+    }
+    if(when==='split')assert.deepEqual(sizes,[200,3]);
+    if(when==='drag')assert.deepEqual(path,[80,125,115]);
+    assert.deepEqual(buttons,[[true,x],[false,when==='drag'?115:x]]);
+    assert.deepEqual(keys,[30,30,...Array(when==='split'?198:0).fill(48)]);
+  });
+}
+
+test('captured motion lost before acknowledgement cancels the click but keeps releases and text',async()=>{
+  const p=latePage(),warnings=[],f=typingPage(p,null,{},m=>warnings.push(m));
+  p.on('A');f.input.padShow({state:'ready'});
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  f.doc.pointerLockElement=p.els.padArea;f.events.docpointerlockchange();
+  f.events.padAreamousedown({button:0});
+  f.posts[0].reply({state:'ready',sent:true});await tick();
+  f.events.padAreapointermove({movementX:80,movementY:0});
+  f.events.padAreamouseup({button:0});f.events.padAreamousedown({button:2});f.type();
+  f.posts[1].disconnect();await tick();
+  assert.equal(f.input.pad.state,'error');
+  assert.match(warnings.join(' ')+p.els.padHint.textContent,/cancel/i);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'});await retry;
+  assert.deepEqual(f.posts[2].batch,[{singlerelease:true},{key:'x'}]);
+});
+
+test('captured motion and click cannot follow a headset handoff and return',async()=>{
+  const {p,f}=waitingCapture();await tick();
+  f.events.padAreapointermove({movementX:80,movementY:0});
+  f.events.padAreamousedown({button:0});f.events.padAreamouseup({button:0});
+  const poll=f.timers.at(-1)();p.on('B');p.on('A');
+  f.polls.shift().reply({state:'ready'});await poll;
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.input.pad.captured,false);
+});
+
+async function emptyRestart(){
+  const f=await completedRecovery();
+  f.input.ctrlToggle(false);await f.start(f.cached);
+  assert.equal(f.checks.length,0);
+  f.paste('b'.repeat(100)+'second line\n');
+  assert.equal(f.posts.length,2);
+  assert.equal(f.checks.length,1);
+  return f;
+}
+
+for(const change of ['same','window','display','missing']){
+  test(`second interrupted paste checks the app at entry and recovery: ${change}`,async()=>{
+    const f=await emptyRestart();
+    f.input.ctrlTap(28);
+    f.checks.shift().reply(panelFocus());await tick();
+    assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100),window:7,display:':1'}]);
+    f.input.ctrlToggle(false);
+    f.posts[2].reply({...f.cached,sent:true});await tick();
+    await f.start(f.cached);
+    f.checks.shift().reply(change==='missing'?{focus:null,panels:[]}:
+      panelFocus(change==='window'?8:7,change==='display'?':2':':1'));await tick();
+    if(change!=='same'){
+      assert.equal(f.posts.length,3);
+      assert.equal(f.ctrlPending.hidden,false);
+      assert.equal(f.ctrlResume.disabled,true);
+      const retry=f.ctrlCheckFocus.onclick();f.checks.shift().reply(panelFocus());await retry;
+    }
+    assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:7,display:':1'}]);
+    f.posts[3].reply({...f.cached,sent:true});await tick();
+    assert.equal(f.posts.length,4);
+    assert.equal(f.input.ctrl.queue.length,0);
+  });
+}
+
+for(const end of ['off','A-B-A','failure','timeout','away and back']) {
+  test(`second interrupted paste cannot inherit a late entry check after ${end}`,async()=>{
+    const f=await emptyRestart(),check=f.checks.shift();
+    if(end==='A-B-A'){f.p.on('B');f.p.on('A');}
+    if(end==='off'){f.input.ctrlToggle(false);await f.start(f.cached);f.checks.shift().reply(panelFocus(8));await tick();}
+    if(end==='timeout')f.deadlines.at(-1)();
+    if(end==='away and back'){f.show('flat',8);f.show();}
+    if(end==='failure')check.disconnect();else check.reply(panelFocus());
+    await tick();
+    assert.equal(f.posts.length,2);
+    if(end!=='A-B-A'){
+      assert.equal(f.ctrlPending.hidden,false);
+      f.ctrlDiscard.onclick();
+    }
+    assert.equal(f.input.ctrl.queue.length,0);
+  });
+}
+
+test('captured motion for a held button survives Escape before a definite refusal',async()=>{
+  const p=latePage(),f=typingPage(p);
+  p.on('A');f.input.padShow({state:'ready'});
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  f.doc.pointerLockElement=p.els.padArea;f.events.docpointerlockchange();
+  f.events.padAreamousedown({button:0});
+  f.posts.shift().reply({state:'ready',sent:true});await tick();
+  f.events.padAreapointermove({movementX:42,movementY:0});
+  f.input.padStopCapture();
+  f.posts.shift().reply({state:'waiting',sent:false});await tick();
+  const poll=f.timers.at(-1)();f.polls.shift().reply({state:'ready'});await poll;
+  assert.deepEqual(f.posts[0].batch,[{dx:42,dy:0},{singlerelease:true}]);
+});
+
+test('a missing entry reply cannot be confirmed as a native app',async()=>{
+  const f=await emptyRestart();
+  f.checks.shift().disconnect();await tick();
+  assert.equal(f.ctrlResume.disabled,true);
+  f.ctrlResume.onclick();await tick();
+  assert.equal(f.posts.length,2);
+  f.ctrlDiscard.onclick();f.paste('retry');
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus(8));await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'retry',window:8,display:':1'}]);
+});
+
+test('captured motion at the end of one refused POST stays ahead of the next click',async()=>{
+  const {f,key}=waitingCapture();await tick();
+  for(let i=0;i<98;i++){key('KeyB',true);key('KeyB',false);}
+  key('KeyC',true);
+  f.events.padAreapointermove({movementX:80,movementY:0});
+  f.events.padAreamousedown({button:0});f.events.padAreamouseup({button:0});
+  key('KeyC',false);
+  const ready=async()=>{
+    const poll=f.timers.at(-1)();f.polls.shift().reply({state:'ready'});await poll;
+  };
+  await ready();
+  assert.equal(f.posts[1].count,200);
+  assert.deepEqual(f.posts[1].batch.at(-1),{dx:80,dy:0});
+  f.posts[1].reply({state:'waiting',sent:false});await tick();await ready();
+  assert.deepEqual(f.posts[2].batch,f.posts[1].batch);
+  f.posts[2].reply({state:'ready',sent:true});await tick();
+  assert.deepEqual(f.posts[3].batch,[{singlehold:true},{singlerelease:true},{keyCode:46,down:false}]);
+});
+
+test('a second interrupted paste in a different app stays with the new window and display',async()=>{
+  const f=await emptyRestart();
+  f.checks.shift().reply(panelFocus(8,':2'));await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100),window:8,display:':2'}]);
+  f.input.ctrlToggle(false);f.posts[2].truncate();await tick();
+  await f.start(f.cached);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlResume.disabled,true);
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus(8,':2'));await resume;
+  assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:8,display:':2'}]);
+});
+
+test('second interrupted paste stays unbound after a native entry and a later named panel',async()=>{
+  const f=await emptyRestart();
+  f.checks.shift().reply({focus:null,panels:[]});await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100)}]);
+  f.input.ctrlToggle(false);f.posts[2].reply({...f.cached,sent:true});await tick();
+  await f.start(f.cached);f.checks.shift().reply(panelFocus(8));await tick();
+  f.ctrlResume.onclick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlResume.disabled,true);
+  f.ctrlDiscard.onclick();
+  assert.equal(f.input.ctrl.queue.length,0);
 });
