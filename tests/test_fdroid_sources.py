@@ -339,6 +339,83 @@ class Repositories(unittest.TestCase):
         self.assertNotEqual(fdroid.details(source, pkg)['name'], 'Previous')
         self.assertEqual(rows[pkg]['name'], 'Previous')
 
+    def test_expired_reader_finishing_after_publication_does_not_refresh_again(self):
+        self.check_expired_reader('close')
+
+    def test_refresh_publishing_between_stat_and_scheduling_does_not_refresh_again(self):
+        self.check_expired_reader('stat')
+
+    def check_expired_reader(self, pause):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager
+        from apk_sources import search
+
+        source, path = self.builtin()
+        source.update(name='Fixture', kind='fdroid')
+        pkg = 'org.example.app'
+        saved = json.loads(path.read_bytes())
+        fresh = saved['apps'][pkg]['name']
+        saved['apps'][pkg]['name'] = 'Previous'
+        fdroid._write(path, saved)
+        os.utime(path, (1, 1))
+        fetching, publish = threading.Event(), threading.Event()
+        closed, resume = threading.Event(), threading.Event()
+        original_open, original_stat = Path.open, Path.stat
+        requests = []
+
+        def fetch(url, *args, **kwargs):
+            requests.append(url.rsplit('/', 1)[-1])
+            if len(requests) > 2:
+                raise OSError('redundant refresh')
+            fetching.set()
+            self.assertTrue(publish.wait(10))
+            self.fetch(url, *args, **kwargs)
+
+        def hold(file, stage):
+            if (stage == pause and file == path and threading.current_thread().name.startswith('reader')
+                    and not closed.is_set()):
+                closed.set()
+                self.assertTrue(resume.wait(10))
+
+        @contextmanager
+        def delayed_open(file, *args, **kwargs):
+            with original_open(file, *args, **kwargs) as stream:
+                yield stream
+            hold(file, 'close')
+
+        def delayed_stat(file, *args, **kwargs):
+            result = original_stat(file, *args, **kwargs)
+            hold(file, 'stat')
+            return result
+
+        self.fetch_mock.side_effect = fetch
+        with patch.object(search, 'modules', return_value=([fdroid], [])), \
+                patch.object(fdroid, 'sources', return_value=[source]), patch.object(search, 'overrides', return_value={}), \
+                patch.object(Path, 'open', delayed_open), patch.object(Path, 'stat', delayed_stat), \
+                ThreadPoolExecutor(1, thread_name_prefix='reader') as pool:
+            try:
+                self.assertEqual(search.details(source['id'], pkg)['name'], 'Previous')
+                self.assertTrue(fetching.wait(10))
+                refresh = fdroid._refreshing[source['id']]
+                second = pool.submit(search.details, source['id'], pkg)
+                self.assertTrue(closed.wait(10))
+                publish.set()
+                refresh.join(10)
+                self.assertFalse(refresh.is_alive())
+                self.assertFalse(fdroid.stale(source))
+            finally:
+                publish.set()
+                resume.set()
+            name = second.result(10)['name']
+            extra = fdroid._refreshing.get(source['id'])
+            if extra:
+                extra.join(10)
+            listings = [search.search(query=pkg, source=source['id']) for _ in range(2)]
+            seen = [(r['apps'][0]['name'], r['sources'][0]['stale']) for r in listings]
+            self.assertEqual((requests, name, seen),
+                             (['entry.jar', 'index-v2.json'], fresh, [(fresh, False)] * 2))
+
     def test_artwork_v1_and_v2_survives_source_cache(self):
         source = self.add()
         for version in ('v1', 'v2'):
@@ -681,6 +758,15 @@ class Repositories(unittest.TestCase):
         self.assertTrue(fdroid.stale(source))
         self.assertNotIn(source['id'], fdroid._refreshing)  # failed refresh waits before retrying
         self.assertEqual(self.fetch_mock.call_count, calls)
+        self.fetch_mock.side_effect = self.fetch
+        with patch.object(fdroid.time, 'time', return_value=fdroid._retry_at[source['id']] + 1):
+            fdroid.details(source, 'org.example.app')
+            refresh = fdroid._refreshing.get(source['id'])
+            if refresh is not None:
+                refresh.join(5)
+        self.assertFalse(fdroid.stale(source))
+        self.assertEqual(fdroid.details(source, 'org.example.app')['version_code'], 2)
+        self.assertEqual(self.fetch_mock.call_count, calls + 2)
 
     def test_cached_index_does_not_cross_pins(self):
         source = self.add()

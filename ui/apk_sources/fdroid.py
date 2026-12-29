@@ -38,6 +38,7 @@ _load_locks = {}
 _refreshing = {}  # source id -> background refresh thread
 _retry_at = {}  # source id -> time before which a failed refresh isn't retried
 _stale = set()  # source ids currently served from an expired index
+_publication = 0  # retry an expired read if a refresh completed during it
 MAX_AGE = 86400
 # Published by the repository operators; a user repository without a pin uses TOFU.
 FDROID_PIN = '43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab'
@@ -653,6 +654,7 @@ def _packages(source, cache, raw, wanted):
             offsets = old[2]
         else:
             _indexes.pop(key, None)
+            del old  # Release the superseded bytes and offsets before decoding a replacement.
             if not _fits(raw):
                 return None
             offsets = None
@@ -705,10 +707,14 @@ def stale(source):
     return source['id'] in _stale
 
 
-def _refresh_later(source):
+def _refresh_later(source, publication=None):
+    """False means the reader must recheck its snapshot before marking it stale."""
     with _LOCK:
+        if publication is not None and publication != _publication:
+            return False
+        _stale.add(source['id'])
         if source['id'] in _refreshing or time.time() < _retry_at.get(source['id'], 0):
-            return
+            return True
         def run():
             try:
                 _load(source, force=True)
@@ -726,6 +732,7 @@ def _refresh_later(source):
             if _refreshing.get(source['id']) is thread:
                 _refreshing.pop(source['id'], None)
         raise
+    return True
 
 
 def _source_lock(source_id):
@@ -735,17 +742,28 @@ def _source_lock(source_id):
 
 def _load(source, force=False, auth=None, *, wanted=None):
     """auth: a login to use instead of the saved one (while adding, before anything is saved)."""
+    global _publication
     if not isinstance(source.get('id'), str) or not re.fullmatch(r'[a-z0-9-]+', source['id']):
         raise SourceError('invalid source id')
     _url(source['url'], source.get('fingerprint'))
     auth = auth or _login(source)
     cache = frame_host.cache_dir('apk-sources', source['id'] + '.json')
-    found = None if force else _cached(source, cache, wanted)
-    if found:
-        if found[2]:  # expired: serve it now, marked stale, and refresh without blocking anyone
-            _stale.add(source['id'])
-            _refresh_later(source)
-        return found[:2]
+    while not force:
+        found = _cached(source, cache, wanted)
+        if not found:
+            break
+        if not found[2]:
+            return found[:2]
+        # A CLI or background refresh may have replaced the file. Never apply
+        # its timestamp to old bytes. Check for publication during stat as well.
+        publication = _publication
+        try:
+            if time.time() - cache.stat().st_mtime < MAX_AGE:
+                continue
+        except OSError:
+            break
+        if _refresh_later(source, publication):
+            return found[:2]
     with _source_lock(source['id']):
         found = None if force else _cached(source, cache, wanted)  # another caller may have just loaded it
         if found and not found[2]:
@@ -784,7 +802,9 @@ def _load(source, force=False, auth=None, *, wanted=None):
                     _write(cache, {'version': CACHE_VERSION, 'url': source['url'], 'fingerprint': pin, 'apps': apps})
                     _forget(source['id'])
                     _accept(source, timestamp, v2)
-                _stale.discard(source['id'])
+                with _LOCK:
+                    _publication += 1
+                    _stale.discard(source['id'])
                 return apps, pin
         except SourceLimited as e:
             raise _limited(source, e) from e
