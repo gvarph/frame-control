@@ -360,9 +360,9 @@
     // first usable report can fill it in. A restart gets a different object.
     function observeFocus(status) {
       if (status.stale) {
-        // Fresh relative input can continue, but this report cannot authorize
-        // any retained input or supply a destination for a previous start.
-        if (!helperFocus?.lookup) helperFocus = { window: null, stale: true };
+        // Pointer input can continue. The next fresh Headset paste needs
+        // its own app check, even after switching views or discarding text.
+        if (!helperFocus?.lookup) helperFocus = { window: null, lookup: true };
         return;
       }
       if (status.state !== "ready") return;
@@ -370,9 +370,9 @@
         helperFocus = { window: status.focus, display: status.display };
         if (textStarting && !startupFocus.window) Object.assign(startupFocus, helperFocus);
       } else if (!helperFocus || ("focus" in status && helperFocus.window)) {
-        // A genuinely unnamed focus is valid for fresh input in this start
-        // only. An interrupted paste needs the user to check the app again.
-        helperFocus = { window: null };
+        // A cleared focus is inconclusive. Preserve the legacy behavior
+        // only for helpers that omit the field entirely.
+        helperFocus = { window: null, lookup: "focus" in status };
       }
     }
 
@@ -445,7 +445,7 @@
       const original = headsetFocus.get(text);
       const unknown = original && !original.window && !textStarting;
       const canConfirm = unknown && !original.lookup && !original.native && helperFocus &&
-        !helperFocus.lookup && !helperFocus.stale && !helperFocus.window && getView() === "headset" && !getDesk().shown;
+        !helperFocus.lookup && !helperFocus.window && getView() === "headset" && !getDesk().shown;
       const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
         !textStarting && !busy && !focusCheck;
       const missingDisplay = original?.window && !original.display;
@@ -1311,7 +1311,7 @@
       if ($("ctrlDiscard")) $("ctrlDiscard").onclick = () => {
         if (!textPaused || ctrlClosing || ctrlWrite?.batch.some(e => e.text)) return;
         ctrl.queue = ctrl.queue.filter(e => !e.text);
-        if (!textStarting && ctrl.on && ctrlMode() === "rel" && (!helperFocus || helperFocus.lookup)) {
+        if (!textStarting && ctrl.on && (!helperFocus || helperFocus.lookup)) {
           helperFocus = { window: null, lookup: true };
         }
         needsFocusCheck = false;

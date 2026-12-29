@@ -117,8 +117,10 @@
   app afterward and use Headset view even when Desktop lists no panels.
   A waiting click keeps the pointer movement that came before it, including
   when the trackpad has captured your mouse. If delivery is uncertain,
-  waiting clicks are canceled. After restarting Control, a new paste gets
-  its own app check when the previous focus is out of date. You can type
+  waiting clicks are canceled. Headset view checks the app before a new
+  paste if the previous focus is out of date, even after switching views
+  or discarding text. An interrupted paste won't resume on a different
+  display just because the window ID matches. You can type
   in a native app with Desktop panels open behind it. If the check fails
   before any text goes out, choose **Check app and resume** to try again.
   Control checks the app again before continuing an interrupted paste.

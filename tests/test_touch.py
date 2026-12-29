@@ -151,6 +151,17 @@ class Apply(unittest.TestCase):
         self.assertFalse(self.t.STALE[0])
         self.assertEqual(self.said[-1][1].get("stale"), None)
 
+    def test_clearing_stale_after_a_display_switch_never_republishes_cached_focus(self):
+        for event in ({"dx": 3, "dy": 0}, {"fx": 0.5, "fy": 0.5, "window": 7, "display": ":1"}):
+            with self.subTest(event=event):
+                gs = FakeGamescope()
+                self.focused["display"] = ":1"
+                panel = self.t.apply(gs, {"fx": 0.5, "fy": 0.5, "window": 99, "display": ":1"}, None)
+                self.focused["display"] = ":0"
+                self.t.apply(gs, event, panel)
+                self.assertEqual(self.said[-1][1].get("display"), ":0")
+                self.assertEqual(self.t.STALE[0], "window" in event)
+
     def test_stale_survives_a_bare_release(self):
         gs = FakeGamescope()
         panel = self.t.apply(gs, {"button": "left", "down": True, "window": 99, "display": ":1"}, None)
@@ -428,6 +439,53 @@ class FindingPanels(unittest.TestCase):
                                  [(7, ":1", True)])
                 self.assertEqual(result["focus_kind"], "named")
                 self.assertIsNone(self.t.DEADLINE[0])
+
+    def test_only_the_reported_display_can_supply_focus(self):
+        t = self.t
+        self.plasma_on(":0")
+        display = (":0", "GAMESCOPE_FOCUS_DISPLAY")
+        for value in ([0x313A], [0x41], []):
+            with self.subTest(value=value):
+                self.props[display] = value
+                self.assertIsNone(t.focus()["window"])
+                listing = t.panels()
+                self.assertEqual(listing["focus_kind"], "unknown")
+                self.assertIsNone(listing["focus"])
+                self.assertEqual([(p["display"], p["focused"]) for p in listing["panels"]], [(":0", False)])
+        del self.props[display]  # older gamescope without a display property
+        self.assertEqual(t.focus()["display"], ":0")
+        self.assertEqual(t.panels()["focus_kind"], "named")
+
+    def test_wrong_display_cannot_authorize_a_targeted_write_or_startup(self):
+        t = self.t
+        self.plasma_on(":0")
+        self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x313A]
+        self.assertEqual(t.focus_now(), (4194307, ":1"))
+        gs = FakeGamescope()
+        event = {"text": "second line\n", "window": 4194307, "display": ":0"}
+        with mock.patch.object(t, "say") as say, mock.patch.object(t, "STALE", [False]):
+            panel = t.apply(gs, event, {"window": 4194307, "display": ":0", "_at": time.time()})
+            self.assertEqual(gs.calls, [])
+            say.assert_called_once_with("ready", focus=None, display=None, stale=True)
+            self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x303A]
+            t.apply(gs, event, panel)
+            self.assertEqual(gs.calls, [("text", "second line\n")])
+        self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x313A]
+        with mock.patch.object(t, "Gamescope", return_value=gs), mock.patch.object(t, "say") as say, \
+                mock.patch.object(t.sys, "argv", ["frame_touch.py"]), mock.patch.object(t.sys, "stdin") as stdin, \
+                mock.patch.object(t.select, "select", return_value=([42], [], [])), \
+                mock.patch.object(t.os, "read", return_value=b""):
+            stdin.fileno.return_value = 42
+            self.assertEqual(t.main(), 0)
+            say.assert_called_once_with("ready", focus=None, display=None)
+
+    def test_tiny_duplicate_does_not_prove_native_focus(self):
+        self.plasma_on(":0")
+        self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x313A]
+        self.windows[(":0", 4194307)]["width"] = 1
+        for display in self.t.displays():
+            self.windows[(display, "root")] = {"width": 1280, "height": 720}
+        self.assertEqual(self.t.panels()["focus_kind"], "unknown")
 
     def test_same_id_on_another_display_is_listed_without_focus(self):
         result = self.x_lookup("collision")

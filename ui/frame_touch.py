@@ -266,8 +266,12 @@ def focus(props=None, probe=None):
     app, pid = next(((a, p) for w, a, p in focusable(props) if w == window), (None, None))
     display = focus_display(props)
     probe = probe or window_info
-    info = probe(display, window) if display else None
-    if info:
+    if "GAMESCOPE_FOCUS_DISPLAY" in props:
+        # Window IDs are local to an X server. An unreadable display or
+        # window never permits substituting another server's matching ID.
+        info = probe(display, window) if display else None
+        if not info:
+            return {"window": None}
         root = probe(display, "root") or {}
         panel = {"window": window, "display": display, **info,
                  "root": [root.get("width", info["width"]), root.get("height", info["height"])]}
@@ -276,22 +280,22 @@ def focus(props=None, probe=None):
     return {**panel, "app": app} if panel else {"window": None}
 
 
-def _focus_kind(props, now, found, failed, probe):
+def _focus_kind(props, resolved, found, failed, probe):
     """Named focus needs a positive match. Native focus needs a complete search."""
     focused = props.get("GAMESCOPE_FOCUSED_WINDOW", [])
     windows = props.get("GAMESCOPE_FOCUSABLE_WINDOWS", [])
     if len(focused) != 1 or not focused[0] or len(windows) % 3 or focused[0] not in windows[::3]:
         return "unknown"
     reported = focus_display(props)
-    if props.get("GAMESCOPE_FOCUS_DISPLAY") and not reported:
+    if "GAMESCOPE_FOCUS_DISPLAY" in props and not reported:
         return "unknown"
-    if now.get("window"):
+    if focused[0] in resolved:
         # A positive match on the reported display survives an unrelated
         # failure. Without a display, a failed probe could hide a duplicate.
         if failed and (not reported or (reported, "root") in failed):
             return "unknown"
         return "named" if any(p["focused"] for p in found) else "unknown"
-    if failed or any(p["window"] == focused[0] for p in found) or not shutil.which("xwininfo"):
+    if failed or not shutil.which("xwininfo"):
         return "unknown"
     # Both a missing id and an inaccessible display can give exit 1. Verify
     # every candidate display independently before concluding native focus.
@@ -313,6 +317,7 @@ def panels(limit=None):
     props, found, unfound = {}, [], 0
     target = (None, None)
     kind, late, failed = "unknown", False, set()
+    resolved = set()  # even an X window too small for Capture rules out native focus
 
     def probe(display, window):
         # An unreadable or hidden window is not evidence of native focus.
@@ -320,7 +325,10 @@ def panels(limit=None):
         if (display, window) in failed:
             return None
         try:
-            return window_info(display, window)
+            info = window_info(display, window)
+            if info and window != "root":
+                resolved.add(window)
+            return info
         except PanelReadError:
             failed.add((display, window))
             return None
@@ -329,10 +337,7 @@ def panels(limit=None):
         budget()
         props = gamescope()[1]
         now = focus(props, probe)
-        # A fallback on another X server may have the same numeric id.
-        # Keep it available for Capture without marking it as in use.
-        if focus_display(props) in (None, now.get("display")):
-            target = (now.get("window"), now.get("display"))
+        target = (now.get("window"), now.get("display"))
         for window, app, pid in focusable(props):
             panel = locate(window, pid, probe)
             unfound += panel is None
@@ -340,7 +345,7 @@ def panels(limit=None):
                     not any(f["window"] == window and f["display"] == panel["display"] for f in found):
                 panel.pop("root", None)
                 found.append({**panel, "app": app, "focused": (window, panel["display"]) == target})
-        outcome = _focus_kind(props, now, found, failed, probe)
+        outcome = _focus_kind(props, resolved, found, failed, probe)
         budget()  # the final lookup may have exhausted the deadline
         kind = outcome
     except OutOfTime:
@@ -609,7 +614,7 @@ def apply(gs, event, panel):
     if "window" in event:
         if panel and acts and focus_now() == (panel.get("window"), panel.get("display")):
             pass  # still the same panel (its geometry is re-read on the usual one-second schedule)
-        elif acts or not panel or time.time() - panel.get("_at", 0) > 1 or aimed_elsewhere(event, panel):
+        elif acts or STALE[0] or not panel or time.time() - panel.get("_at", 0) > 1 or aimed_elsewhere(event, panel):
             panel = {**focus(), "_at": time.time()}
     stale = aimed_elsewhere(event, panel) if "window" in event else False
     if stale and not (event.get("down") is False and ("button" in event or "key" in event)):
@@ -621,6 +626,10 @@ def apply(gs, event, panel):
         # Anything that goes through (a trackpad move names no panel) means caught up: stop re-syncing.
         # A bare release doesn't: the page leaves the panel off releases, so it says nothing about focus.
         STALE[0] = False
+        if "window" not in event:
+            # Relative input didn't check the cached panel. Refresh it once
+            # before publishing a new focus observation for the next paste.
+            panel = {**focus(), "_at": time.time()}
         say("ready", focus=(panel or {}).get("window"), display=(panel or {}).get("display"))
     if "fx" in event and panel and panel.get("window"):
         gs.move_to(*to_root(panel, number(event["fx"], 1), number(event["fy"], 1)))

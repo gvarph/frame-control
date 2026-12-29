@@ -3289,6 +3289,8 @@ test('fresh Headset text never reuses a recovered pin after delayed stale feedba
   f.input.ctrlSend([{dx:5,dy:1}]);
   f.posts[3].reply({state:'ready',sent:true,stale:true,focus:8,display:':1',focusRevision:2});await tick();
   f.paste('fresh');
+  assert.equal(f.posts.length,4);
+  f.checks.shift().reply(nativeFocus());await tick();
   assert.deepEqual(f.posts[4].batch,[{text:'fresh'}]);
   f.posts[4].reply({state:'ready',sent:true,focus:8,display:':1',focusRevision:3});await tick();
   assert.equal(f.posts.length,5);
@@ -3864,4 +3866,74 @@ for(const focus of [7,8])test(`stale Live startup clears on the first write with
     f.checks.shift().reply(panelFocus());await retry;
   }
   assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'second line\n'}]);
+});
+
+async function staleDesktopEntry(){
+  const p=latePage(),desk={loaded:true,shown:null,focus:':1/7'};
+  let view='flat';
+  const f=typingPage(p,null,{getView:()=>view,getDesk:()=>desk,deskPanel:()=>({window:7,display:':1'})});
+  p.on('A');f.input.ctrlToggle(true);
+  f.polls.shift().reply(staleReady);await tick();
+  view='headset';f.input.ctrlShow();
+  assert.equal(f.checks.length,0);
+  f.input.ctrlText('a'.repeat(100)+'second line\n');
+  assert.equal(f.posts.length,0);
+  assert.equal(f.checks.length,1);
+  return {...f,p,...p.els};
+}
+
+for(const origin of ['Desktop','discard'])test(`fresh paste checks stale focus after ${origin}`,async()=>{
+  let f;
+  if(origin==='Desktop')f=await staleDesktopEntry();
+  else{
+    f=await staleEntry(true);
+    const old=f.checks.shift();
+    await f.toggle();f.toggle();f.polls.shift().reply(staleReady);await tick();
+    f.ctrlDiscard.onclick();
+    f.paste('a'.repeat(100)+'second line\n');
+    old.reply(panelFocus(8));await tick();
+    assert.equal(f.posts.length,0);
+    assert.equal(f.checks.length,1);
+  }
+  const request=f.checks.shift();
+  assert.equal(request.target,'A');
+  request.reply(panelFocus());await tick();
+  assert.deepEqual(f.posts[0].batch,[{window:7,display:':1',text:'a'.repeat(100)}]);
+  f.posts[0].reply({...staleReady,sent:true});await tick();
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'second line\n'}]);
+  f.posts[1].reply({state:'ready',sent:true,focus:7,display:':1',focusRevision:3});await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.equal(f.posts.length,2);
+});
+
+test('stale Desktop entry never types after a headset switch during the check',async()=>{
+  const f=await staleDesktopEntry();
+  const old=f.checks.shift();
+  f.p.on('B');f.p.on('A');
+  old.reply(panelFocus());await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+test('stale Desktop entry cannot send an uncertain chunk or its suffix to a different display',async()=>{
+  const f=await staleDesktopEntry();
+  f.checks.shift().reply(panelFocus());await tick();
+  f.posts[0].disconnect();await tick();
+  f.input.ctrlToggle(true);f.polls.shift().reply(staleReady);await tick();
+  f.checks.shift().reply(panelFocus(7,':0'));await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,true);
+  const retry=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await retry;
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'second line\n'}]);
+});
+
+test('a stale clear with no observed app cannot authorize a fresh paste',async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  f.input.ctrlSend([{dx:1,dy:0}]);
+  f.posts[0].reply({state:'ready',sent:true,focus:null,display:null,focusRevision:2});await tick();
+  f.paste('fresh');
+  assert.equal(f.posts.length,1);
+  f.checks.shift().reply(panelFocus(7,':0'));await tick();
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':0',text:'fresh'}]);
 });
