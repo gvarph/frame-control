@@ -110,7 +110,7 @@
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
     const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
-      ctl: null, filling: null, device: null, generation: null, batch: 1 };
+      ctl: null, filling: null, retryFailed: false, device: null, generation: null, batch: 1 };
     const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
@@ -529,6 +529,7 @@
 
     function stopThumbs() {
       shots.fill++;
+      shots.retryFailed = false;
       shots.ctl?.abort();
       shots.ctl = null;
     }
@@ -552,6 +553,11 @@
       let got;
       try {
         got = await api("/api/shots");
+        // A broken response body can arrive as an error object even on HTTP 200.
+        // Don't interpret missing fields as a headset change or an empty gallery.
+        if (!Array.isArray(got?.shots) || got.shots.some(s => typeof s?.id !== "string" || !s.id)) {
+          throw new Error("Couldn't read the screenshot list. Refresh to try again.");
+        }
       } catch (e) {
         if (gen === shots.gen) {
           if (dirty && (!quiet || shots.sig === null)) dirty.shots = true;
@@ -568,7 +574,11 @@
       ({ shots: shots.list, folder: shots.folder } = got);
       const sig = JSON.stringify(shots.list.map(s => [s.id, s.saved, shotApp(s.appid)]));
       if (sig !== shots.sig) { shots.sig = sig; drawShots(); }
-      else if (quiet && shots.filling) return;
+      else if (shots.filling) {
+        // Aborting the browser fetch doesn't stop an SSH read already in progress.
+        if (!quiet) shots.retryFailed = true;
+        return;
+      }
       fillThumbs(quiet);
     }
 
@@ -649,6 +659,10 @@
             img.alt = "Preview failed"; img.dataset.failed = 1;
           }
         }
+      }
+      if (current() && shots.retryFailed) {
+        shots.retryFailed = false;
+        return loadPreviews(false, run, signal);
       }
     }
 

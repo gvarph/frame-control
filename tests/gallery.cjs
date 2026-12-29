@@ -11,7 +11,7 @@ function packet(data) {
   return new Response(data, { headers });
 }
 
-function fixture(n, reply, legacy = false) {
+function fixture(n, reply, legacy = false, list) {
   let images, active = 0, peak = 0;
   const win = { connDevice: 'a' }, requests = [], live = new Set();
   const grid = { set innerHTML(html) {
@@ -27,7 +27,7 @@ function fixture(n, reply, legacy = false) {
   };
   const ui = mount({
     window: win, document: doc, $: id => id === 'shotGrid' ? grid : null, bind: false, startPolling: false,
-    api: async () => listing,
+    api: list ? path => list(path, listing) : async () => listing,
     URL: {
       createObjectURL(blob) { const url = URL.createObjectURL(blob); live.add(url); return url; },
       revokeObjectURL(url) { assert.ok(live.delete(url)); URL.revokeObjectURL(url); },
@@ -84,6 +84,57 @@ test('first preview is independent, then bounded batches, no warm rereads', asyn
   await f.verify();
 });
 
+test('manual refreshes share a slow preview and queue just one pass over failures', async () => {
+  for (const fail of [false, true]) {
+    let release;
+    const f = fixture(4, () => {
+      if (!release) return new Promise(resolve => { release = resolve; });
+    });
+    await f.ui.loadShots();
+    for (let i = 0; i < 3; i++) await f.ui.loadShots();
+    await f.ui.loadShots(true);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].signal.aborted, false);
+    release(fail ? new Response('{}', {status: 502}) : undefined);
+    await f.ui.shots.filling;
+    const ids = f.listing.shots.map(s => s.id);
+    assert.deepEqual(f.requests.map(r => r.ids), [ids.slice(0, 1), ids.slice(1), ...(fail ? [[ids[0]]] : [])]);
+    await f.verify();
+  }
+});
+
+test('a broken HTTP 200 list and subsequent polls preserve the working gallery', async () => {
+  const html = require('node:fs').readFileSync(require.resolve('../ui/index.html'), 'utf8');
+  const source = html.match(/async function api\(path,[\s\S]+?\n\}/)[0];
+  let poll = 0, body;
+  const api = require('node:vm').runInNewContext(source + '\napi', {
+    window: {connDevice: 'a'}, UI_KEY: '1', devGen: 0,
+    fetch: async () => {
+      if (++poll !== 2) return Response.json(body);
+      let started = false;
+      return new Response(new ReadableStream({pull(controller) {
+        if (started) return controller.error(Error('connection dropped'));
+        started = true;
+        controller.enqueue(Buffer.from('{'));
+      }}));
+    },
+  });
+  const f = fixture(68, () => poll === 3 ? new Response('{}', {status: 502}) : null,
+    false, (path, listing) => { body = listing; return api(path); });
+  await f.load();
+  const images = f.images, urls = images.map(img => img.src), listing = f.ui.shots.list;
+  for (let i = 0; i < 3; i++) {
+    await f.load(true);
+    assert.equal(f.images, images);
+    assert.deepEqual(f.images.map(img => img.src), urls);
+    assert.equal(f.live.size, 68);
+    assert.equal(f.requests.length, 4);
+    if (!i) assert.equal(f.ui.shots.list, listing);
+  }
+  assert.equal(poll, 4);
+  await f.verify();
+});
+
 test('older server, missing endpoint, truncated frames and connection loss recover serially', async () => {
   for (const mode of ['legacy', 'absent', 'corrupt', 'lost', 'persistent']) {
     let batches = 0;
@@ -134,7 +185,9 @@ test('a slow batch cannot retry or publish after a switch or same-device redraw'
     assert.ok(old[0].src);
     assert.equal(f.requests.length, 2);
     await f.ui.loadShots(true);
+    await f.ui.loadShots();
     assert.equal(f.requests.length, 2);
+    assert.equal(f.requests[1].signal.aborted, false);
     if (move) {
       f.ui.resetShots();
       f.win.connDevice = f.listing.device = 'b';
