@@ -53,6 +53,7 @@
       typeof reply.state === "string" && (reply.state === "error" || Object.hasOwn(PAD_STATES, reply.state)) &&
       (!("queued" in reply) || (Number.isSafeInteger(reply.queued) && reply.queued >= 0)) &&
       (reply.focus == null || (Number.isSafeInteger(reply.focus) && reply.focus >= 0)) &&
+      (!("focusRevision" in reply) || (Number.isSafeInteger(reply.focusRevision) && reply.focusRevision > 0)) &&
       (reply.display == null || typeof reply.display === "string") &&
       (!("message" in reply) || typeof reply.message === "string") &&
       (!("stale" in reply) || typeof reply.stale === "boolean") &&
@@ -175,7 +176,7 @@
       // A fresh recovery check can disagree with the running helper's cached
       // status. Pin the actual write too, so the helper checks focus at use.
       const events = batch.map(e => {
-        if (!pinned.has(e) && !(verifiedFocus && e.text)) return e;
+        if (!pinned.has(e)) return e;
         const target = headsetFocus.get(e);
         if (!target?.window || !target.display || isRelease(e)) return e;
         return { ...e, window: target.window, display: target.display };
@@ -226,9 +227,11 @@
         if (write) {
           const result = await write.reply.catch(e => refused(e) ? { sent: false } : null);
           if (!current()) return;
-          if (result?.sent === false) ctrl.queue.unshift(...write.batch.filter(e => e.text));
-          else recordHolds(write.batch, result?.sent === true);
-          if (result?.stale) stalePanel(write.batch, result.sent);
+          if (result?.sent === false) {
+            ctrl.queue.unshift(...write.batch.filter(e => e.text));
+            if (write.batch.some(e => e.text)) needsFocusCheck = true;
+          } else recordHolds(write.batch, result?.sent === true);
+          if (result?.stale && !olderReport(result)) stalePanel(write.batch, result.sent);
         }
         if (!remoteHolds.size) return;
         // Bypass the ordinary queue so no text or clicks can follow these releases.
@@ -290,14 +293,35 @@
     // Keep the destination even after the final text is acknowledged. These
     // same event objects survive a definite refusal and the ensuing retry.
     const pinned = new WeakSet(), retired = new WeakSet();
-    let startDeadline, focusCheck, verifiedFocus, focusMessage = "";
+    let startDeadline, focusCheck, focusMessage = "", needsFocusCheck = false;
+    let lastReport = null, verifiedFocus = null;
+
+    // A panel check supersedes a helper snapshot, not just a batch of text.
+    // Keep that distinction across idle periods and Control restarts. Older
+    // helpers without revisions can only be compared by window and display.
+    function olderReport(status) {
+      return status.focusRevision && lastReport?.revision && status.focusRevision < lastReport.revision;
+    }
+
+    function acceptReport(status) {
+      if (olderReport(status)) return false;
+      if (!("focus" in status) && !status.stale) return true;
+      const revision = status.focusRevision;
+      if (lastReport && status.focus === lastReport.window && status.display === lastReport.display &&
+          !!status.stale === lastReport.stale && (!revision || revision === lastReport.revision)) return !verifiedFocus;
+      if (status.state === "ready" || status.stale) {
+        lastReport = { window: status.focus, display: status.display, revision, stale: !!status.stale };
+        verifiedFocus = null;
+      }
+      return true;
+    }
 
     function orderedInput(event) {
       return event.text || pinned.has(event);
     }
 
     function actionChanged(event, status) {
-      if (!event.down && !pinned.has(event)) return false;
+      if (event.text || (!event.down && !pinned.has(event))) return false;
       const target = headsetFocus.get(event) || event;
       if (!textTargetMatches(event) || status?.stale ||
           (target.window && status && "focus" in status &&
@@ -384,8 +408,8 @@
       if ($("ctrlType")) $("ctrlType").disabled = textPaused;
       if ($("ctrlPending")) $("ctrlPending").hidden = !textPaused;
       if ($("ctrlCheckFocus")) $("ctrlCheckFocus").hidden = true;
-      if (!textPaused || !text || getView() !== "headset" || getDesk().shown) clearFocusCheck();
-      if (textPaused || (!text && !ctrl.queue.some(orderedInput) && !ctrlWrite)) verifiedFocus = null;
+      if (!text || getView() !== "headset" || getDesk().shown ||
+          (focusCheck && (focusCheck.text !== text || focusCheck.paused !== textPaused))) clearFocusCheck();
       if (!textPaused || !text) return;
       const busy = ctrl.sending || ctrlClosing || !!failedRelease;
       const original = headsetFocus.get(text);
@@ -425,33 +449,54 @@
       focusMessage = "";
     }
 
-    async function checkAndResume() {
+    async function readFocus() {
+      const result = await api("/api/panels", undefined, win.connDevice).catch(() => null);
+      if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels) ||
+          !Number.isSafeInteger(result.focus) || result.focus <= 0 || typeof result.focus_display !== "string" ||
+          !result.focus_display || !result.panels.some(p => p?.window === result.focus &&
+            p.display === result.focus_display && p.focused === true)) return null;
+      return { window: result.focus, display: result.focus_display };
+    }
+
+    function confirmFocus(focus) {
+      helperFocus = verifiedFocus = focus;
+      // Delivery can span many POSTs. A later helper report may replace
+      // the observation, but it must not remove a pending chunk's target.
+      for (const e of ctrl.queue) if (e.text) pinned.add(e);
+    }
+
+    function pauseForFocus(message) {
+      clearFocusCheck();
+      textPaused = true;
+      needsFocusCheck = false;
+      focusMessage = message;
+      ctrlShow();
+    }
+
+    async function checkAndResume(automatic = false) {
       const text = ctrl.queue.find(e => e.text), target = headsetFocus.get(text);
-      if (!ctrl.on || !textPaused || !target?.window || !target.display || textStarting || ctrl.sending ||
-          !["ready", "waiting"].includes(ctrl.state) || failedRelease || focusCheck ||
+      if (!ctrl.on || (!automatic && !textPaused) || !target?.window || !target.display || textStarting || ctrl.sending ||
+          (!automatic && !["ready", "waiting"].includes(ctrl.state)) || failedRelease || focusCheck ||
           getView() !== "headset" || getDesk().shown) return;
       const current = ctrlGuard();
-      const request = focusCheck = {};
+      const request = focusCheck = { text, paused: textPaused };
+      const report = lastReport;
       request.timer = setTimer(() => {
         if (focusCheck !== request) return;
-        clearFocusCheck();
-        focusMessage = "Couldn't check the app. Try again or discard the text.";
-        ctrlShow();
+        pauseForFocus("Couldn't check the app. Try again or discard the text.");
       }, 25000);
       ctrlShow();
-      const result = await api("/api/panels", undefined, win.connDevice).catch(() => null);
+      const focus = await readFocus();
       if (focusCheck !== request || !current()) return;
       clearFocusCheck();
-      if (!textPaused || !ctrl.on || ctrl.queue.find(e => e.text) !== text ||
+      if (request.paused !== textPaused || !ctrl.on || ctrl.queue.find(e => e.text) !== text ||
           getView() !== "headset" || getDesk().shown) return;
-      if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels) ||
-          result.focus !== target.window || result.focus_display !== target.display ||
-          !result.panels.some(p => p?.window === target.window && p.display === target.display && p.focused === true)) {
-        focusMessage = "Couldn't confirm the original app. Return to it and try again, or discard the text.";
-        return ctrlShow();
+      if (!focus || report !== lastReport) {
+        return pauseForFocus("Couldn't confirm the original app. Return to it and try again, or discard the text.");
       }
-      verifiedFocus = { cached: helperFocus };
-      helperFocus = target;
+      confirmFocus(focus);
+      if (!textTargetMatches(text)) return pauseForFocus("Return to the original app and check again.");
+      needsFocusCheck = false;
       textPaused = false;
       ctrlShow();
       ctrlFlush();
@@ -472,6 +517,7 @@
       let warn = false;
       if (!t.ok) { text = t.why; warn = true; }
       else if (ctrl.state === "error") { text = ctrl.message || "Control isn't working"; warn = true; }
+      else if (focusCheck) text = "Checking the app in use…";
       else if (ctrl.state === "starting" || textStarting) text = "Connecting…";
       b.textContent = text;
       b.classList.toggle("warn", warn);
@@ -485,6 +531,7 @@
       if (ctrl.on) return;
       if (!inputReady()) return toast(waitingForDevice, true);
       if (failedRelease) return retryRelease(() => ctrlToggle(true));
+      needsFocusCheck = ctrl.queue.some(e => e.text);
       textStarting = true;
       startupFocus = {};
       helperFocus = null;
@@ -513,8 +560,20 @@
           // A startup reply can contradict a still-visible Desktop picture.
           const mismatch = text?.window && "focus" in r &&
             (r.focus !== text.window || (r.display && r.display !== text.display));
-          if (text && (r.stale || mismatch)) stalePanel([text]);
-          observeFocus(r);
+          if (acceptReport(r)) {
+            if (text && (r.stale || mismatch)) stalePanel([text]);
+            observeFocus(r);
+          } else if (!helperFocus && verifiedFocus) {
+            // An existing helper can repeat the same snapshot on start. Don't
+            // use it to bind new text or to authorize an interrupted paste.
+            const report = lastReport;
+            const focus = await readFocus();
+            if (!current()) return;
+            if (!focus || report !== lastReport) return stopControl("Couldn't check the app. Turn Control on to try again.");
+            confirmFocus(focus);
+            if (!startupFocus.window) Object.assign(startupFocus, focus);
+            needsFocusCheck = false;
+          }
           clearTimer(startDeadline);
           textStarting = false;
         }
@@ -533,7 +592,7 @@
       ctrlAttempt++;
       clearTimer(startDeadline);
       clearFocusCheck();
-      verifiedFocus = null;
+      needsFocusCheck = false;
       textStarting = false;
       ctrlClosing = finishing;
       if (!finishing) { ctrlWrite = failedRelease = helperFocus = null; remoteHolds.clear(); }
@@ -567,18 +626,17 @@
         if (!e) continue;
         if (!isRelease(e)) {
           if (ctrlMode() === "rel") headsetFocus.set(e, textStarting ? startupFocus : helperFocus || startupFocus);
-          if (!e.text && (ctrl.queue.some(orderedInput) || ctrlWrite?.batch.some(orderedInput))) pinned.add(e);
+          if (e.text ? verifiedFocus : ctrl.queue.some(orderedInput) || ctrlWrite?.batch.some(orderedInput)) pinned.add(e);
         }
         ctrl.queue.push(e);
       }
       if (textPaused) cancelTextActions();
-      // A paste can exceed the motion backlog limit. Keep every unsent
-      // chunk and avoid rescanning the whole queue for each line of text.
-      if (ctrl.queue.length > 300 && events.some(e => !e.text)) {
-        const q = ctrlKeepable(ctrl.queue), keep = new Set();
-        q.forEach((e, i) => { if (e.text || isRelease(e) || i >= q.length - 200) keep.add(i); });
-        for (const i of [...keep]) if (i > 0 && "button" in q[i] && q[i].down !== false && "fx" in q[i - 1]) keep.add(i - 1);
-        ctrl.queue = q.filter((e, i) => keep.has(i));
+      // Trim motion independently of text and physical transitions.
+      // ctrlKeepable also keeps the position preceding each click.
+      if (ctrl.queue.length > 300 && events.some(e => isMoveEvent(e) || e.scroll)) {
+        const q = ctrlKeepable(ctrl.queue);
+        let scrolls = q.filter(e => e.scroll).length;
+        ctrl.queue = q.filter(e => !e.scroll || scrolls-- <= 200);
       }
       ctrlFlush();
     }
@@ -592,9 +650,13 @@
         return;
       }
       checkText();
-      // Wait in FIFO order for the start check. Only releases of existing
-      // holds may pass the paste, never the second half of a queued tap.
-      const blocked = textPaused || (textStarting && ctrl.queue.some(e => e.text));
+      if (needsFocusCheck && !textPaused && !textStarting && !focusCheck && ctrl.queue[0]?.text) {
+        const target = headsetFocus.get(ctrl.queue[0]);
+        if (target?.window && target.display) return checkAndResume(true);
+        needsFocusCheck = false;
+      }
+      // Only releases of existing holds may pass a pending app check.
+      const blocked = textPaused || !!focusCheck || (textStarting && ctrl.queue.some(e => e.text));
       let queue = ctrl.queue;
       if (blocked) {
         if (!remoteHolds.size) return;
@@ -610,7 +672,7 @@
       const current = ctrlGuard();
       let n = 0, chars = 0;
       while (n < queue.length && n < 200 && (n === 0 || chars + (queue[n].text?.length || 0) <= 100)) {
-        if (chars && !queue[n].text) break;
+        if (n && !!queue[0].text !== !!queue[n].text) break;
         if (queue[n].text && !textTargetMatches(queue[n])) break;
         chars += queue[n].text?.length || 0;
         n++;
@@ -625,18 +687,18 @@
         if (!validStatus(r, true)) return stopControl();
         if (r.sent) recordHolds(batch);
         else {
+          // Presses can queue before the first waiting reply arrives.
+          // Protect their destinations beyond the current 200-event batch.
           for (const e of batch) if (e.down) pinned.add(e);
+          for (const e of ctrl.queue) if (e.down) pinned.add(e);
+          if (batch.some(e => e.text)) needsFocusCheck = true;
         }
-        // Sending to the pipe does not refresh its last focus report. A
-        // matching read-only check wins over that exact cached value.
-        const cached = verifiedFocus?.cached;
-        if (!cached || r.stale || r.focus !== cached.window || r.display !== cached.display) {
-          if (cached && "focus" in r) verifiedFocus.cached = null;
+        if (acceptReport(r)) {
           observeFocus(r);
           for (const e of batch) actionChanged(e, r);
+          if (r.stale) stalePanel(batch, r.sent);
         }
         ctrl.state = r.state; ctrl.message = r.message || "";
-        if (r.stale) stalePanel(batch, r.sent);
         if (!r.sent && r.state === "error") {
           if (typing) return stopControl(r.message || "Input stopped. Turn Control on to try again.");
           ctrl.queue.unshift(...batch.filter(isRelease));
@@ -947,6 +1009,7 @@
 
     function padReset() {
       inputId = newInputId();
+      lastReport = verifiedFocus = null;
       padAttempt++;
       padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;
@@ -1101,7 +1164,7 @@
 
     function bindEvents() {
       if ($("ctrlBtn")) $("ctrlBtn").onclick = () => ctrlToggle(!ctrl.on);
-      if ($("ctrlCheckFocus")) $("ctrlCheckFocus").onclick = checkAndResume;
+      if ($("ctrlCheckFocus")) $("ctrlCheckFocus").onclick = () => checkAndResume();
       if ($("ctrlResume")) $("ctrlResume").onclick = () => {
         if (!checkText()) return;
         const target = headsetFocus.get(ctrl.queue.find(e => e.text));
@@ -1121,6 +1184,7 @@
       if ($("ctrlDiscard")) $("ctrlDiscard").onclick = () => {
         if (!textPaused || ctrlClosing || ctrlWrite?.batch.some(e => e.text)) return;
         ctrl.queue = ctrl.queue.filter(e => !e.text);
+        needsFocusCheck = false;
         ctrlShow();
         ctrlFlush();
       };

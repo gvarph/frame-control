@@ -2620,9 +2620,13 @@ for(const restart of [false,true]) test(`Live Enter stays after the whole paste 
   }
   f.paste(' new');f.enter();
   assert.equal(f.posts.length,1);
-  if(restart)await f.ready(7);
-  else {f.posts[0].reply({state:'ready',sent:true});await tick();}
-  assert.deepEqual(f.posts[1].batch,[{text:'suffix'},{text:' new'}]);
+  if(restart){
+    await f.ready(7);
+    assert.equal(f.posts.length,1);
+    f.checks.shift().reply(panelFocus());await tick();
+  } else {f.posts[0].reply({state:'ready',sent:true});await tick();}
+  const expected=['suffix',' new'].map(text=>restart?{text,window:7,display:':1'}:{text});
+  assert.deepEqual(f.posts[1].batch,expected);
   f.posts[1].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
   assert.deepEqual(f.posts[2].batch,[{key:28,down:true,window:7,display:':1'},{key:28,down:false}]);
   f.posts[2].reply({state:'ready',sent:true});await tick();
@@ -2716,7 +2720,9 @@ test('queued Enter follows a definitely refused paste on the same app only',asyn
   f.paste('message'); f.enter();
   f.posts[0].reply({state:'waiting',sent:false});await tick();
   f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
-  assert.deepEqual(f.posts[1].batch,[{text:'message'}]);
+  assert.equal(f.posts.length,1);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.deepEqual(f.posts[1].batch,[{text:'message',window:7,display:':1'}]);
   f.posts[1].truncate();await tick();
   f.toggle();await f.ready(7);
   assert.equal(f.posts.length,2);
@@ -2904,4 +2910,240 @@ test('a failed start with a delayed press releases it but retires queued actions
   assert.deepEqual(f.input.ctrl.queue,[{text:'waiting'}]);
   assert.equal(f.posts.length,2);
   assert.equal(f.ctrlPending.hidden,false);
+});
+
+async function recoveredPaste(revision){
+  const f=liveOrderingPage();
+  await f.ready(7);
+  f.paste('a'.repeat(100)+'tail');
+  f.toggle();f.posts[0].reply({state:'ready',sent:true});await tick();
+  f.toggle();
+  const cached={state:'ready',focus:8,display:':1',...(revision?{focusRevision:revision}:{})};
+  f.polls.shift().reply(cached);await tick();
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await resume;
+  const accept=async (status=cached)=>{f.posts.at(-1).reply({...status,sent:true});await tick();};
+  await accept();
+  assert.equal(f.input.ctrl.queue.length,0);
+  return {...f,cached,accept};
+}
+
+for(const revision of [null,2]) test(`fresh focus outlives recovered text and intervening clicks, revision: ${revision}`,async()=>{
+  const f=await recoveredPaste(revision);
+  f.input.ctrlClick('left');await f.accept();await f.accept();
+  f.paste('next');f.enter();await f.accept();
+  assert.deepEqual(f.posts.at(-1).batch,[{key:28,down:true,window:7,display:':1'},{key:28,down:false}]);
+  await f.accept();
+  assert.equal(f.warnings.length,0);
+  f.paste('b'.repeat(100)+'private tail\n');
+  assert.equal(f.posts.at(-1).batch[0].window,7);
+  f.toggle();await f.accept();
+  const before=f.posts.length;
+  f.toggle();f.polls.shift().reply(f.cached);await tick();
+  assert.equal(f.posts.length,before);
+  assert.equal(f.checks[0].target,'A');
+  f.checks.shift().reply(panelFocus(8));await tick();
+  assert.equal(f.posts.length,before);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.equal(f.ctrlResume.disabled,true);
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await resume;
+  assert.deepEqual(f.posts.at(-1).batch,[{text:'private tail\n',window:7,display:':1'}]);
+  await f.accept();
+  assert.equal(f.posts.length,before+1);
+});
+
+test('fresh focus recognizes a new report even for the previously cached app',async()=>{
+  const f=await recoveredPaste(3);
+  f.paste('next'); f.enter();
+  await f.accept({...f.cached,focusRevision:4});
+  assert.equal(f.posts.length,3);
+  assert.match(f.warnings.join(' '),/cancel/i);
+  f.paste('new');f.enter();await f.accept({...f.cached,focusRevision:4});
+  assert.equal(f.posts.at(-1).batch[0].window,8);
+});
+
+for(const change of ['same','off','away','A-B-A','failed']) test(`recheck a second interrupted paste before delivery: ${change}`,async()=>{
+  const f=await recoveredPaste(2);
+  f.paste('b'.repeat(100)+'end');f.toggle();f.toggle();
+  f.polls.shift().reply(f.cached);await tick();
+  await f.accept();
+  assert.equal(f.posts.length,3);
+  const check=f.checks.shift();
+  assert.equal(check.target,'A');
+  if(change==='off')f.toggle();
+  if(change==='away'){f.p.on('B');}
+  if(change==='A-B-A'){f.p.on('B');f.p.on('A');f.toggle();await f.ready(7);}
+  if(change==='failed')check.disconnect();else check.reply(panelFocus());
+  await tick();
+  if(change==='same'){
+    assert.deepEqual(f.posts[3].batch,[{text:'end',window:7,display:':1'}]);
+    await f.accept();
+  }else assert.equal(f.posts.length,3);
+  if(change==='failed'){
+    assert.equal(f.ctrlPending.hidden,false);
+    f.ctrlDiscard.onclick();
+    assert.equal(f.input.ctrl.queue.length,0);
+  }
+});
+
+test('a definitely refused continuation needs a fresh check before retry',async()=>{
+  const f=await recoveredPaste(1);
+  f.paste('next');f.enter();
+  f.posts.at(-1).reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.posts.length,3);
+  f.checks.shift().reply(panelFocus(8));await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+for(const count of [149,150,151,202]) test(`Live key wait preserves ${count} ordered pairs with bounded posts`,async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  const key=(code,down,ctrlKey=false)=>{
+    const event={code,ctrlKey,preventDefault(){this.prevented=true;},stopPropagation(){this.stopped=true;}};
+    f.events[down?'viewerkeydown':'viewerkeyup'](event);
+    assert(event.prevented&&event.stopped);
+  };
+  const expected=[];
+  for(let i=0;i<count;i++){
+    const code=i<50?'KeyA':'KeyB';
+    key(code,true);key(code,false);expected.push([i<50?30:48,true],[i<50?30:48,false]);
+    if(i===0 || i%40===39){
+      if(i!==0){f.input.ctrl.retryAt=0;void f.input.ctrlFlush();}
+      f.posts.shift().reply({state:'waiting',sent:false});await tick();
+    }
+  }
+  if(count===202){
+    key('ControlLeft',true,true);
+    for(let i=0;i<360;i++)f.input.ctrlSend([{scroll:[1,0]},{dx:1,dy:1}]);
+    key('KeyC',true,true);key('KeyC',false,true);key('ControlLeft',false);
+    expected.push([29,true],[46,true],[46,false],[29,false]);
+    assert.ok(f.input.ctrl.queue.filter(e=>e.scroll||e.dx).length<=300);
+  }
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  const received=[];
+  while(f.posts.length){
+    const req=f.posts.shift();
+    assert.ok(req.count>0&&req.count<=200);
+    for(const e of req.batch)if(e.key){
+      received.push([e.key,e.down]);
+      if(e.key===46&&e.down)assert.deepEqual(e.requires,[29]);
+    }
+    req.reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
+  }
+  assert.equal(received.length,expected.length);
+  assert.deepEqual(received,expected);
+  assert.equal(f.input.ctrl.keys.size,0);
+});
+
+for(const end of ['error','off','switch','changed focus']) test(`Live key wait cannot outlive ${end}`,async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  for(let i=0;i<151;i++) f.input.ctrlTap(30);
+  f.posts[0].reply({state:'waiting',sent:false});await tick();
+  if(end==='off')f.toggle();
+  if(end==='switch'){f.p.on('B');f.p.on('A');}
+  if(end==='changed focus'||end==='error'){
+    f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+    f.posts[1].reply(end==='error'?{state:'error',sent:false}:{state:'waiting',sent:false,focus:8,display:':1'});
+    await tick();
+  }
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.equal(f.posts.length,end==='off'||end==='switch'?1:2);
+});
+
+test('a new paste during a start with a superseded snapshot uses the new read',async()=>{
+  const f=await recoveredPaste(2);
+  f.toggle();f.toggle();
+  f.paste('new');f.enter();
+  f.polls.shift().reply(f.cached);await tick();
+  assert.equal(f.posts.length,2);
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'new',window:7,display:':1'}]);
+  await f.accept();
+  assert.deepEqual(f.posts[3].batch,[{key:28,down:true,window:7,display:':1'},{key:28,down:false}]);
+});
+
+test('genuine headset handoff forgets superseded focus, including A-B-A',async()=>{
+  const f=await recoveredPaste(2);
+  f.p.on('B');f.p.on('A');f.toggle();
+  f.polls.shift().reply(f.cached);await tick();
+  f.paste('new');f.enter();await f.accept();
+  assert.equal(f.checks.length,0);
+  assert.equal(f.posts.at(-1).batch[0].window,8);
+});
+
+test('Live key wait keeps modifiers across the POST boundary',async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  for(let i=0;i<99;i++)f.input.ctrlTap(30);
+  f.input.ctrlKeyEvent(29,true);
+  f.input.ctrlKeyEvent(46,true);
+  f.input.ctrlKeyEvent(46,false);
+  f.input.ctrlKeyEvent(29,false);
+  f.posts[0].reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.posts[1].batch.length,200);
+  assert.deepEqual(f.posts[1].batch.slice(-2).map(e=>[e.key,e.down,e.requires]),[[29,true,undefined],[46,true,[29]]]);
+  f.posts[1].reply({state:'ready',sent:true});await tick();
+  assert.deepEqual(f.posts[2].batch,[{key:46,down:false},{key:29,down:false}]);
+});
+
+test('Live key wait protects the whole backlog during a handoff between batches',async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  for(let i=0;i<151;i++)f.input.ctrlTap(30);
+  f.posts[0].reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  f.posts[1].reply({state:'ready',sent:true,focus:8,display:':1'});await tick();
+  assert.equal(f.posts.length,2);
+  assert.equal(f.input.ctrl.queue.length,0);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+test('fresh focus survives a delayed refusal after off and on',async()=>{
+  const f=await recoveredPaste(3);
+  f.paste('late');f.toggle();f.toggle();
+  f.polls.shift().reply(f.cached);await tick();
+  f.checks.shift().reply(panelFocus());await tick();
+  f.posts[2].reply({...f.cached,sent:false});await tick();
+  assert.equal(f.posts.length,3);
+  f.checks.shift().reply(panelFocus(8));await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlPending.hidden,false);
+});
+
+test('fresh focus pins the entire continuation even when a newer report confirms it',async()=>{
+  const f=await cachedFocusPage();
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await resume;
+  f.posts[1].reply({state:'ready',sent:true,focus:7,display:':1',focusRevision:5});await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'tail\n',window:7,display:':1'}]);
+});
+
+test('a late older focus report cannot undo a newer restart decision',async()=>{
+  const f=await recoveredPaste(3);
+  f.paste('b'.repeat(100)+'end');f.toggle();f.toggle();
+  f.polls.shift().reply({state:'ready',focus:7,display:':1',focusRevision:5});await tick();
+  f.posts[2].reply({...f.cached,stale:true,sent:true});await tick();
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.deepEqual(f.posts[3].batch,[{text:'end',window:7,display:':1'}]);
+});
+
+test('a change during an automatic continuation check cancels Enter and requires explicit recovery',async()=>{
+  const f=await livePastePage('headset',{focus:7,display:':1'});
+  f.input.ctrlToggle(false);f.posts[0].reply({state:'ready',sent:true});await tick();
+  await f.start({focus:7,display:':1'});
+  const read=f.checks.shift();
+  f.input.ctrlTap(28);f.show('flat',8);f.show();
+  read.reply(panelFocus());await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlPending.hidden,false);
+  const resume=f.ctrlResume.onclick();
+  f.checks.shift().reply(panelFocus());await resume;
+  assert.deepEqual(f.posts[1].batch,[{text:'second line\n',window:7,display:':1'}]);
+  f.posts[1].reply({state:'ready',sent:true});await tick();
+  assert.equal(f.posts.length,2);
 });

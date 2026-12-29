@@ -113,8 +113,10 @@
   app check. Enter and clicks wait behind text and are canceled if the
   destination changes, even during a retry. If Headset view still reports
   a different app, return to the original app and choose **Check app and
-  resume**. If Control can't start, turn it on again. Long pastes keep all
-  their unsent lines for retry.
+  resume**. Control checks the app again before continuing an interrupted
+  paste. If Control can't start, turn it on again. Long pastes keep all
+  their unsent lines for retry. Live Control keeps every key press and
+  release in order while another window finishes typing.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list

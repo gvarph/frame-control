@@ -306,6 +306,7 @@ class InputAgent:
         self.packages = _get("kdeconnect_packages")() if packages is None else packages
         # generation counts stop()s; launching is the generation a launch is under way for.
         self.status, self.launching, self.generation = {"state": "off"}, None, 0
+        self.focus_revision = 0
         # Each launch thread retains its owner through delivery, retry and late
         # cleanup, even when a new generation starts concurrently.
         self._launch_local = threading.local()
@@ -508,6 +509,11 @@ class InputAgent:
                     continue
                 with self.lock:
                     if self.proc is proc:
+                        # A send or start can return this same cached status many times.
+                        # Only a new observation from the helper advances the revision.
+                        if "focus" in status:
+                            self.focus_revision += 1
+                            status["focusRevision"] = self.focus_revision
                         self.status = status
         proc.wait()
         try:

@@ -702,6 +702,22 @@ class SharedInput(unittest.TestCase):
     def pad(self, *events, page="first"):
         return self.s.remote_input({"events": list(events), "inputId": page})
 
+    def test_repeated_reads_keep_the_revision_but_new_focus_reports_change_it(self):
+        import io
+        proc = self.agent.proc
+        snapshots = []
+
+        def reports():
+            for _ in range(2):
+                yield b'{"state":"ready","focus":7,"display":":1"}\n'
+                snapshots.append([self.agent.send([])["focusRevision"] for _ in range(2)])
+
+        proc.stdout = reports()
+        self.agent._watch(proc, io.BytesIO())
+        self.assertEqual(snapshots[0][0], snapshots[0][1])
+        self.assertGreater(snapshots[1][0], snapshots[0][0])
+        self.assertEqual(snapshots[1][0], snapshots[1][1])
+
     def test_handoff_releases_before_typing_in_either_direction(self):
         for button in (False, True):
             for reverse in (False, True):
