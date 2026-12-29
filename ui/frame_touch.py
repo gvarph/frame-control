@@ -585,7 +585,8 @@ def main():
             gs.close()
         say("error", message=str(e))
         return 1
-    say("ready", focus=focus().get("window"))
+    initial = focus()
+    say("ready", focus=initial.get("window"), display=initial.get("display"))
     stdin, pending, panel = sys.stdin.fileno(), b"", None
     try:
         while True:

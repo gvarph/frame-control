@@ -1299,34 +1299,36 @@ test('a pending install stays unique across a route change and only a fresh list
 });
 
 function typingPage(p,padUsed=null,hooks={},toast=()=>{}) {
-  const events = {}, polls = [], posts = [], timers = [], saved = [], captures = [];
+  const events = {}, polls = [], posts = [], timers = [], deadlines = [], checks = [], saved = [], captures = [];
   const listen = (id,name,fn) => {events[id + name] = fn;};
   const element = id => ({value:'',focus(){},classList:{toggle(){},remove(){}},
     addEventListener:(name,fn)=>listen(id,name,fn)});
   for (const id of ['padOn','padState','padArea','padType','padBody','padHint','ctrlType','viewer',
-                    'ctrlKeys','ctrlBadge','ctrlPending','ctrlPendingMessage','ctrlResume','ctrlDiscard']) p.els[id] = element(id);
+                    'ctrlKeys','ctrlBadge','ctrlPending','ctrlPendingMessage','ctrlResume','ctrlCheckFocus','ctrlDiscard']) p.els[id] = element(id);
   const doc = {...element('doc'),activeElement:p.els.viewer,exitPointerLock(){this.pointerLockElement=null;}};
   p.els.padArea.requestPointerLock = () => {};
   const win = p.c.window;
   win.frameApp = {captureKeys:on=>captures.push(on)};
   const input = InputPad.mount({document:doc,window:win,$:id=>p.els[id],api:(...args)=>p.c.api(...args),
-    hooks,toast,shared:p.c.connUI.shared, setTimeout:fn=>timers.push(fn),clearTimeout(){},requestAnimationFrame(){},
+    hooks,toast,shared:p.c.connUI.shared,
+    setTimeout(fn,ms){ (ms>=10000?deadlines:timers).push(fn); return fn; },
+    clearTimeout(fn){const i=deadlines.indexOf(fn); if(i!==-1)deadlines.splice(i,1);},requestAnimationFrame(){},
     clientPreferences:{ready:Promise.resolve(),get:()=>padUsed,set:key=>saved.push(key)}});
   p.hooks.padReset = input.padReset;
   p.hooks.ctrlReset = input.ctrlReset;
   const fetch = p.c.fetch;
   p.c.fetch = (url,opts) => {
-    if (!/^\/api\/(input|touch)/.test(url)) return fetch(url,opts);
+    if (!/^\/api\/(input|touch|panels)/.test(url)) return fetch(url,opts);
     const target = opts.headers['X-Frame-Device'] || '';
     const batch = opts.body ? JSON.parse(opts.body).events : [];
-    return new Promise((resolve,reject) => (opts.body ? posts : polls).push({
+    return new Promise((resolve,reject) => (url==='/api/panels'?checks:opts.body ? posts : polls).push({
       target, count:batch.length, batch, disconnect:()=>reject(Error('connection closed')),
       reply:(body,status=200)=>resolve(Response.json(body,{status})),
       truncate:()=>resolve(new Response('{"state":"',{status:200})),
     }));
   };
   const type = () => events.padTypebeforeinput({preventDefault(){},inputType:'insertText',data:'x'});
-  return {input,events,doc,posts,polls,timers,captures,saved,type};
+  return {input,events,doc,posts,polls,timers,deadlines,checks,captures,saved,type};
 }
 
 test('fallback never accepts typing or capture for an unidentified headset', async () => {
@@ -2531,8 +2533,9 @@ test('Live paste cannot resume at a different reported Headset focus',async()=>{
   assert.equal(f.posts.length,1);
   f.input.ctrlToggle(false); await f.start(original);
   assert.equal(f.posts.length,1);
-  f.ctrlResume.onclick();
-  assert.deepEqual(f.posts[1].batch,[{text:'second line\n'}]);
+  const checked=f.ctrlResume.onclick();
+  f.checks.shift().reply(panelFocus());await checked;
+  assert.deepEqual(f.posts[1].batch,[{text:'second line\n',window:7,display:':1'}]);
 });
 
 function liveOrderingPage(){
@@ -2561,8 +2564,9 @@ for(const poll of [false,true]) test(`connecting Headset paste binds to its own 
   assert.equal(f.ctrlResume.disabled,true);
   f.toggle();f.toggle();await f.ready(7);
   assert.equal(f.posts.length,1);
-  f.ctrlResume.onclick();
-  assert.deepEqual(f.posts[1].batch,[{text:'tail\n'}]);
+  const checked=f.ctrlResume.onclick();
+  f.checks.shift().reply(panelFocus());await checked;
+  assert.deepEqual(f.posts[1].batch,[{text:'tail\n',window:7,display:':1'}]);
 });
 
 for(const status of ['late','stale','unknown']) test(`connecting Headset paste cannot adopt the next app after ${status} startup`,async()=>{
@@ -2620,7 +2624,7 @@ for(const restart of [false,true]) test(`Live Enter stays after the whole paste 
   else {f.posts[0].reply({state:'ready',sent:true});await tick();}
   assert.deepEqual(f.posts[1].batch,[{text:'suffix'},{text:' new'}]);
   f.posts[1].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
-  assert.deepEqual(f.posts[2].batch,[{key:28,down:true},{key:28,down:false}]);
+  assert.deepEqual(f.posts[2].batch,[{key:28,down:true,window:7,display:':1'},{key:28,down:false}]);
   f.posts[2].reply({state:'ready',sent:true});await tick();
   assert.equal(f.posts.length,3);
 });
@@ -2694,8 +2698,9 @@ test('a stale start cannot override a usable report or authorize recovery',async
   f.events.viewerblur();
   assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
   f.posts[1].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
-  f.ctrlResume.onclick();
-  assert.deepEqual(f.posts[2].batch,[{text:'waiting'}]);
+  const checked=f.ctrlResume.onclick();
+  f.checks.shift().reply(panelFocus());await checked;
+  assert.deepEqual(f.posts[2].batch,[{text:'waiting',window:7,display:':1'}]);
 });
 
 test('Live paste cancellation retires the Enter after a stale last chunk',async()=>{
@@ -2727,4 +2732,176 @@ test('a delayed connecting paste cannot follow a real A-B-A switch',async()=>{
   assert.equal(f.posts.length,0);
   assert.equal(f.input.ctrl.queue.length,0);
   assert.equal(f.ctrlPending.hidden,true);
+});
+
+for (const action of ['Enter','click','key']) for (const late of [false,true]) {
+  test(`deferred Live ${action} keeps the final text destination, late refusal: ${late}`,async()=>{
+    const f=await livePastePage();
+    if(action==='Enter') f.input.ctrlTap(28);
+    else if(action==='click') f.input.ctrlClick('left');
+    else f.input.ctrlTap(30);
+    f.posts[0].reply({state:'ready',sent:true}); await tick();
+    f.posts[1].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.posts.length,3);
+    if(late){f.show('headset');f.show();}
+    f.posts[2].reply({state:'waiting',sent:false}); await tick();
+    if(!late){f.show('flat',7,':2');f.show();}
+    f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+    assert.equal(f.posts.length,3);
+    assert.equal(f.input.ctrl.queue.length,0);
+    assert.match(f.warnings.join(' '),/cancel/i);
+  });
+}
+
+for(const status of ['waiting','starting'])test(`deferred Live Enter retries only on an unchanged app after ${status}`,async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  f.paste('ok');f.enter();
+  f.posts[0].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
+  f.posts[1].reply({state:status,sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.deepEqual(f.posts[2].batch,[{key:28,down:true,window:7,display:':1'},{key:28,down:false}]);
+  f.posts[2].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
+  assert.equal(f.posts.length,3);
+});
+
+test('deferred Live action stops on conflicting focus in a refusal and keeps the required release',async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  f.input.ctrlButton('left',true);
+  f.posts[0].reply({state:'ready',sent:true});await tick();
+  f.paste('ok');f.enter();f.input.ctrlButton('left',false);
+  f.posts[1].reply({state:'ready',sent:true});await tick();
+  f.posts[2].reply({state:'waiting',sent:false,focus:8,display:':1'});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.deepEqual(f.posts[3].batch,[{button:'left',down:false}]);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+for(const failure of ['disconnect','server','error','deadline','poll limit'])test(`failed Live start retires the attempt on ${failure}`,async()=>{
+  const f=liveOrderingPage(),start=f.polls.shift();
+  f.paste('waiting'); f.enter();
+  if(failure==='disconnect')start.disconnect();
+  else if(failure==='server')start.reply({error:'offline'},503);
+  else if(failure==='error')start.reply({state:'error',message:'offline'});
+  else if(failure==='deadline')f.deadlines[0]();
+  else {
+    start.reply({state:'starting'});await tick();
+    for(let n=0;n<30;n++){
+      const poll=f.timers.shift()();
+      f.polls.shift().reply({state:'starting'});await poll;
+    }
+  }
+  await tick();
+  assert.equal(f.input.ctrl.on,false);
+  assert.equal(f.input.ctrl.sending,false);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.deepEqual(f.input.ctrl.queue,[{text:'waiting'}]);
+  assert.match(f.warnings.join(' '),/Control/);
+  f.toggle();await f.ready(8);
+  if(failure==='deadline'){start.reply({state:'ready',focus:7,display:':1'});await tick();}
+  assert.equal(f.posts.length,0);
+  f.ctrlDiscard.onclick();f.paste('fresh');
+  assert.deepEqual(f.posts[0].batch,[{text:'fresh'}]);
+});
+
+async function cachedFocusPage(){
+  const f=liveOrderingPage();await f.ready(7);
+  f.paste('a'.repeat(100)+'b'.repeat(100)+'tail\n');
+  f.toggle();
+  f.posts[0].reply({state:'ready',sent:true});await tick();
+  f.toggle();await f.ready(8);
+  assert.equal(f.ctrlResume.disabled,true);
+  return f;
+}
+function panelFocus(focus=7,display=':1'){
+  return {focus,focus_display:display,panels:[{window:focus,display,focused:true}]};
+}
+
+test('read-only Headset check recovers all remaining chunks against a cached focus',async()=>{
+  const f=await cachedFocusPage();
+  for(const reply of [panelFocus(8),panelFocus(7,':2'),{},null,{...panelFocus(),stale:true},
+                      {...panelFocus(),panels:[]},{...panelFocus(),error:''}]){
+    const checking=f.ctrlCheckFocus.onclick();
+    assert.equal(f.checks[0].target,'A');
+    f.checks.shift().reply(reply);await checking;
+    assert.equal(f.posts.length,1);
+    assert.equal(f.ctrlResume.disabled,true);
+  }
+  const checking=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await checking;
+  for (const [i,text] of [[1,'b'.repeat(100)],[2,'tail\n']]){
+    assert.deepEqual(f.posts[i].batch,[{text,window:7,display:':1'}]);
+    f.posts[i].reply({state:'ready',sent:true,focus:8,display:':1'});await tick();
+  }
+  assert.equal(f.posts.length,3);
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+for(const cancel of ['discard','off','A-B-A','lost reply'])test(`read-only Headset check cannot resume after ${cancel}`,async()=>{
+  const f=await cachedFocusPage();
+  const checking=f.ctrlCheckFocus.onclick();
+  f.ctrlCheckFocus.onclick();
+  assert.equal(f.checks.length,1);
+  if(cancel==='discard')f.ctrlDiscard.onclick();
+  if(cancel==='off'){f.toggle();f.toggle();await f.ready(8);}
+  if(cancel==='A-B-A'){f.p.on('B');f.p.on('A');f.toggle();await f.ready(8);}
+  if(cancel==='lost reply')f.checks.shift().disconnect();
+  else f.checks.shift().reply(panelFocus());
+  await checking;await tick();
+  assert.equal(f.posts.length,1);
+  if(cancel==='lost reply')assert.match(f.ctrlPendingMessage.textContent,/check|try again/i);
+});
+
+test('a deferred Enter just after the text response still belongs to the same app',async()=>{
+  const f=await livePastePage();
+  f.posts[0].reply({state:'ready',sent:true});await tick();
+  f.posts[1].reply({state:'ready',sent:true});await tick();
+  f.input.ctrlTap(28);
+  f.show('headset');f.show();
+  f.posts[2].reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.posts.length,3);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+test('an older app check cannot win after timeout or a round trip through Desktop',async()=>{
+  const f=await livePastePage('headset',{focus:7,display:':1'});
+  f.input.ctrlToggle(false);f.posts[0].reply({state:'ready',sent:true});await tick();
+  await f.start({focus:8,display:':1'});
+  const earlier=f.ctrlCheckFocus.onclick();
+  f.show('flat');f.show();
+  const later=f.ctrlCheckFocus.onclick();
+  assert.equal(f.checks.length,2);
+  f.checks[0].reply(panelFocus());await earlier;
+  assert.equal(f.posts.length,1);
+  f.deadlines.at(-1)();
+  f.checks[1].reply(panelFocus());await later;
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlCheckFocus.disabled,false);
+  assert.match(f.ctrlPendingMessage.textContent,/try again/i);
+});
+
+test('Headset recovery does not guess a missing original display',async()=>{
+  const f=await livePastePage('headset',{focus:7});
+  f.input.ctrlToggle(false);f.posts[0].reply({state:'ready',sent:true});await tick();
+  await f.start({focus:8,display:':1'});
+  f.input.ctrlToggle(false);await f.start({focus:7,display:':2'});
+  f.ctrlResume.onclick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,true);
+  assert.match(f.ctrlPendingMessage.textContent,/display/i);
+  assert.equal(f.ctrlDiscard.disabled,false);
+});
+
+test('a failed start with a delayed press releases it but retires queued actions',async()=>{
+  const f=liveOrderingPage();
+  f.input.ctrlKeyEvent(29,true);
+  f.paste('waiting'); f.enter();
+  f.polls.shift().disconnect();await tick();
+  assert.equal(f.input.ctrl.on,false);
+  f.posts[0].reply({state:'ready',sent:true,focus:7,display:':1'});await tick();
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+  f.posts[1].reply({state:'ready',sent:true});await tick();
+  assert.deepEqual(f.input.ctrl.queue,[{text:'waiting'}]);
+  assert.equal(f.posts.length,2);
+  assert.equal(f.ctrlPending.hidden,false);
 });

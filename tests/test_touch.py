@@ -747,12 +747,13 @@ class TouchHardening(unittest.TestCase):
         gs = FakeGS(fail_ready=False)
         with mock.patch.object(t.sys, "argv", ["frame_touch.py"]), \
                 mock.patch.object(t, "Gamescope", return_value=gs), \
-                mock.patch.object(t, "focus", return_value={"window": 1}), \
+                mock.patch.object(t, "focus", return_value={"window": 1, "display": ":1"}), \
                 mock.patch.object(t.sys, "stdin", mock.Mock(fileno=lambda: 0)), \
                 mock.patch.object(t.select, "select", side_effect=OSError("bad fd")), \
                 mock.patch.object(t, "say", side_effect=lambda s, **kw: messages.append((s, kw))):
             rc = t.main()
         self.assertEqual(rc, 1)
+        self.assertEqual(messages[0], ("ready", {"focus": 1, "display": ":1"}))
         self.assertTrue(any(s == "error" for s, _ in messages))
         self.assertTrue(gs.released)
         self.assertEqual(unreffed, [0x5555])
