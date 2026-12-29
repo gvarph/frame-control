@@ -1056,6 +1056,11 @@ def _pipe_reader(pipe, *, video_stop=None):
             chunks.put(chunk)
             if not chunk:
                 return
+        # Live was cancelled. A producer blocked in write may not finish
+        # handling TERM until stdout loses its reader. Close here, outside
+        # read1, so the handler can still time out and kill a silent producer.
+        with contextlib.suppress(OSError):
+            pipe.close()
 
     _get("threading").Thread(target=pump, daemon=True).start()
     return chunks

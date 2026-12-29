@@ -3674,6 +3674,13 @@ class Handler(BaseHTTPRequestHandler):
             # One viewer at a time: a new stream (another tab, a reload) ends the last one.
             with _stream_lock:
                 old, _stream_proc = _stream_proc, proc
+            # A stalled write can otherwise keep the old reader and its
+            # upstream writer blocked until the socket timeout. Only an
+            # established video response can be interrupted this way.
+            previous = getattr(old, '_frame_video_client', None)
+            if previous is not None:
+                with contextlib.suppress(OSError):
+                    previous.shutdown(socket.SHUT_RDWR)
             if old and old.poll() is None:
                 try:
                     old.terminate()
@@ -3713,6 +3720,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
                 self.end_headers()
                 self.close_connection = True  # the body ends when the connection does
+                proc._frame_video_client = getattr(self, 'connection', None)
                 while chunk and _stream_proc is proc:
                     self.wfile.write(chunk)
                     self.wfile.flush()
@@ -3722,18 +3730,19 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass  # the page stopped watching (or stopped reading); the body has started, so no JSON
         finally:
+            proc._frame_video_client = None
+            running = proc.poll() is None
+            if running:
+                with contextlib.suppress(OSError):
+                    proc.terminate()
             # The single producer checks stop before every read. Free one
-            # slot for its last put (including EOF) before stopping SSH,
-            # which also unblocks any outstanding read.
+            # slot for its last put (including EOF) so it can close the
+            # pipe while we wait for the producer to exit.
             video_stop.set()
             if chunks is not None:
                 with contextlib.suppress(queue.Empty):
                     chunks.get_nowait()
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+            if running:
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:

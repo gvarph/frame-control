@@ -62,6 +62,7 @@ class VideoStartupTests(unittest.TestCase):
             server.Handler.stream_video(handler, '')
         self.assertEqual(caught.exception.status, status)
         handler.send_response.assert_not_called()
+        handler.connection.shutdown.assert_not_called()
         self.assertNotIn(self.proc, server._live_tunnels)
 
     def test_switch_before_first_bytes(self):
@@ -150,6 +151,8 @@ class VideoStartupTests(unittest.TestCase):
                                 new = mock.Mock()
                                 server.Handler.stream_video(new, '')
                             new.wfile.write.assert_called_once_with(b'new')
+                            viewer.connection.shutdown.assert_called_once_with(server.socket.SHUT_RDWR)
+                            new.connection.shutdown.assert_not_called()
                         elif end != 'resume':
                             raise BrokenPipeError()
                     received.extend(chunk)
@@ -190,6 +193,35 @@ class VideoStartupTests(unittest.TestCase):
         self.assertTrue(pipe.closed)
         self.assertNotIn(self.proc, server._live_tunnels)
         viewer.wfile.write.assert_called_once_with(b'first')
+
+    def test_cancel_unblocks_writer_before_waiting_for_exit(self):
+        full = threading.Event()
+        closed = threading.Event()
+
+        class Pipe(io.BytesIO):
+            def read1(self, size):
+                if self.tell() == 5 * size:
+                    full.set()
+                return super().read1(size)
+
+            def close(self):
+                super().close()
+                closed.set()
+
+        def disconnect(chunk):
+            self.assertTrue(full.wait(2))
+            raise BrokenPipeError()
+
+        # A producer blocked writing stdout cannot finish handling TERM
+        # until its reader either drains or closes the pipe.
+        self.proc.stdout = Pipe(b'x' * (8 << 16))
+        self.proc.poll.return_value = None
+        self.proc.wait.side_effect = lambda timeout: self.assertTrue(closed.wait(2))
+        viewer = mock.Mock()
+        viewer.wfile.write.side_effect = disconnect
+        server.Handler.stream_video(viewer, '')
+        self.proc.wait.assert_called_once()
+        self.proc.kill.assert_not_called()
 
 
 class TargetTests(unittest.TestCase):
