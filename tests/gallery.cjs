@@ -1,0 +1,179 @@
+// Exercise the real gallery with controlled list, transport and DOM boundaries.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { resolveObjectURL } = require('node:buffer');
+const { mount } = require('../ui/capture-ui.js');
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const bytes = (id, device) => Buffer.from(device + ':' + id);
+
+function packet(data) {
+  const headers = { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length };
+  return new Response(data, { headers });
+}
+
+function fixture(n, reply, legacy = false) {
+  let images, active = 0, peak = 0;
+  const win = { connDevice: 'a' }, requests = [], live = new Set();
+  const grid = { set innerHTML(html) {
+    images = Array.from(html.matchAll(/data-shot="(\d+)"/g), m => ({dataset: {shot: m[1]}}));
+  }};
+  const doc = { querySelectorAll(q) {
+    return q.includes('[data-shot]') ? images.filter(img => !img.src && (!q.includes(':not([data-failed])') || !img.dataset.failed))
+      : images.filter(img => img.dataset.failed);
+  }};
+  const listing = {
+    shots: Array.from({length: n}, (_, i) => ({id: `1/42/20260101120000_${i}.${i % 2 ? 'png' : 'jpg'}`, time: i})),
+    ...(legacy ? {} : {thumbBatch: 32, generation: 1, device: 'a'}),
+  };
+  const ui = mount({
+    window: win, document: doc, $: id => id === 'shotGrid' ? grid : null, bind: false, startPolling: false,
+    api: async () => listing,
+    URL: {
+      createObjectURL(blob) { const url = URL.createObjectURL(blob); live.add(url); return url; },
+      revokeObjectURL(url) { assert.ok(live.delete(url)); URL.revokeObjectURL(url); },
+    },
+    async fetch(path, {headers, signal}) {
+      const url = new URL(path, 'http://localhost');
+      const ids = url.searchParams.getAll('id'), device = headers['X-Frame-Device'];
+      const batch = url.pathname === '/api/shots/thumbs';
+      const req = {device, ids, batch, signal, generation: headers['X-Frame-Shot-Generation']};
+      requests.push(req);
+      peak = Math.max(peak, ++active);
+      try {
+        const custom = await reply?.(req);
+        if (custom) return custom;
+        if (!batch) {
+          const type = ids[0].endsWith('.png') ? 'image/png' : 'image/jpeg';
+          return new Response(bytes(ids[0], device), { headers: { 'Content-Type': type } });
+        }
+        const data = Buffer.concat(ids.map(id => {
+          const body = bytes(id, device);
+          return Buffer.concat([Buffer.from([0, 0, 0, body.length]), body]);
+        }));
+        return packet(data);
+      } finally { active--; }
+    },
+  });
+  async function load(quiet = false) {
+    await ui.loadShots(quiet);
+    await ui.shots.filling;
+    assert.equal(ui.shots.filling, null);
+  }
+  async function verify() {
+    for (const [i, img] of images.entries()) {
+      const {id} = listing.shots[i], blob = resolveObjectURL(img.src);
+      assert.equal(blob.type, id.endsWith('.png') ? 'image/png' : 'image/jpeg');
+      assert.deepEqual(Buffer.from(await blob.arrayBuffer()), bytes(id, win.connDevice));
+    }
+    assert.equal(peak, 1);
+    assert.equal(live.size, images.length);
+    ui.destroy();
+    await tick();
+    assert.equal(live.size, 0);
+  }
+  return {ui, requests, load, verify, listing, win, live, get images() { return images; }};
+}
+
+test('first preview is independent, then bounded batches, no warm rereads', async () => {
+  const f = fixture(68);
+  await f.load();
+  await f.load(true);
+  await f.load();
+  assert.deepEqual(f.requests.map(r => r.ids.length), [1, 32, 32, 3]);
+  assert.ok(f.requests.every(r => r.device === 'a' && r.generation === '1'));
+  await f.verify();
+});
+
+test('older server, missing endpoint, truncated frames and connection loss recover serially', async () => {
+  for (const mode of ['legacy', 'absent', 'corrupt', 'lost', 'persistent']) {
+    let batches = 0;
+    const f = fixture(12, ({batch}) => {
+      if (!batch) return;
+      batches++;
+      if (mode === 'absent') return new Response('', {status: 404});
+      if (mode === 'corrupt') return packet(Buffer.alloc(44, 255));
+      if (mode === 'persistent' || batches === 1) throw Error('disconnected');
+    }, mode === 'legacy');
+    await f.load();
+    assert.equal(batches, mode === 'legacy' ? 0 : mode === 'absent' ? 1 : 2);
+    assert.equal(f.requests.filter(r => !r.batch).length, mode === 'lost' ? 1 : 12);
+    await f.verify();
+  }
+});
+
+test('one missing image stays failed until a manual refresh, which reads only that one', async () => {
+  let missing = true;
+  const f = fixture(3, ({ids, batch, device}) => {
+    if (batch) {
+      const ok = bytes(ids[1], device), data = Buffer.concat([Buffer.alloc(7), Buffer.from([ok.length]), ok]);
+      return packet(data);
+    }
+    if (missing && ids[0].endsWith('.png')) return new Response('{}', { status: 502 });
+  });
+  await f.load();
+  assert.equal(f.images[1].alt, 'Preview failed');
+  assert.equal(f.live.size, 2);
+  missing = false;
+  await f.load(true);
+  assert.equal(f.requests.length, 3);
+  await f.load();
+  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests.at(-1).ids[0], f.listing.shots[1].id);
+  await f.verify();
+});
+
+test('a slow batch cannot retry or publish after a switch or same-device redraw', async () => {
+  for (const move of [false, true]) {
+    let release;
+    const f = fixture(8, ({batch}) => {
+      if (batch && !release) return new Promise(resolve => { release = resolve; });
+    });
+    await f.ui.loadShots();
+    await tick();
+    const old = f.images;
+    assert.ok(old[0].src);
+    assert.equal(f.requests.length, 2);
+    await f.ui.loadShots(true);
+    assert.equal(f.requests.length, 2);
+    if (move) {
+      f.ui.resetShots();
+      f.win.connDevice = f.listing.device = 'b';
+    } else f.listing.shots.shift();
+    const next = f.ui.loadShots();
+    await Promise.resolve();
+    release(move ? undefined : new Response('', {status: 502}));
+    await next;
+    await tick();
+    assert.ok(f.requests[1].signal.aborted);
+    assert.ok(old.slice(1).every(img => !img.src && !img.dataset.failed));
+    assert.ok(f.requests.slice(2).every(r => r.device === f.win.connDevice));
+    await f.verify();
+  }
+});
+
+test('a rejected target stops all retries until the next list arrives', async () => {
+  const f = fixture(40, ({batch, generation}) => {
+    if (batch && generation === '1') return new Response('{}', {status: 409});
+  });
+  await f.load();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.live.size, 1);
+  f.listing.generation = 2;
+  await f.load(true);
+  assert.ok(f.requests.slice(2).every(r => r.generation === '2'));
+  await f.verify();
+});
+
+test('destroy during a slow single read discards it without fetching the next group', async () => {
+  let finish;
+  const f = fixture(40, () => new Promise(resolve => { finish = resolve; }));
+  await f.ui.loadShots();
+  const pending = f.ui.shots.filling;
+  f.ui.destroy();
+  assert.ok(f.requests[0].signal.aborted);
+  finish();
+  await pending;
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.live.size, 0);
+  assert.ok(f.images.every(img => !img.src && !img.dataset.failed));
+});

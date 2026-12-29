@@ -109,7 +109,8 @@
     const video = { ctl: null, dec: null, gen: 0, shared: false };
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
-    const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0 };
+    const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
+      ctl: null, filling: null, device: null, generation: null, batch: 1 };
     const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
     const clipsState = { list: [], gen: 0, exporting: new Set() };
@@ -492,35 +493,53 @@
       return g ? g.name : `App ${appid}`;
     }
 
-    async function shotBlob(id, thumb) {
+    function shotHeaders() {
+      const headers = { "X-Frame-UI": getUiKey() };
+      if (shots.device) headers["X-Frame-Device"] = shots.device;
+      if (shots.generation != null) headers["X-Frame-Shot-Generation"] = String(shots.generation);
+      return headers;
+    }
+
+    async function shotBlob(id, thumb, signal) {
       const r = await fetchFn(`/api/shots/image?id=${encodeURIComponent(id)}${thumb ? "&thumb=1" : ""}`,
-        { headers: { "X-Frame-UI": getUiKey() } });
-      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+        { headers: shotHeaders(), signal });
+      if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`), { status: r.status });
       return r.blob();
     }
 
-    function shotThumb(id) {
-      const thumbs = shots.thumbs;
+    async function shotThumb(id, signal, preview) {
+      const { thumbs, fill } = shots;
       if (!thumbs.has(id)) {
-        const p = shotBlob(id, true).then(b => URLApi.createObjectURL(b));
-        p.catch(() => { if (thumbs.get(id) === p) thumbs.delete(id); });
-        thumbs.set(id, p);
+        const blob = preview || await shotBlob(id, true, signal);
+        if (fill !== shots.fill) return;
+        if (!thumbs.has(id)) thumbs.set(id, Promise.resolve(URLApi.createObjectURL(blob)));
       }
       return thumbs.get(id);
     }
 
     function loadShots(quiet) {
       if (shots.loading) {
-        const again = () => loadShots();
+        const gen = shots.gen;
+        const again = () => gen === shots.gen && loadShots();
         return quiet === true ? shots.loading : shots.loading.then(again, again);
       }
       const p = readShots(quiet === true).finally(() => { if (shots.loading === p) shots.loading = null; });
       return shots.loading = p;
     }
 
+    function stopThumbs() {
+      shots.fill++;
+      shots.ctl?.abort();
+      shots.ctl = null;
+    }
+
     function resetShots() {
       closeMenu();
-      shots.gen++; shots.fill++; shots.loading = null; shots.list = []; shots.sig = null;
+      stopThumbs();
+      shots.gen++; shots.loading = null; shots.list = []; shots.sig = null;
+      if ($("shotsRefresh")) $("shotsRefresh").disabled = false;
+      shots.device = shots.generation = null;
+      shots.batch = 1;
       for (const p of shots.thumbs.values()) p.then(u => URLApi.revokeObjectURL(u), () => {});
       shots.thumbs = new Map();
     }
@@ -528,7 +547,7 @@
     async function readShots(quiet) {
       const dirty = getTabDirty();
       if (dirty) dirty.shots = false;
-      const gen = shots.gen;
+      const gen = shots.gen, device = win.connDevice;
       if (!quiet && $("shotsRefresh")) $("shotsRefresh").disabled = true;
       let got;
       try {
@@ -536,27 +555,100 @@
       } catch (e) {
         if (gen === shots.gen) {
           if (dirty && (!quiet || shots.sig === null)) dirty.shots = true;
-          if (!quiet) { shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
+          if (!quiet) { stopThumbs(); shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
         }
         return;
-      } finally { if ($("shotsRefresh")) $("shotsRefresh").disabled = false; }
-      if (gen !== shots.gen) return;
+      } finally { if (gen === shots.gen && $("shotsRefresh")) $("shotsRefresh").disabled = false; }
+      if (gen !== shots.gen || (win.connDevice && win.connDevice !== (got.device || device))) return;
+      const target = got.device || device;
+      if (shots.device && (shots.device !== target || shots.generation !== got.generation)) resetShots();
+      shots.device = target;
+      shots.generation = got.generation;
+      shots.batch = target && Number.isInteger(got.generation) && got.thumbBatch === 32 ? 32 : 1;
       ({ shots: shots.list, folder: shots.folder } = got);
       const sig = JSON.stringify(shots.list.map(s => [s.id, s.saved, shotApp(s.appid)]));
       if (sig !== shots.sig) { shots.sig = sig; drawShots(); }
+      else if (quiet && shots.filling) return;
       fillThumbs(quiet);
+    }
+
+    // Validate the entire reply before caching anything. A zero length means
+    // the individual endpoint should try the thumbnail or full screenshot.
+    async function previewBatch(ids, signal) {
+      const query = new URLSearchParams();
+      for (const id of ids) query.append("id", id);
+      const r = await fetchFn("/api/shots/thumbs?" + query, { headers: shotHeaders(), signal });
+      const size = Number(r.headers.get("Content-Length"));
+      if (!r.ok || r.headers.get("Content-Type") !== "application/octet-stream" ||
+          !Number.isInteger(size) || size < ids.length * 4 || size > ids.length * (65536 + 4)) {
+        await r.body?.cancel();
+        throw Object.assign(new Error("Preview batch unavailable"), { status: r.status });
+      }
+      const bytes = new DataView(await r.arrayBuffer());
+      let pos = 0;
+      const previews = new Map();
+      for (const id of ids) {
+        const length = bytes.getUint32(pos);
+        pos += 4;
+        if (length > 65536 || pos + length > bytes.byteLength) throw Error("Invalid preview length");
+        const data = new Uint8Array(bytes.buffer, pos, length);
+        pos += length;
+        if (length) previews.set(id, new Blob([data], { type: id.endsWith(".png") ? "image/png" : "image/jpeg" }));
+      }
+      if (pos !== bytes.byteLength || pos !== size) throw Error("Unexpected preview data");
+      return previews;
     }
 
     async function fillThumbs(quiet) {
       if (!doc) return;
-      const run = ++shots.fill;
+      stopThumbs();
+      // A cancelled fetch can still be settling when a new list arrives.
+      const run = shots.fill;
+      if (shots.filling) await shots.filling;
+      if (run !== shots.fill) return;
+      const ctl = shots.ctl = AbortCtl ? new AbortCtl() : null;
+      const filling = shots.filling = loadPreviews(quiet, run, ctl?.signal);
+      try { await filling; }
+      finally {
+        if (shots.filling === filling) shots.filling = shots.ctl = null;
+      }
+    }
+
+    async function loadPreviews(quiet, run, signal) {
+      const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
       if (!quiet) for (const img of doc.querySelectorAll("#shotGrid img[data-failed]")) delete img.dataset.failed;
-      for (const img of doc.querySelectorAll("#shotGrid img[data-shot]:not([src])" + (quiet ? ":not([data-failed])" : ""))) {
-        const s = shots.list[+img.dataset.shot];
-        let url;
-        try { url = await shotThumb(s.id); } catch { img.alt = "Preview failed"; img.dataset.failed = 1; }
-        if (run !== shots.fill) return;
-        if (url) img.src = url;
+      const pending = Array.from(doc.querySelectorAll("#shotGrid img[data-shot]:not([src])" + (quiet ? ":not([data-failed])" : "")));
+      // Show the first image without waiting for a whole batch on slow links.
+      let size = shots.batch;
+      for (let i = 0; i < pending.length && current();) {
+        const group = pending.slice(i, i + (i === 0 ? 1 : size));
+        i += group.length;
+        const ids = group.map(img => shots.list[+img.dataset.shot].id);
+        const missing = [...new Set(ids.filter(id => !shots.thumbs.has(id)))];
+        let previews;
+        if (missing.length > 1) {
+          // Retry only this read, once. An older or broken endpoint falls
+          // back to the original serial path for the rest of this fill.
+          for (let attempt = 0; attempt < 2 && current(); attempt++) {
+            try {
+              previews = await previewBatch(missing, signal);
+              break;
+            } catch (error) {
+              if (error.status === 409 || !current()) return;
+              if (attempt || error.status < 500) { size = 1; break; }
+            }
+          }
+        }
+        for (const [j, img] of group.entries()) {
+          if (!current()) return;
+          try {
+            const url = await shotThumb(ids[j], signal, previews?.get(ids[j]));
+            if (current()) img.src = url;
+          } catch (error) {
+            if (!current() || error.status === 409) return;
+            img.alt = "Preview failed"; img.dataset.failed = 1;
+          }
+        }
       }
     }
 
@@ -1121,6 +1213,7 @@
     }
 
     function destroy() {
+      resetShots();
       clearTimer(liveTimer); liveTimer = null;
       clearTimer(desk.timer); desk.timer = null;
       clearTimer(rec.timer); rec.timer = null;
