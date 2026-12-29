@@ -149,37 +149,71 @@
       return "key" in event ? { key: event.key, down: false } : { button: event.button, down: false };
     }
 
-    async function unreadableControl(batch = [], sent) {
-      const device = win.connDevice, releases = [...remoteHolds.values()];
+    // A startup poll can fail while a write is still reaching the helper.
+    // Keep that write until either the sender or shutdown accounts for it.
+    let ctrlWrite = null, ctrlClosing = false;
+    function sendControl(batch, device) {
+      const reply = api("/api/touch", { events: batch }, device);
+      ctrlWrite = { batch, reply };
+      return reply;
+    }
+
+    function recordHolds(batch) {
+      for (const event of batch) {
+        const code = event.key ?? event.button;
+        if (code == null) continue;
+        if (event.down) remoteHolds.set(code, releaseFor(event));
+        else remoteHolds.delete(code);
+      }
+    }
+
+    async function unreadableControl() {
+      const device = win.connDevice, write = ctrlWrite;
       const pending = ctrl.queue.filter(e => e.text);
-      if (sent === false) pending.unshift(...batch.filter(e => e.text));
-      // Only an explicit restart can retry an uncertain press's release.
-      if (sent !== true) {
-        for (const event of batch) {
-          const code = event.key ?? event.button;
-          if (code != null && !remoteHolds.has(code) && (sent !== false || isRelease(event)))
-            pending.unshift(releaseFor(event));
+      ctrlReset(true);
+      ctrl.queue = pending;
+      ctrl.sending = true; // a fast restart cannot type ahead of the releases
+      toast("Couldn't confirm input. Check the Frame before turning Control on again.", true);
+      const current = ctrlGuard(), attempt = ctrlAttempt;
+      try {
+        if (write) {
+          const result = await write.reply.catch(() => null);
+          if (!current()) return;
+          if (result?.sent === true) recordHolds(write.batch);
+          else {
+            if (result?.sent === false) ctrl.queue.unshift(...write.batch.filter(e => e.text));
+            // Keep only releases for uncertain presses, never the presses themselves.
+            for (const event of write.batch) {
+              const code = event.key ?? event.button;
+              if (code != null && !remoteHolds.has(code) && (result?.sent !== false || isRelease(event)))
+                ctrl.queue.unshift(releaseFor(event));
+            }
+          }
+        }
+        if (!remoteHolds.size) return;
+        // Bypass the ordinary queue so no text or clicks can follow these releases.
+        const releases = [...remoteHolds.values()];
+        const result = await sendControl(releases, device).catch(() => null);
+        if (!current()) return;
+        if (result?.sent === true) remoteHolds.clear();
+        else {
+          const waiting = ctrl.queue.filter(e => e.text || isRelease(e));
+          ctrlReset();
+          ctrl.queue = [...releases, ...waiting];
+          const message = "Couldn't confirm that the Frame released the keys and buttons. Check before typing.";
+          if (pad.queue.length) padShow({ state: "error", message });
+          toast(message, true);
+        }
+      } finally {
+        if (attempt === ctrlAttempt) {
+          ctrlWrite = null;
+          ctrl.sending = ctrlClosing = false;
+          if (current()) {
+            if (ctrl.on && ctrl.state === "ready") ctrlFlush();
+            if (pad.queue.length) padFlush();
+          }
         }
       }
-      ctrlReset();
-      ctrl.queue = pending;
-      toast("Couldn't confirm input. Check the Frame before turning Control on again.", true);
-      if (!releases.length) return;
-      // Bypass the ordinary queue: no text, clicks, moves or key-downs can follow these releases.
-      const current = ctrlGuard(), attempt = ctrlAttempt;
-      ctrl.sending = true; // a fast restart must not type while the modifier is still down
-      const result = await api("/api/touch", { events: releases }, device).catch(() => null);
-      if (attempt !== ctrlAttempt) return;
-      ctrl.sending = false;
-      if (!current()) return;
-      if (result?.sent !== true) {
-        const waiting = ctrl.queue.filter(e => e.text || isRelease(e));
-        ctrlReset();
-        ctrl.queue = [...releases, ...waiting];
-        toast("Couldn't confirm that the Frame released the keys and buttons. Check before typing.", true);
-        return;
-      }
-      if (ctrl.on && ctrl.state === "ready") ctrlFlush();
     }
 
     function ctrlMode() {
@@ -257,9 +291,10 @@
       }
     }
 
-    function ctrlReset() {
+    function ctrlReset(finishing = false) {
       ctrlAttempt++;
-      remoteHolds.clear();
+      ctrlClosing = finishing;
+      if (!finishing) { ctrlWrite = null; remoteHolds.clear(); }
       ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -311,17 +346,10 @@
       const batch = ctrl.queue.splice(0, n);
       let again = 0;
       try {
-        const r = await api("/api/touch", { events: batch });
+        const r = await sendControl(batch, win.connDevice);
         if (!current()) return;
-        if (r?.sent === true) {
-          for (const event of batch) {
-            const code = event.key ?? event.button;
-            if (code == null) continue;
-            if (event.down) remoteHolds.set(code, releaseFor(event));
-            else remoteHolds.delete(code);
-          }
-        }
-        if (!validStatus(r, true)) return unreadableControl(batch, r?.sent);
+        if (!validStatus(r, true)) return unreadableControl();
+        if (r.sent) recordHolds(batch);
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
@@ -338,6 +366,7 @@
         again = 1000;
       } finally {
         if (!current()) return;
+        ctrlWrite = null;
         ctrl.sending = false;
         ctrlShow();
         clearTimer(ctrl.retry);
@@ -590,7 +619,7 @@
     function padSend(event) {
       if (!inputReady()) return;
       const releasing = event.singlerelease || (event.keyCode && event.down === false);
-      const room = pad.queue.length < 200 || releasing;
+      const room = pad.queue.length < 200 || releasing || "key" in event || "specialKey" in event;
       const reconnecting = ["starting", "pairing", "installing", "waiting"].includes(pad.state) && room;
       const release = releasing && pad.state !== "off";
       if (pad.state !== "ready" && !(reconnecting && !isMove(event)) && !release) return;
@@ -601,7 +630,8 @@
     }
 
     function padKeep(events) {
-      pad.queue = [...events, ...pad.queue].filter(e => !isMove(e)).filter((e, i) => i < 200 || e.singlerelease || (e.keyCode && e.down === false));
+      // The 200-event limit applies to each POST in padFlush, not the unsent tail.
+      pad.queue = [...events, ...pad.queue].filter(e => !isMove(e));
     }
 
     function padReset() {
@@ -628,7 +658,8 @@
     }
 
     async function padFlush() {
-      if (!inputReady() || pad.sending || !pad.queue.length || pad.state !== "ready") return;
+      // Both controls use the same gamescope helper and share its held modifiers.
+      if (!inputReady() || ctrlClosing || pad.sending || !pad.queue.length || pad.state !== "ready") return;
       pad.sending = true;
       const current = inputGuard();
       const events = pad.queue.splice(0, 200);

@@ -1827,3 +1827,159 @@ test('acknowledged keyup and pointer cancellation leave no cleanup to replay',as
   assert.equal(f.input.ctrl.queue.length,0);
   assert.equal(f.input.ctrl.on,false);
 });
+
+for (const button of [false,true]) for (const restart of [false,true]) {
+  test(`late Control acknowledgement releases ${button?'a button':'a key'} before typing, restart ${restart}`,async()=>{
+    const p=latePage(), f=typingPage(p);
+    p.on('A'); f.input.ctrlToggle(true);
+    const start=f.polls.shift();
+    const key={code:'ControlLeft',preventDefault(){},stopPropagation(){}};
+    if(button) f.input.ctrlButton('left',true); else f.events.viewerkeydown(key);
+    f.input.ctrlText('x');
+    start.truncate(); await tick();
+    assert.equal(f.input.ctrl.on,false);
+    assert.equal(f.posts.length,1);
+    f.events.viewerkeyup(key); f.events.viewerblur();
+    if(restart){
+      f.input.ctrlToggle(true);
+      f.polls.shift().reply({state:'ready'}); await tick();
+      assert.equal(f.posts.length,1);
+    }
+    f.posts[0].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.posts.length,2);
+    assert.equal(f.posts[1].target,'A');
+    assert.deepEqual(f.posts[1].batch,[button?{button:'left',down:false}:{key:29,down:false}]);
+    f.events.viewerkeyup(key); f.events.viewerblur();
+    f.posts[1].reply({state:'ready',sent:true}); await tick();
+    if(!restart){
+      assert.equal(f.posts.length,2);
+      f.input.ctrlToggle(true);
+      f.polls.shift().reply({state:'ready'}); await tick();
+    }
+    assert.equal(f.posts.length,3);
+    assert.deepEqual(f.posts[2].batch.map(e=>Object.keys(e)),[['text']]);
+    f.posts[2].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.input.ctrl.queue.length,0);
+  });
+}
+
+for (const back of [false,true]) test(`late Control acknowledgement stays retired on a switch, return ${back}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.input.ctrlKeyEvent(29,true); f.input.ctrlText('x');
+  f.polls.shift().truncate(); await tick();
+  p.on('B'); if(back) p.on('A');
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.ctrl.queue.length,0);
+  f.input.ctrlText('y');
+  assert.equal(f.posts[1].target,back?'A':'B');
+  assert.equal(f.posts[1].count,1);
+});
+
+for (const failure of ['accepted','lost headers','truncated','refused','starting']) {
+  test(`long keyboard paste preserves the complete unsent tail after ${failure}`,async()=>{
+    const p=latePage(), f=typingPage(p);
+    p.on('A');
+    const paste='a\n'.repeat(101)+'END';
+    const starting=failure==='starting';
+    f.input.padShow({state:starting?'starting':'ready'});
+    f.events.padTypebeforeinput({inputType:'insertFromPaste',data:paste,preventDefault(){}});
+    assert.equal(f.input.pad.queue.length,starting?203:202);
+    if(starting) f.input.padShow({state:'ready'});
+    const first=f.posts.shift(), delivered=[];
+    if(failure!=='refused') delivered.push(...first.batch);
+    if(failure==='lost headers') first.disconnect();
+    else if(failure==='truncated') first.truncate();
+    else if(failure==='refused') first.reply({state:'error',sent:false});
+    else first.reply({state:'ready',sent:true});
+    await tick();
+    if(!starting && failure!=='accepted'){
+      assert.equal(f.posts.length,0);
+      assert.equal(f.input.pad.queue.length,failure==='refused'?203:202);
+      const retry=p.els.padOn.onclick();
+      f.polls.shift().reply({state:'ready'}); await retry;
+    }
+    while(f.posts.length){
+      const post=f.posts.shift();
+      assert.equal(post.target,'A');
+      assert.ok(post.count>0 && post.count<=200);
+      delivered.push(...post.batch);
+      post.reply({state:'ready',sent:true}); await tick();
+    }
+    assert.equal(delivered.map(e=>e.specialKey===12?'\n':e.key).join(''),paste);
+    assert.equal(f.input.pad.queue.length,0);
+  });
+}
+
+test('a second ambiguous paste batch retains releases and later text in order',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  f.input.padText('a\n'.repeat(250)+'END');
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts[1].count,200);
+  f.input.padSend({keyCode:29,down:false});
+  f.input.padText('last');
+  f.posts[1].disconnect(); await tick();
+  assert.equal(f.input.pad.queue.length,302);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts.map(r=>r.count),[1,200,200,102]);
+  assert.deepEqual(f.posts[3].batch.slice(-3),[{key:'END'},{keyCode:29,down:false},{key:'last'}]);
+  f.posts[3].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+});
+
+test('the keyboard sharing Live Control waits for the late modifier release',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.input.ctrlKeyEvent(29,true);
+  f.polls.shift().truncate(); await tick();
+  f.type();
+  assert.equal(f.posts.length,1);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+  assert.equal(f.posts.length,2);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,3);
+  assert.deepEqual(f.posts[2].batch,[{key:'x'}]);
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+});
+
+for (const refused of [false,true]) test(`a late ${refused?'refused':'uncertain'} press is never replayed on restart`, async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.input.ctrlButton('left',true);
+  f.input.ctrlText('x');
+  f.polls.shift().truncate(); await tick();
+  if (refused) f.posts[0].reply({state:'starting',sent:false});
+  else f.posts[0].disconnect();
+  await tick();
+  assert.equal(f.posts.length,1);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,2);
+  assert.equal(f.posts[1].batch.some(e=>e.down===true),false);
+  assert.equal(f.posts[1].batch.filter(e=>e.text).length,1);
+  if (!refused) assert.deepEqual(f.posts[1].batch[0],{button:'left',down:false});
+});
+
+test('an unconfirmed late modifier release also stops the shared keyboard queue',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.input.ctrlKeyEvent(29,true);
+  f.polls.shift().truncate(); await tick();
+  f.type();
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+  f.posts[1].disconnect(); await tick();
+  assert.equal(f.input.pad.state,'error');
+  assert.equal(f.input.pad.queue.length,1);
+  assert.equal(f.posts.length,2);
+  p.on('B');
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.input.ctrl.queue.length,0);
+});
