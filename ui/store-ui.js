@@ -421,21 +421,27 @@
       catalog: false, mediaIndex: 0, start: 0, total: null, pageSize: 50, hasMore: false, browseLoaded: false,
       loading: false, error: "", detail: null, detailSeq: 0,
     };
-    let gmTimer = null;
+    let gmTimer = null, renderedOwnedFilter = null;
     let steamHls = null, steamMediaSeq = 0, steamHlsLoad = null;
 
     async function loadOwned() {
       const dirty = getTabDirty();
       if (dirty) dirty.owned = false;
       const generation = shared.devGen;
+      let previous;
       if ($("gmReload")) $("gmReload").disabled = true;
       try {
         const r = await api("/api/steam/owned");
         if (generation !== shared.devGen) return;
+        // Compare against the view at response time, including any intervening user actions.
+        if (gm.src === "owned" && gm.dl && r.download && r.download.appid === gm.dl.appid && r.country === gm.country) {
+          previous = { games: gm.owned, download: gm.dl };
+        }
         gm.owned = r.games; gm.country = r.country || gm.country; gm.dl = r.download;
         gm.byId = new Map(gm.owned.map(g => [g.id, g]));
       } catch (e) {
         if (generation !== shared.devGen) return;
+        renderedOwnedFilter = null;
         if (dirty) dirty.owned = true;
         if (!gm.owned && $("gmGrid")) failed($("gmGrid"), e);
         if (!e.offline) log("Steam library: " + e.message, "e");
@@ -450,7 +456,10 @@
       }
       clearTimer(gm.poll);
       if (d) gm.poll = setTimer(loadOwned, doc && doc.hidden ? 30000 : 5000);
-      renderChips(); filterGames(true); renderHome();
+      if (!previous || !updateOwnedProgress(previous)) {
+        renderChips(); filterGames(true);
+      }
+      renderHome();
       if ($("steamDetail")?.open && gm.detail && $("steamDetailActions")) {
         $("steamDetailActions").innerHTML = gameButtons(gm.detail.id, gm.detail.name, gm.detail.free === true, true);
       }
@@ -511,7 +520,7 @@
       const key = String(id).match(/^(sub|bundle)_(\d+)$/);
       const storeUrl = key ? `https://store.steampowered.com/${key[1]}/${key[2]}/` : `https://store.steampowered.com/app/${id}/`;
       const open = `<button class="small" data-gm="store" data-id="${id}" data-name="${esc(name)}" title="Open the Steam store page in the headset">Store in headset</button>`;
-      if (d && d.appid === id) return `<span class="tag">${d.paused ? "Paused" : "Downloading"} ${d.percent ?? 0}%</span>`;
+      if (d && d.appid === id) return `<span class="tag">${downloadLabel(d)}</span>`;
       if (g && g.installed) return (detail ? `<span class="tag">Installed</span>` : "") +
         `<button class="play small" data-launch="${id}" data-name="${esc(name)}">▶ Play</button>` +
         (detail && !nativeVROnly ? `<button class="small" data-mod="${id}" data-name="${esc(name)}" title="Flat-to-VR mod for Unreal Engine games">VR mod</button>` : "");
@@ -546,6 +555,52 @@
       gm.shown += next.length;
       gm.shownBySource[gm.src] = gm.shown;
       if ($("gmMore")) $("gmMore").hidden = gm.shown >= gm.results.length;
+    }
+
+    function downloadLabel(d) {
+      return `${d.paused ? "Paused" : "Downloading"} ${d.percent ?? 0}%`;
+    }
+
+    function ownedFilter() {
+      return JSON.stringify([shared.devGen, gm.q, ...gm.filters.owned]);
+    }
+
+    // Steam returns fresh, flat JSON records. Check all fields, including new
+    // metadata, so matching IDs alone can never keep a stale card.
+    function sameFields(a, b, progress) {
+      const keys = Object.keys(a);
+      if (keys.length !== Object.keys(b).length) return false;
+      for (const key of keys) {
+        if (a[key] !== b[key] && !(progress.includes(key) && Object.hasOwn(b, key))) return false;
+      }
+      return true;
+    }
+
+    function updateOwnedProgress(previous) {
+      const grid = $("gmGrid"), d = gm.dl;
+      if (!gm.shown || grid?.children?.length !== gm.shown || gm.byId.size !== gm.owned.length ||
+          renderedOwnedFilter !== ownedFilter() || previous.games?.length !== gm.owned.length ||
+          !Number.isFinite(d.percent ?? 0) || !sameFields(previous.download, d, ["percent", "bps", "eta"]) ||
+          !gm.owned.every((g, i) => sameFields(previous.games[i], g, ["pct"])) ||
+          grid.querySelector("button:disabled, :focus")) return false;
+
+      const covers = grid.querySelectorAll(".steam-art img");
+      if (covers.length !== gm.shown) return false;
+      const index = gm.results.findIndex(g => g.id === d.appid);
+      if (index >= 0 && index < gm.shown) {
+        const card = grid.children[index], bar = card.querySelector(".bar i"), label = card.querySelector(".row .tag");
+        if (!bar || !label) return false;
+        if (d.percent !== previous.download.percent) {
+          label.textContent = downloadLabel(d);
+          bar.style.width = `${d.percent ?? 0}%`;
+        }
+      }
+      gm.results = gm.results.map(g => gm.byId.get(g.id));
+      // A full render also retries covers that fell back or failed to load.
+      covers.forEach((img, i) => {
+        if (!img.hasAttribute("data-fallback")) img.parentElement.outerHTML = steamArt(gm.results[i], "", esc);
+      });
+      return true;
     }
 
     function filterGames(keepScroll) {
@@ -590,6 +645,7 @@
       const n = Math.max(store && gm.pageSize ? gm.pageSize : 48, keepScroll ? gm.shown : 0);
       if ($("gmGrid")) $("gmGrid").innerHTML = "";
       gm.shown = 0; moreGames(n);
+      renderedOwnedFilter = store ? null : ownedFilter();
       if (!gm.results.length && $("gmGrid")) {
         $("gmGrid").innerHTML = `<div class="sub">${store
           ? "Nothing matches this selection. Try more compatibility ratings on this page, the next page, or a different type or search."
@@ -1614,6 +1670,7 @@
     }
 
     function clearOnSwitch() {
+      renderedOwnedFilter = null;
       sourceState.jobs.clear(); sourceState.detail = null; sourceState.detailRequest++;
       $("appDetail")?.close();
       gm.loading = false; gm.error = ""; gm.browseLoaded = false; gm.detail = null; gm.detailSeq++;
