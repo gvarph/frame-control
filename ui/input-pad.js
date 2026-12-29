@@ -206,6 +206,9 @@
     async function stopControl(warning = "Couldn't confirm input. Check the Frame before turning Control on again.") {
       const device = win.connDevice, write = ctrlWrite;
       const pending = ctrl.queue.filter(e => e.text);
+      if ((pending.length || write?.batch.some(e => e.text)) && ctrl.queue.some(e => e.down)) {
+        warning = (warning ? warning + " " : "") + "Waiting key presses and clicks were canceled.";
+      }
       ctrlReset(true, !warning || pending.length > 0 || write?.batch.some(e => e.text));
       ctrl.queue = pending;
       ctrl.sending = true; // a fast restart cannot type ahead of the releases
@@ -227,9 +230,10 @@
         if (result?.sent === true) remoteHolds.clear();
         else {
           const waiting = ctrl.queue.filter(e => e.text);
-          const paused = textPaused;
+          const paused = textPaused, focus = helperFocus;
           ctrlReset();
           textPaused = paused;
+          helperFocus = focus;
           ctrl.queue = [...releases, ...waiting];
           failedRelease = { device, retrying: false };
           ctrlShow();
@@ -271,15 +275,32 @@
 
     // A text event keeps its original destination. Only Desktop events have
     // a window and display. Never aim a retained chunk at the new selection.
-    let textPaused = false, textStarting = false, helperFocus = null;
+    let textPaused = false, textStarting = false, helperFocus = null, startupFocus = null;
     // Headset input uses relative coordinates. Keep its reported focus local,
     // without turning it into a Desktop event or changing the wire format.
     const headsetFocus = new WeakMap();
+    // All chunks typed during a start share that attempt's binding. Only the
+    // first usable report can fill it in. A restart gets a different object.
+    function observeFocus(status) {
+      if (status.stale) { helperFocus = null; return; }
+      if (status.state !== "ready") return;
+      if (status.focus) {
+        helperFocus = { window: status.focus, display: status.display };
+        if (textStarting && !startupFocus.window) Object.assign(startupFocus, helperFocus);
+      } else if (!helperFocus || ("focus" in status && helperFocus.window)) {
+        // A genuinely unnamed focus is valid for fresh input in this start
+        // only. An interrupted paste needs the user to check the app again.
+        helperFocus = { window: null };
+      }
+    }
+
     function textTargetMatches(event) {
       if (!("window" in event)) {
         const original = headsetFocus.get(event);
-        return getView() === "headset" && !getDesk().shown && (!original ||
-          (original.window === helperFocus?.window && (!original.display || original.display === helperFocus.display)));
+        if (getView() !== "headset" || getDesk().shown) return false;
+        if (!original || textStarting || original === helperFocus) return true;
+        return !!original.window && original.window === helperFocus?.window &&
+          (!original.display || original.display === helperFocus.display);
       }
       const desk = getDesk();
       if (getView() !== "flat" || !desk.loaded || desk.error) return false;
@@ -298,22 +319,52 @@
       loadPanels();
     }
 
+    function cancelTextActions() {
+      // An up for a press that already went out is still needed. An up for
+      // a canceled click or tap must not outlive that click or tap.
+      const held = new Set(remoteHolds.keys());
+      for (const e of ctrlWrite?.batch || []) if (e.down) held.add(e.key ?? e.button);
+      let canceled = false;
+      ctrl.queue = ctrl.queue.filter(e => {
+        if (e.text) return true;
+        const code = e.key ?? e.button;
+        if (isRelease(e)) return !!failedRelease || held.delete(code);
+        if (e.down) {
+          canceled = true;
+          if (!held.has(code)) (e.key ? ctrl.keys : ctrl.held).delete(code);
+        }
+        return false;
+      });
+      if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
+      ctrl.g = null; ctrl.pointers.clear();
+      ctrl.move = null; ctrl.rel = [0, 0];
+      if (canceled) toast("Text paused. Waiting key presses and clicks were canceled.", true);
+    }
+
     function checkText() {
       const writing = ctrlWrite?.batch.find(e => e.text);
       const text = writing || ctrl.queue.find(e => e.text);
       const matches = text && textTargetMatches(text);
       // Changing back, even before a late response, isn't permission to type.
       if (text && !matches) textPaused = true;
+      if (textPaused) cancelTextActions();
       if (!text && !ctrlClosing) textPaused = false;
       if ($("ctrlType")) $("ctrlType").disabled = textPaused;
       if ($("ctrlPending")) $("ctrlPending").hidden = !textPaused;
       if (!textPaused || !text) return;
       const busy = !!writing || ctrlClosing || !!failedRelease;
-      const ready = ctrl.on && ctrl.state === "ready" && !textStarting && !busy && matches;
-      if ($("ctrlPendingMessage")) $("ctrlPendingMessage").textContent = !matches
-        ? ("window" in text ? "Text paused. Focus and capture the original Desktop panel to resume."
-          : "Text paused. Return to the original app in Headset view, capture it and restart Control.")
-        : ctrl.on ? "Text paused. Check the app before resuming." : "Text paused. Turn Control on to resume.";
+      const original = headsetFocus.get(text);
+      const unknown = original && !original.window && !textStarting;
+      const canConfirm = unknown && helperFocus && !helperFocus.window && getView() === "headset" && !getDesk().shown;
+      const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
+        !textStarting && !busy && (matches || canConfirm);
+      let message = "Text paused. Check the app before resuming.";
+      if (!ctrl.on) message = "Text paused. Turn Control on to resume.";
+      else if (canConfirm) message = "The Frame didn't report an app. Check the original app before resuming.";
+      else if (unknown) message = "Couldn't confirm the original app. Discard this text and paste again.";
+      else if (!matches) message = "window" in text ? "Text paused. Focus and capture the original Desktop panel to resume."
+        : "Text paused. Return to the original app in Headset view, capture it and restart Control.";
+      if ($("ctrlPendingMessage")) $("ctrlPendingMessage").textContent = message;
       if ($("ctrlResume")) $("ctrlResume").disabled = !ready;
       if ($("ctrlDiscard")) $("ctrlDiscard").disabled = !!writing || ctrlClosing;
       return ready;
@@ -334,7 +385,7 @@
       let warn = false;
       if (!t.ok) { text = t.why; warn = true; }
       else if (ctrl.state === "error") { text = ctrl.message || "Control isn't working"; warn = true; }
-      else if (ctrl.state === "starting") text = "Connecting…";
+      else if (ctrl.state === "starting" || textStarting) text = "Connecting…";
       b.textContent = text;
       b.classList.toggle("warn", warn);
     }
@@ -345,7 +396,9 @@
       if (!on) return ctrl.on ? stopControl("") : undefined;
       if (!inputReady()) return toast(waitingForDevice, true);
       if (failedRelease) return retryRelease(() => ctrlToggle(true));
-      textStarting = ctrlClosing || ctrl.queue.some(e => e.text);
+      textStarting = true;
+      startupFocus = {};
+      helperFocus = null;
       ctrl.on = true;
       setZoom(1);
       ctrlPoll(0);
@@ -368,7 +421,7 @@
           const mismatch = text?.window && "focus" in r &&
             (r.focus !== text.window || (r.display && r.display !== text.display));
           if (text && (r.stale || mismatch)) stalePanel([text]);
-          helperFocus = { window: r.focus, display: r.display };
+          observeFocus(r);
           textStarting = false;
         }
       } catch (e) {
@@ -417,6 +470,7 @@
     function ctrlSend(events) {
       if (!ctrl.on || !inputReady()) return;
       ctrl.queue.push(...events.map(e => isMoveEvent(e) ? e : ctrlAim(e)).filter(Boolean));
+      if (textPaused) cancelTextActions();
       // A paste can exceed the motion backlog limit. Keep every unsent
       // chunk and avoid rescanning the whole queue for each line of text.
       if (ctrl.queue.length > 300 && events.some(e => !e.text)) {
@@ -437,19 +491,31 @@
         return;
       }
       checkText();
-      // An outstanding paste must never block key and button releases.
-      const queue = textPaused || textStarting ? ctrl.queue.filter(e => !e.text) : ctrl.queue;
+      // Wait in FIFO order for the start check. Only releases of existing
+      // holds may pass the paste, never the second half of a queued tap.
+      const blocked = textPaused || (textStarting && ctrl.queue.some(e => e.text));
+      let queue = ctrl.queue;
+      if (blocked) {
+        if (!remoteHolds.size) return;
+        const held = new Set(remoteHolds.keys());
+        queue = ctrl.queue.filter(e => {
+          const code = e.key ?? e.button;
+          if (e.down) held.delete(code); // its following up belongs to the queued press
+          return isRelease(e) && held.delete(code);
+        });
+      }
       if (!queue.length) return;
       ctrl.sending = true;
       const current = ctrlGuard();
       let n = 0, chars = 0;
       while (n < queue.length && n < 200 && (n === 0 || chars + (queue[n].text?.length || 0) <= 100)) {
+        if (chars && !queue[n].text) break;
         if (queue[n].text && !textTargetMatches(queue[n])) break;
         chars += queue[n].text?.length || 0;
         n++;
       }
       const batch = queue.splice(0, n);
-      if (queue !== ctrl.queue) ctrl.queue = [...ctrl.queue.filter(e => e.text), ...queue];
+      if (blocked) ctrl.queue = ctrl.queue.filter(e => !batch.includes(e));
       const typing = batch.some(e => e.text || (e.key && e.down));
       let again = 0;
       try {
@@ -457,7 +523,7 @@
         if (!current()) return;
         if (!validStatus(r, true)) return stopControl();
         if (r.sent) recordHolds(batch);
-        if ("focus" in r) helperFocus = { window: r.focus, display: r.display };
+        observeFocus(r);
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) stalePanel(batch, r.sent);
         if (!r.sent && r.state === "error") {
@@ -476,6 +542,9 @@
         again = 1000;
       } finally {
         if (!current()) return;
+        // Check the completed text's target before forgetting it. It may be
+        // the last chunk, with a dependent Enter still waiting behind it.
+        if (batch.some(e => e.text)) checkText();
         ctrlWrite = null;
         ctrl.sending = false;
         ctrlShow();
@@ -665,7 +734,10 @@
       }
       for (const part of plain.match(/[\s\S]{1,100}/g) || []) {
         const event = { text: part };
-        if (ctrlMode() === "rel" && helperFocus?.window) headsetFocus.set(event, helperFocus);
+        if (ctrlMode() === "rel") {
+          if (textStarting) headsetFocus.set(event, startupFocus);
+          else headsetFocus.set(event, helperFocus || startupFocus);
+        }
         ctrlSend([event]);
       }
     }
@@ -927,6 +999,14 @@
       if ($("ctrlBtn")) $("ctrlBtn").onclick = () => ctrlToggle(!ctrl.on);
       if ($("ctrlResume")) $("ctrlResume").onclick = () => {
         if (!checkText()) return;
+        // Explicit confirmation can resume an unnamed paste only while the
+        // helper also reports no app. Never adopt a different named focus.
+        if (helperFocus && !helperFocus.window) {
+          for (const e of ctrl.queue) {
+            const original = headsetFocus.get(e);
+            if (original && !original.window) headsetFocus.set(e, helperFocus);
+          }
+        }
         textPaused = false;
         ctrlShow();
         ctrlFlush();
