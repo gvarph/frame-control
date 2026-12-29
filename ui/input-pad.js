@@ -66,16 +66,25 @@
   const isRelease = e => ("button" in e || "key" in e) && e.down === false;
   const isMove = e => Object.keys(e).every(k => k === "dx" || k === "dy");
 
-  function ctrlKeepable(events) {
+  const MOVE_LIMIT = 2000; // per axis, matching INPUT_MOVE_LIMIT on the server
+  function ctrlKeepable(events, buttons = new Set(), combine) {
     const out = [];
-    let move = null;
     for (const e of events) {
-      if (isMoveEvent(e)) { if ("fx" in e) move = e; continue; }
-      if (move && "button" in e && e.down !== false) out.push(move);
-      move = null;
+      const last = out[out.length - 1];
+      // An absolute position replaces an earlier position. Relative moves
+      // add up. Never simplify the path between a button down and its up.
+      if (!buttons.size && last && isMoveEvent(last) && isMoveEvent(e)) {
+        if ("fx" in e && last.window === e.window && last.display === e.display) out.pop();
+        else {
+          const merged = combine?.(last, e);
+          if (merged) { out[out.length - 1] = merged; continue; }
+        }
+      }
+      if ("button" in e) {
+        if (e.down === false) buttons.delete(e.button); else buttons.add(e.button);
+      }
       out.push(e);
     }
-    if (move) out.push(move);
     return out;
   }
 
@@ -294,7 +303,7 @@
     // same event objects survive a definite refusal and the ensuing retry.
     const pinned = new WeakSet(), retired = new WeakSet();
     let startDeadline, focusCheck, focusMessage = "", needsFocusCheck = false;
-    let lastReport = null, verifiedFocus = null;
+    let lastReport = null, observedPanel = null;
 
     // A panel check supersedes a helper snapshot, not just a batch of text.
     // Keep that distinction across idle periods and Control restarts. Older
@@ -308,10 +317,9 @@
       if (!("focus" in status) && !status.stale) return true;
       const revision = status.focusRevision;
       if (lastReport && status.focus === lastReport.window && status.display === lastReport.display &&
-          !!status.stale === lastReport.stale && (!revision || revision === lastReport.revision)) return !verifiedFocus;
+          !!status.stale === lastReport.stale && (!revision || revision === lastReport.revision)) return !lastReport.superseded;
       if (status.state === "ready" || status.stale) {
         lastReport = { window: status.focus, display: status.display, revision, stale: !!status.stale };
-        verifiedFocus = null;
       }
       return true;
     }
@@ -321,7 +329,7 @@
     }
 
     function actionChanged(event, status) {
-      if (event.text || (!event.down && !pinned.has(event))) return false;
+      if (event.text || (!event.down && !pinned.has(event) && !isMoveEvent(event))) return false;
       const target = headsetFocus.get(event) || event;
       if (!textTargetMatches(event) || status?.stale ||
           (target.window && status && "focus" in status &&
@@ -334,7 +342,12 @@
     // All chunks typed during a start share that attempt's binding. Only the
     // first usable report can fill it in. A restart gets a different object.
     function observeFocus(status) {
-      if (status.stale) { helperFocus = null; return; }
+      if (status.stale) {
+        // Fresh relative input can continue, but this report cannot authorize
+        // any retained input or supply a destination for a previous start.
+        helperFocus = { window: null, stale: true };
+        return;
+      }
       if (status.state !== "ready") return;
       if (status.focus) {
         helperFocus = { window: status.focus, display: status.display };
@@ -414,7 +427,8 @@
       const busy = ctrl.sending || ctrlClosing || !!failedRelease;
       const original = headsetFocus.get(text);
       const unknown = original && !original.window && !textStarting;
-      const canConfirm = unknown && helperFocus && !helperFocus.window && getView() === "headset" && !getDesk().shown;
+      const canConfirm = unknown && helperFocus && !helperFocus.stale && !helperFocus.window &&
+        getView() === "headset" && !getDesk().shown;
       const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
         !textStarting && !busy && !focusCheck;
       const missingDisplay = original?.window && !original.display;
@@ -458,11 +472,19 @@
       return { window: result.focus, display: result.focus_display };
     }
 
+    function rememberFocus(focus) {
+      helperFocus = focus;
+      if (lastReport) lastReport.superseded = true;
+    }
+
     function confirmFocus(focus) {
-      helperFocus = verifiedFocus = focus;
-      // Delivery can span many POSTs. A later helper report may replace
-      // the observation, but it must not remove a pending chunk's target.
-      for (const e of ctrl.queue) if (e.text) pinned.add(e);
+      rememberFocus(focus);
+      // Only the retained chunks checked against this panel get a wire
+      // target. Fresh typing must never inherit a previous paste's pin.
+      for (const e of ctrl.queue) {
+        const target = headsetFocus.get(e);
+        if (e.text && target?.window === focus.window && target.display === focus.display) pinned.add(e);
+      }
     }
 
     function pauseForFocus(message) {
@@ -503,6 +525,11 @@
     }
 
     function ctrlShow() {
+      // A newly listed and captured Desktop panel can be newer than the
+      // shared helper's status. Keep the evidence for later Headset actions.
+      const panel = ctrl.on && ctrlMode() === "abs" && getDesk().loaded && !getDesk().error && ctrlTarget().panel;
+      if (panel && panel !== observedPanel) rememberFocus({ window: panel.window, display: panel.display });
+      observedPanel = panel;
       checkText();
       const v = $("viewer"), b = $("ctrlBadge");
       $("ctrlBtn")?.classList.toggle("on", ctrl.on);
@@ -563,16 +590,24 @@
           if (acceptReport(r)) {
             if (text && (r.stale || mismatch)) stalePanel([text]);
             observeFocus(r);
-          } else if (!helperFocus && verifiedFocus) {
-            // An existing helper can repeat the same snapshot on start. Don't
-            // use it to bind new text or to authorize an interrupted paste.
-            const report = lastReport;
-            const focus = await readFocus();
-            if (!current()) return;
-            if (!focus || report !== lastReport) return stopControl("Couldn't check the app. Turn Control on to try again.");
-            confirmFocus(focus);
-            if (!startupFocus.window) Object.assign(startupFocus, focus);
-            needsFocusCheck = false;
+          } else if (!helperFocus) {
+            // A native app may have no X panel. Only pending Headset text
+            // needs a destination check, never ordinary pointer startup.
+            if (text && !("window" in text) && getView() === "headset") {
+              const report = lastReport;
+              const focus = await readFocus();
+              if (!current()) return;
+              if (focus && report === lastReport) {
+                if (!startupFocus.window) Object.assign(startupFocus, focus);
+                confirmFocus(focus);
+                needsFocusCheck = false;
+              } else {
+                textPaused = true;
+                focusMessage = "Couldn't confirm the original app. Return to it and try again, or discard the text.";
+              }
+            } else {
+              helperFocus = { window: null };
+            }
           }
           clearTimer(startDeadline);
           textStarting = false;
@@ -619,6 +654,18 @@
       return p ? { ...e, window: p.window, display: p.display } : null;
     }
 
+    function combineMoves(last, e) {
+      if (!("dx" in last) || !("dx" in e) || headsetFocus.get(last) !== headsetFocus.get(e) ||
+          pinned.has(last) !== pinned.has(e) || retired.has(last) || retired.has(e)) return false;
+      const ax = last.dx, ay = last.dy ?? 0, bx = e.dx, by = e.dy ?? 0;
+      const dx = ax + bx, dy = ay + by;
+      if (ax * by !== ay * bx || ax * bx < 0 || ay * by < 0 || Math.max(Math.abs(dx), Math.abs(dy)) > MOVE_LIMIT) return;
+      const merged = { ...last, dx, dy };
+      if (headsetFocus.has(last)) headsetFocus.set(merged, headsetFocus.get(last));
+      if (pinned.has(last)) pinned.add(merged);
+      return merged;
+    }
+
     function ctrlSend(events) {
       if (!ctrl.on || !inputReady()) return;
       for (const event of events) {
@@ -626,7 +673,7 @@
         if (!e) continue;
         if (!isRelease(e)) {
           if (ctrlMode() === "rel") headsetFocus.set(e, textStarting ? startupFocus : helperFocus || startupFocus);
-          if (e.text ? verifiedFocus : ctrl.queue.some(orderedInput) || ctrlWrite?.batch.some(orderedInput)) pinned.add(e);
+          if (!e.text && (ctrl.queue.some(orderedInput) || ctrlWrite?.batch.some(orderedInput))) pinned.add(e);
         }
         ctrl.queue.push(e);
       }
@@ -634,9 +681,12 @@
       // Trim motion independently of text and physical transitions.
       // ctrlKeepable also keeps the position preceding each click.
       if (ctrl.queue.length > 300 && events.some(e => isMoveEvent(e) || e.scroll)) {
-        const q = ctrlKeepable(ctrl.queue);
-        let scrolls = q.filter(e => e.scroll).length;
-        ctrl.queue = q.filter(e => !e.scroll || scrolls-- <= 200);
+        let scrolls = ctrl.queue.filter(e => e.scroll).length;
+        const q = ctrl.queue.filter(e => !e.scroll || scrolls-- <= 100);
+        const buttons = new Set();
+        for (const e of remoteHolds.values()) if (e.button) buttons.add(e.button);
+        for (const e of ctrlWrite?.batch || []) if (e.button && e.down) buttons.add(e.button);
+        ctrl.queue = ctrlKeepable(q, buttons, combineMoves);
       }
       ctrlFlush();
     }
@@ -689,8 +739,8 @@
         else {
           // Presses can queue before the first waiting reply arrives.
           // Protect their destinations beyond the current 200-event batch.
-          for (const e of batch) if (e.down) pinned.add(e);
-          for (const e of ctrl.queue) if (e.down) pinned.add(e);
+          for (const e of batch) if (e.down || isMoveEvent(e)) pinned.add(e);
+          for (const e of ctrl.queue) if (e.down || isMoveEvent(e)) pinned.add(e);
           if (batch.some(e => e.text)) needsFocusCheck = true;
         }
         if (acceptReport(r)) {
@@ -698,18 +748,24 @@
           for (const e of batch) actionChanged(e, r);
           if (r.stale) stalePanel(batch, r.sent);
         }
+        if (r.sent && batch.some(e => isMoveEvent(e) && retired.has(e)) && ctrl.queue.some(e => e.button && e.down)) {
+          cancelTextActions("The pointer target changed.");
+        }
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (!r.sent && r.state === "error") {
+          if (batch.some(isMoveEvent)) return stopControl("Pointer movement failed. Check the pointer before trying again.");
           if (typing) return stopControl(r.message || "Input stopped. Turn Control on to try again.");
           ctrl.queue.unshift(...batch.filter(isRelease));
           again = 2000;
         } else if (!r.sent) {
-          ctrl.queue.unshift(...ctrlKeepable(batch));
+          // Definite refusal covers the entire batch. Its displacement
+          // may be needed by a click in this batch or in the next one.
+          ctrl.queue.unshift(...batch);
           again = 300;
         }
       } catch (e) {
         if (!current()) return;
-        if (!refused(e) || typing) return stopControl();
+        if (!refused(e) || typing || batch.some(isMoveEvent)) return stopControl();
         ctrl.state = "error"; ctrl.message = e.message;
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
@@ -737,7 +793,15 @@
       ctrl.raf = 0;
       const out = [];
       if (ctrl.move) { out.push(ctrl.move); ctrl.move = null; }
-      if (ctrl.rel[0] || ctrl.rel[1]) { out.push({ dx: Math.round(ctrl.rel[0]), dy: Math.round(ctrl.rel[1]) }); ctrl.rel = [0, 0]; }
+      if (ctrl.rel[0] || ctrl.rel[1]) {
+        const [dx, dy] = ctrl.rel.map(Math.round);
+        const steps = Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / MOVE_LIMIT);
+        for (let i = 1; i <= steps; i++) {
+          out.push({ dx: Math.round(dx * i / steps) - Math.round(dx * (i - 1) / steps),
+            dy: Math.round(dy * i / steps) - Math.round(dy * (i - 1) / steps) });
+        }
+        ctrl.rel = [0, 0];
+      }
       if (out.length) ctrlSend(out);
     }
 
@@ -1009,7 +1073,7 @@
 
     function padReset() {
       inputId = newInputId();
-      lastReport = verifiedFocus = null;
+      lastReport = observedPanel = null;
       padAttempt++;
       padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;
@@ -1184,6 +1248,7 @@
       if ($("ctrlDiscard")) $("ctrlDiscard").onclick = () => {
         if (!textPaused || ctrlClosing || ctrlWrite?.batch.some(e => e.text)) return;
         ctrl.queue = ctrl.queue.filter(e => !e.text);
+        if (!helperFocus && !textStarting && ctrl.on && ctrlMode() === "rel") helperFocus = { window: null };
         needsFocusCheck = false;
         ctrlShow();
         ctrlFlush();

@@ -140,7 +140,7 @@ function page({ mode = "abs", rect = { left: 0, top: 0, width: 640, height: 360 
     if (calls.length === 2) return { state: "ready", sent: true };
     throw new Error("offline");
   } });
-  p.ctrlSend([{ fx: 0.1, fy: 0.1, window: 42 }, { button: "left", down: true }, { key: 30, down: true }]);
+  p.ctrlSend([{ fx: 0.1, fy: 0.1, window: 42, display: ":1" }, { button: "left", down: true }, { key: 30, down: true }]);
   await tick(5);
   const q = p.ctrl.queue;
   if (!(q.length === 3 && "fx" in q[0] && q[1].button === "left" && q[2].key === 30)) fail("kept while starting " + JSON.stringify(q));

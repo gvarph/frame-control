@@ -2936,7 +2936,8 @@ for(const revision of [null,2]) test(`fresh focus outlives recovered text and in
   await f.accept();
   assert.equal(f.warnings.length,0);
   f.paste('b'.repeat(100)+'private tail\n');
-  assert.equal(f.posts.at(-1).batch[0].window,7);
+  // The recovery check covers only the old paste. This is fresh relative input.
+  assert.deepEqual(f.posts.at(-1).batch,[{text:'b'.repeat(100)}]);
   f.toggle();await f.accept();
   const before=f.posts.length;
   f.toggle();f.polls.shift().reply(f.cached);await tick();
@@ -3141,9 +3142,226 @@ test('a change during an automatic continuation check cancels Enter and requires
   read.reply(panelFocus());await tick();
   assert.equal(f.posts.length,1);
   assert.equal(f.ctrlPending.hidden,false);
-  const resume=f.ctrlResume.onclick();
+  assert.equal(f.ctrlResume.disabled,true);
+  assert.equal(f.ctrlCheckFocus.hidden,false);
+  const resume=f.ctrlCheckFocus.onclick();
   f.checks.shift().reply(panelFocus());await resume;
   assert.deepEqual(f.posts[1].batch,[{text:'second line\n',window:7,display:':1'}]);
   f.posts[1].reply({state:'ready',sent:true});await tick();
   assert.equal(f.posts.length,2);
+});
+
+async function completedRecovery(){
+  const f=await livePastePage('headset',{focus:7,display:':1',focusRevision:1});
+  const cached={state:'ready',focus:7,display:':1',focusRevision:1};
+  f.input.ctrlToggle(false);
+  f.posts[0].reply({...cached,sent:true});await tick();
+  await f.start(cached);
+  f.checks.shift().reply(panelFocus());await tick();
+  f.posts[1].reply({...cached,sent:true});await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+  return {...f,cached};
+}
+
+for(const late of [false,true])test(`fresh Headset text after Desktop input uses the new app, delayed reply: ${late}`,async()=>{
+  const f=await completedRecovery();
+  f.show('flat',8);f.paste('desktop');
+  assert.deepEqual(f.posts[2].batch,[{text:'desktop',window:8,display:':1'}]);
+  if(late)f.show('headset');
+  f.posts[2].reply({...f.cached,sent:true});await tick();
+  if(!late)f.show('headset');
+  f.paste('fresh');f.input.ctrlTap(28);
+  assert.deepEqual(f.posts[3].batch,[{text:'fresh'}]);
+  f.posts[3].reply({...f.cached,sent:true});await tick();
+  assert.deepEqual(f.posts[4].batch,[{key:28,down:true,window:8,display:':1'},{key:28,down:false}]);
+  f.posts[4].reply({...f.cached,sent:true});await tick();
+  f.paste('a'.repeat(100)+'suffix');
+  f.input.ctrlToggle(false);f.posts[5].reply({...f.cached,sent:true});await tick();
+  await f.start(f.cached);
+  f.checks.shift().reply(panelFocus(7));await tick();
+  assert.equal(f.posts.length,6);
+  assert.equal(f.ctrlPending.hidden,false);
+  const recovery=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus(8));await recovery;
+  assert.deepEqual(f.posts[6].batch,[{text:'suffix',window:8,display:':1'}]);
+});
+
+test('fresh Headset starts work without Desktop panels after recovery',async()=>{
+  const f=await completedRecovery();
+  for(let i=0;i<2;i++){
+    f.input.ctrlToggle(false);await f.start(f.cached);
+    assert.equal(f.checks.length,0,'starting without waiting text needs no panel lookup');
+    assert.equal(f.input.ctrl.on,true);
+    assert.equal(f.input.ctrl.state,'ready');
+    f.input.ctrlSend([{dx:12,dy:0}]);f.input.ctrlClick('left');
+    const move=f.posts.at(-1);assert.deepEqual(move.batch,[{dx:12,dy:0}]);
+    move.reply({...f.cached,sent:true});await tick();
+    const click=f.posts.at(-1);
+    assert.deepEqual(click.batch,[{button:'left',down:true},{button:'left',down:false}]);
+    click.reply({...f.cached,sent:true});await tick();
+    f.paste('native');assert.deepEqual(f.posts.at(-1).batch,[{text:'native'}]);
+    f.posts.at(-1).reply({...f.cached,sent:true});await tick();
+  }
+});
+
+test('missing panel never authorizes an interrupted Headset continuation',async()=>{
+  const f=await completedRecovery();
+  f.paste('x'.repeat(100)+'end');
+  f.input.ctrlToggle(false);f.posts[2].reply({...f.cached,sent:true});await tick();
+  await f.start(f.cached);
+  f.checks.shift().reply({panels:[],focus:null});await tick();
+  assert.equal(f.input.ctrl.on,true);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.equal(f.ctrlResume.disabled,true);
+  assert.equal(f.posts.length,3);
+  f.ctrlDiscard.onclick();f.paste('fresh');
+  assert.deepEqual(f.posts[3].batch,[{text:'fresh'}]);
+});
+
+async function waitingMotion(){
+  const f=liveOrderingPage();await f.ready(7);
+  f.input.ctrlTap(30);
+  f.posts.shift().reply({state:'waiting',sent:false});await tick();
+  const flush=()=>{f.input.ctrl.retryAt=0;void f.input.ctrlFlush();return f.posts.shift();};
+  return {...f,flush};
+}
+for(const count of [0,197,198,360])test(`relative motion survives click retry across ${count} scroll events`,async()=>{
+  const f=await waitingMotion();
+  for(let i=0;i<count;i++)f.input.ctrlSend([{scroll:[0,1]}]);
+  f.input.ctrlMoveBy(120,0);f.input.ctrlClick('left');
+  for(let i=0;i<3;i++){const post=f.flush();post.reply({state:'waiting',sent:false});await tick();}
+  const delivered=[];
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  while(f.posts.length){
+    const post=f.posts.shift();
+    assert.ok(post.count>0 && post.count<=200);
+    delivered.push(...post.batch.filter(e=>!e.scroll));
+    post.reply({state:'ready',sent:true});await tick();
+  }
+  assert.deepEqual(delivered.map(e=>[e.key??e.button??e.dx,e.down]),
+    [[30,true],[30,false],[120,undefined],['left',true],['left',false]]);
+});
+
+test('relative motion preserves drag positions and displacement across queue trimming',async()=>{
+  const f=await waitingMotion();
+  for(let i=0;i<400;i++)f.input.ctrlSend([{scroll:[1,0]},{dx:10,dy:0}]);
+  f.input.ctrlButton('left',true);
+  f.input.ctrlMoveBy(30,0);f.input.ctrlButton('left',false);
+  f.input.ctrlMoveBy(-20,0);f.input.ctrlClick('right');
+  const first=f.flush();first.reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  let x=0;const clicks=[];
+  while(f.posts.length){
+    const post=f.posts.shift();assert.ok(post.count<=200);
+    for(const e of post.batch){
+      if(e.dx){assert.ok(Math.abs(e.dx)<=2000);x+=e.dx;}
+      if(e.button)clicks.push([e.button,e.down,x]);
+    }
+    post.reply({state:'ready',sent:true});await tick();
+  }
+  assert.deepEqual(clicks,[['left',true,4000],['left',false,4030],['right',true,4010],['right',false,4010]]);
+});
+
+for(const end of ['disconnect','error','switch','off'])test(`relative motion cannot replay or strand a click after ${end}`,async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  f.input.ctrlMoveBy(120,0);f.input.ctrlClick('left');
+  assert.equal(f.posts.length,1);
+  if(end==='switch'){f.p.on('B');f.p.on('A');}
+  if(end==='off')f.toggle();
+  if(end==='disconnect')f.posts[0].disconnect();else f.posts[0].reply({state:'error',sent:false});
+  await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.ctrl.queue.length,0);
+  if(end==='error'||end==='disconnect')assert.ok(f.warnings.length>0);
+});
+
+test('fresh Headset text never reuses a recovered pin after delayed stale feedback',async()=>{
+  const f=await completedRecovery();
+  f.show('flat',8);f.paste('desktop');
+  f.posts[2].reply({...f.cached,sent:true});await tick();
+  f.show('headset');
+  f.input.ctrlSend([{dx:5,dy:1}]);
+  f.posts[3].reply({state:'ready',sent:true,stale:true,focus:8,display:':1',focusRevision:2});await tick();
+  f.paste('fresh');
+  assert.deepEqual(f.posts[4].batch,[{text:'fresh'}]);
+  f.posts[4].reply({state:'ready',sent:true,focus:8,display:':1',focusRevision:3});await tick();
+  assert.equal(f.posts.length,5);
+});
+
+test('relative motion splits a large frame without clipping or reversing the path',async()=>{
+  const f=await waitingMotion();
+  f.input.ctrlMoveBy(4500,-600);f.input.ctrlClick('left');
+  const first=f.flush();
+  first.reply({state:'waiting',sent:false});await tick();
+  const retry=f.flush();
+  const moves=retry.batch.filter(e=>'dx' in e);
+  assert.ok(moves.every(e=>e.dx<=2000&&e.dx>0&&e.dy<0));
+  assert.equal(moves.reduce((n,e)=>n+e.dx,0),4500);
+  assert.equal(moves.reduce((n,e)=>n+e.dy,0),-600);
+  assert.equal(retry.batch.at(-2).button,'left');
+});
+
+for(const absolute of [false,true])test(`a lost move never repeats movement or a click and still releases an existing hold, absolute: ${absolute}`,async()=>{
+  const f=await livePastePage(absolute?'flat':'headset');
+  for(let i=0;i<2;i++){f.posts[i].reply({state:'ready',sent:true});await tick();}
+  f.input.ctrlButton('left',true);
+  f.posts[2].reply({state:'ready',sent:true});await tick();
+  if(absolute)f.input.ctrlMoveTo(.1,.5);else f.input.ctrlMoveBy(120,0);
+  f.input.ctrlButton('left',false);f.input.ctrlClick('right');
+  f.posts[3].disconnect();await tick();
+  assert.deepEqual(f.posts[4].batch,[{button:'left',down:false}]);
+  f.posts[4].reply({state:'ready',sent:true});await tick();
+  await f.start();
+  assert.equal(f.posts.length,5);
+});
+
+test('relative motion that spans a view change cannot bring a delayed click back',async()=>{
+  const f=await livePastePage('headset',{focus:7,display:':1'});
+  for(let i=0;i<2;i++){f.posts[i].reply({state:'ready',sent:true});await tick();}
+  f.input.ctrlMoveBy(120,0);f.input.ctrlClick('left');
+  f.show('flat',8);f.show();
+  f.posts[2].reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();await tick();
+  assert.equal(f.posts.length,3);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+test('a stale response to a separate motion cancels the waiting click',async()=>{
+  const f=liveOrderingPage();await f.ready(7);
+  f.input.ctrlMoveBy(120,0);f.input.ctrlClick('left');
+  f.posts[0].reply({state:'ready',sent:true,stale:true,focus:8,display:':1'});await tick();
+  assert.equal(f.posts.length,1);
+  assert.match(f.warnings.join(' '),/cancel/i);
+});
+
+test('absolute motion keeps drag positions through a refused batch',async()=>{
+  const f=await livePastePage();
+  for(let i=0;i<2;i++){f.posts.shift().reply({state:'ready',sent:true});await tick();}
+  f.input.ctrlTap(30);
+  f.posts.shift().reply({state:'waiting',sent:false});await tick();
+  f.input.ctrlMoveTo(.2,.3);f.input.ctrlButton('left',true);
+  f.input.ctrlMoveTo(.35,.4);f.input.ctrlFlushMoves();
+  for(let i=0;i<310;i++)f.input.ctrlSend([{scroll:[0,1]}]);
+  f.input.ctrlMoveTo(.45,.5);f.input.ctrlButton('left',false);
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  const refused=f.posts.shift();
+  refused.reply({state:'waiting',sent:false});await tick();
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  const retry=f.posts.shift();
+  assert.deepEqual(retry.batch,refused.batch);
+  assert.deepEqual(retry.batch.filter(e=>e.fx||e.button).map(e=>e.fx??e.down),[.2,true,.35,.45,false]);
+});
+
+test('a changed destination cancels a deferred drag but keeps the original button release',async()=>{
+  const f=await livePastePage('headset',{focus:7,display:':1'});
+  for(let i=0;i<2;i++){f.posts[i].reply({state:'ready',sent:true});await tick();}
+  f.input.ctrlButton('left',true);
+  f.posts[2].reply({state:'ready',sent:true});await tick();
+  f.input.ctrlMoveBy(120,0);f.input.ctrlButton('left',false);f.input.ctrlClick('right');
+  f.posts[3].reply({state:'waiting',sent:false});await tick();
+  f.show('flat',8);
+  f.input.ctrl.retryAt=0;void f.input.ctrlFlush();
+  assert.deepEqual(f.posts[4].batch,[{button:'left',down:false}]);
+  assert.match(f.warnings.join(' '),/cancel/i);
 });
