@@ -968,8 +968,14 @@ def _send_touch(body, tool, events, slow=()):
     for event in events:
         # Suppress interrupted chords before a stale continuation can steal
         # ownership back. Never invent a modifier press on a new helper.
-        if any(code not in held for code in event.pop("requires", ())):
+        if any(code not in held for code in event.get("requires", ())):
             continue
+        # Older pages omit requirements. Only this stream's own panel
+        # modifiers can be inferred, and the helper still checks actual focus.
+        if "window" in event and "key" in event and event["down"] and "requires" not in event:
+            modifiers = [c for c in held if c in _MODIFIER_CODES and c != event["key"]]
+            if modifiers:
+                event["requires"] = modifiers
         # Preserve a physical chord earlier in the same batch. Plain text is
         # independent of captured keys, including on clients without a page id.
         if "text" in event and held:

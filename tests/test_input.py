@@ -734,6 +734,15 @@ class SharedInput(unittest.TestCase):
         self.s.remote_input({"events": [{"key": "x"}]})
         self.assertEqual(self.batches(), [[down], [{"key": 29, "down": False}], [{"text": "x"}]])
 
+    def test_legacy_panel_chord_carries_the_same_streams_modifiers_to_the_helper(self):
+        target = {"window": 7, "display": ":1"}
+        for key in (29, 46):
+            self.s.remote_touch({"events": [{**target, "key": key, "down": True}]})
+        self.assertEqual(self.batches()[-1], [{**target, "key": 46, "down": True, "requires": [29]}])
+        self.s.remote_touch({"events": [{"key": 46, "down": False}, {"key": 29, "down": False}]})
+        self.s.remote_touch({"events": [{**target, "key": 46, "down": True}]})
+        self.assertEqual(self.batches()[-1], [{**target, "key": 46, "down": True}])
+
     def test_chord_stays_modified_when_unrelated_text_follows_in_same_batch(self):
         self.pad({"keyCode": 29, "down": True})
         self.pad({"keyCode": 46, "down": True}, {"keyCode": 46, "down": False},
@@ -781,7 +790,7 @@ class SharedInput(unittest.TestCase):
             self.live({"dx": 2}, page="other")
             send({code: 46, "down": True, "requires": [29]}, {code: 46, "down": False}, {code: 29, "down": False})
             self.assertEqual(self.batches(), [[{"key": 29, "down": True}], [{"dx": 2}],
-                                              [{"key": 46, "down": True}, {"key": 46, "down": False},
+                                              [{"key": 46, "down": True, "requires": [29]}, {"key": 46, "down": False},
                                                {"key": 29, "down": False}]])
 
     def test_interrupted_chord_cannot_type_a_letter_or_lift_the_new_owners_key(self):
@@ -816,7 +825,7 @@ class SharedInput(unittest.TestCase):
         self.replace()
         self.live(down, {"key": 46, "down": True, "requires": [29]},
                   {"key": 46, "down": False}, {"key": 29, "down": False}, page="other")
-        self.assertEqual(self.batches(), [[down, {"key": 46, "down": True},
+        self.assertEqual(self.batches(), [[down, {"key": 46, "down": True, "requires": [29]},
                                            {"key": 46, "down": False}, {"key": 29, "down": False}]])
 
     def test_paused_typing_requires_recovery_but_never_blocks_releases(self):

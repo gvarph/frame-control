@@ -104,7 +104,9 @@
   types, even after a lost reply, reload or address edit. If that fails,
   choose **Try again** to release them first. **Send shortcut** sends the
   whole combination together. An interrupted shortcut won't type a stray
-  letter. Turning Control off cancels waiting key presses and clicks.
+  letter, even if the active panel changes. While earlier text finishes,
+  captured keys wait in order and **Esc** still ends capture.
+  Turning Control off cancels waiting key presses and clicks.
   Unsent text waits until you turn Control back on. Long pastes keep all
   their unsent lines for retry.
 

@@ -2263,3 +2263,114 @@ test('holding Ctrl through a quick restart cannot turn the next shortcut into a 
   f.posts[1].reply({state:'ready',sent:true}); await tick();
   assert.deepEqual(f.posts.map(r=>r.batch),[[{key:29,down:true}],[{key:29,down:false}]]);
 });
+
+function waitingCapture(){
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  f.events.padAreapointerdown({pointerType:'mouse',button:0});
+  f.doc.pointerLockElement=p.els.padArea;
+  f.events.docpointerlockchange();
+  assert.equal(f.input.pad.captured,true);
+  function key(code,down,ctrlKey=false){
+    const e={code,ctrlKey,preventDefault(){this.prevented=true;},stopImmediatePropagation(){this.stopped=true;}};
+    p.keys[down?'keydown':'keyup'][0](e);
+    assert.ok(e.prevented && e.stopped,code);
+  }
+  key('KeyA',true); key('KeyA',false);
+  f.posts[0].reply({state:'waiting',sent:false});
+  return {p,f,key};
+}
+
+test('captured keys wait in order across the batch limit and Escape releases capture',async()=>{
+  const {f,key}=waitingCapture(); await tick();
+  assert.equal(f.input.pad.state,'waiting');
+  for(let i=0;i<100;i++){key('KeyB',true);key('KeyB',false);}
+  key('ControlLeft',true,true); key('KeyC',true,true); key('KeyC',false,true); key('Escape',true,true);
+  assert.equal(f.input.pad.captured,false);
+  assert.equal(f.doc.pointerLockElement,null);
+  assert.equal(f.posts.length,1);
+  const pending=f.timers.at(-1)();
+  f.polls.shift().reply({state:'ready',queued:1}); await pending;
+  assert.equal(f.posts.length,1);
+  const poll=f.timers.at(-1)();
+  f.polls.shift().reply({state:'ready'}); await poll;
+  assert.equal(f.posts[1].count,200);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts[2].count,6);
+  const actual=f.posts.slice(1).flatMap(r=>r.batch);
+  const pair=code=>[[code,true],[code,false]];
+  assert.deepEqual(actual.map(e=>[e.keyCode,e.down]),
+    [...pair(30),...Array(100).fill(48).flatMap(pair),[29,true],...pair(46),[29,false]]);
+  assert.deepEqual(actual.at(-3).requires,[29]);
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+});
+
+test('captured keys stop on a failed poll and only known unsent presses can retry',async()=>{
+  const {p,f,key}=waitingCapture(); await tick();
+  key('KeyB',true);
+  const poll=f.timers.at(-1)();
+  f.polls.shift().truncate(); await poll;
+  assert.equal(f.input.pad.captured,false);
+  f.events.docpointerlockchange();
+  assert.equal(f.input.pad.state,'error');
+  assert.match(p.els.padHint.textContent,/Try again/);
+  assert.equal(f.posts.length,1);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  assert.deepEqual(f.posts[1].batch.map(e=>[e.keyCode,e.down]),[[30,true],[30,false],[48,true],[48,false]]);
+  f.posts[1].disconnect(); await tick();
+  assert.deepEqual(f.input.pad.queue,[{keyCode:30,down:false},{keyCode:48,down:false}]);
+});
+
+test('captured keys waiting for queued text cannot follow A-B-A',async()=>{
+  const {p,f,key}=waitingCapture(); await tick();
+  key('KeyC',true);key('KeyC',false);
+  const poll=f.timers.at(-1)();
+  p.on('B'); p.on('A');
+  f.polls.shift().reply({state:'ready'}); await poll;
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,1);
+});
+
+for (const outcome of ['cut','toggle','refused','switch']) test(`Live paste keeps every unsent line past 300 waiting chunks: ${outcome}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  const lines=Array.from({length:302},(_,i)=>String(i).padStart(3,'0')+'x'.repeat(96)+'\n');
+  f.events.ctrlTypebeforeinput({inputType:'insertFromPaste',data:lines.join(''),preventDefault(){}});
+  assert.equal(f.input.ctrl.queue.length,301);
+  if (outcome==='toggle') {
+    for(let i=0;i<320;i++) f.input.ctrlSend([{scroll:[0,1]}]);
+    assert.ok(f.input.ctrl.queue.filter(e=>e.scroll).length<=300);
+    f.input.ctrlToggle(false);
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+  }
+  if (outcome==='switch') {p.on('B');p.on('A');}
+  const first=f.posts.shift();
+  if(outcome==='cut') first.truncate();
+  else first.reply(outcome==='refused'?{state:'error',sent:false}:{state:'ready',sent:true});
+  await tick();
+  if (outcome==='switch') {
+    assert.equal(f.posts.length,0);
+    assert.equal(f.input.ctrl.queue.length,0);
+    return;
+  }
+  if (outcome!=='toggle') {
+    assert.equal(f.posts.length,0);
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+  }
+  const delivered=outcome==='refused'?[]:[first.batch[0].text];
+  while(f.posts.length){
+    const post=f.posts.shift();
+    assert.equal(post.target,'A');
+    assert.equal(post.count,1);
+    assert.equal(post.batch[0].text,lines[delivered.length]);
+    delivered.push(post.batch[0].text);
+    post.reply({state:'ready',sent:true}); await tick();
+  }
+  assert.equal(delivered.length,lines.length);
+  assert.deepEqual(delivered,lines);
+});

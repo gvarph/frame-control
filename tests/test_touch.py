@@ -159,6 +159,23 @@ class Apply(unittest.TestCase):
         self.assertTrue(self.t.STALE[0])
         self.assertEqual(self.said[-1][1].get("stale"), True)
 
+    def test_shortcut_requires_modifiers_the_helper_really_pressed(self):
+        target = {"window": 7, "display": ":1"}
+        for moved in (True, False):
+            gs = self.t.Gamescope.__new__(self.t.Gamescope)
+            gs.device, gs.L, gs.keys, gs.frame = object(), mock.Mock(), set(), mock.Mock()
+            self.focused["window"] = 8 if moved else 7
+            panel = self.t.apply(gs, {**target, "key": 29, "down": True}, None)
+            self.focused["window"] = 7
+            panel = self.t.apply(gs, {**target, "key": 46, "down": True, "requires": [29]}, panel)
+            self.focused["window"] = 8
+            for code in (46, 29):
+                panel = self.t.apply(gs, {**target, "key": code, "down": False}, panel)
+            calls = [call.args[1:] for call in gs.L.ei_device_keyboard_key.call_args_list]
+            presses = [] if moved else [(29, True), (46, True)]
+            self.assertEqual(calls, presses + [(46, False), (29, False)])
+            self.assertEqual(gs.keys, set())
+
     def test_same_window_id_on_the_other_display_is_another_panel(self):
         gs = FakeGamescope()
         self.t.apply(gs, {"fx": 0.5, "fy": 0.5, "window": 7, "display": ":0"}, None)

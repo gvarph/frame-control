@@ -559,7 +559,11 @@ def apply(gs, event, panel):
     if isinstance(event.get("scroll"), list) and len(event["scroll"]) == 2:
         gs.scroll(number(event["scroll"][0], 5000), number(event["scroll"][1], 5000))
     if isinstance(event.get("key"), int) and not isinstance(event["key"], bool) and 0 < event["key"] < 768:
-        gs.key(event["key"], event.get("down") is not False)
+        # The server knows what it wrote to the pipe. A focus change may
+        # have stopped a modifier here before it reached gamescope.
+        down = event.get("down") is not False
+        if not down or all(code in gs.keys for code in event.get("requires", ())):
+            gs.key(event["key"], down)
     if isinstance(event.get("text"), str):
         gs.text(event["text"][:500])
     return panel

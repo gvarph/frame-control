@@ -350,9 +350,11 @@
     function ctrlSend(events) {
       if (!ctrl.on || !inputReady()) return;
       ctrl.queue.push(...events.map(e => isMoveEvent(e) ? e : ctrlAim(e)).filter(Boolean));
-      if (ctrl.queue.length > 300) {
+      // A paste can exceed the motion backlog limit. Keep every unsent
+      // chunk and avoid rescanning the whole queue for each line of text.
+      if (ctrl.queue.length > 300 && events.some(e => !e.text)) {
         const q = ctrlKeepable(ctrl.queue), keep = new Set();
-        q.forEach((e, i) => { if (isRelease(e) || i >= q.length - 200) keep.add(i); });
+        q.forEach((e, i) => { if (e.text || isRelease(e) || i >= q.length - 200) keep.add(i); });
         for (const i of [...keep]) if (i > 0 && "button" in q[i] && q[i].down !== false && "fx" in q[i - 1]) keep.add(i - 1);
         ctrl.queue = q.filter((e, i) => keep.has(i));
       }
@@ -611,8 +613,16 @@
       const waiting = !inputReady();
       if (waiting) status = { state: "off" };
       else if (failedRelease && failedRelease.device === win.connDevice) status = { state: "error", message: releaseWarning };
+      // The helper can be ready while the text that blocked our keys is still landing.
+      if (pad.state === "waiting" && status.state === "ready" && status.queued) {
+        status = { ...status, state: "waiting" };
+      }
       pad.state = status.state || "off";
       if (pad.state === "error") padAttempt++;
+      if (pad.state === "error" || pad.state === "off") {
+        lockRequest = null;
+        if (pad.captured) padStopCapture();
+      }
       if ($("padType")) $("padType").disabled = waiting || pad.state === "error";
       pad.queued = status.queued || 0;
       const ready = pad.state === "ready";
@@ -664,7 +674,7 @@
     function padSend(event) {
       if (!inputReady()) return;
       const releasing = event.singlerelease || (event.keyCode && event.down === false);
-      const room = pad.queue.length < 200 || releasing || "key" in event || "specialKey" in event;
+      const room = pad.queue.length < 200 || releasing || "keyCode" in event || "key" in event || "specialKey" in event;
       const reconnecting = ["starting", "pairing", "installing", "waiting"].includes(pad.state) && room;
       const release = releasing && pad.state !== "off";
       if (pad.state !== "ready" && !(reconnecting && !isMove(event)) && !release) return;
@@ -766,9 +776,11 @@
     function padPhysicalKey(e, down) {
       const code = EVDEV[e.code];
       if (!code || (!down && !pad.keys.has(code))) return;
-      if (down && (!pad.captured || pad.state !== "ready" || e.isComposing)) return;
-      if (code === 1 && down) { padStopCapture(); return; }
+      if (down && (!pad.captured || e.isComposing)) return;
+      // Capture still owns these keys while another window's text settles.
+      // padFlush waits for ready. Escape must work throughout the wait.
       e.preventDefault(); e.stopImmediatePropagation();
+      if (code === 1 && down) { padStopCapture(); return; }
       if (down) {
         for (const [flag, codes] of PAD_MODIFIERS) {
           if (codes.includes(code)) continue;
@@ -1035,7 +1047,8 @@
           win.frameApp?.captureKeys?.(pad.captured);
           if (!pad.captured) padStopCapture();
           $("padArea")?.classList.toggle("captured", pad.captured);
-          padShow({ state: pad.state });
+          // Unlocking on error must not replace the explanation or restart polling.
+          if (pad.state !== "error") padShow({ state: pad.state, queued: pad.queued });
         });
       }
       if (win?.addEventListener) {
