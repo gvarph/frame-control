@@ -2182,3 +2182,84 @@ test('Live text refused during a handoff waits for an explicit restart',async()=
   f.polls.shift().reply({state:'ready'}); await tick();
   assert.deepEqual(f.posts[1].batch,[{text:'a'},{text:'b'}]);
 });
+
+for (const live of [true,false]) test(`split physical chord remembers its modifier, Live: ${live}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'});
+  if (live) {
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+  }
+  const key=live?f.input.ctrlKeyEvent:f.input.padKeyState;
+  key(29,true); key(46,true); key(46,false); key(29,false);
+  assert.equal(f.posts.length,1);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[1].batch[0].requires,[29]);
+  assert.equal(f.posts[1].batch.at(-1).down,false);
+});
+
+for (const status of [200,409]) test(`refused Live modifier retires its queued chord, HTTP ${status}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  const key=f.input.ctrlKeyEvent;
+  key(29,true); key(46,true); key(46,false); key(29,false); f.input.ctrlText('q');
+  f.posts[0].reply({state:'error',sent:false,message:'Try again'},status); await tick();
+  assert.equal(f.input.ctrl.on,false);
+  assert.deepEqual(f.input.ctrl.queue,[{text:'q'}]);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{text:'q'}]);
+});
+
+for (const late of [false,true]) test(`Control off retires a waiting Enter even across keyboard retry, late response: ${late}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(28,true); f.input.ctrlKeyEvent(28,false); f.input.ctrlText('q');
+  if (late) f.input.ctrlToggle(false);
+  f.posts[0].reply({state:'waiting',sent:false}); await tick();
+  if (!late) f.input.ctrlToggle(false);
+  const retry=p.els.padOn.onclick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  f.input.ctrl.retryAt=0;
+  void f.input.ctrlFlush(); await tick();
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.input.ctrl.queue,[{text:'q'}]);
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{text:'q'}]);
+});
+
+for (const restart of [false,true]) test(`Control off during an accepted down sends only the release, restart: ${restart}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(29,true); f.input.ctrlKeyEvent(46,true); f.input.ctrlText('q');
+  f.input.ctrlToggle(false);
+  if (restart) {
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+  }
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,restart?3:2);
+  if (restart) assert.deepEqual(f.posts[2].batch,[{text:'q'}]);
+  else assert.deepEqual(f.input.ctrl.queue,[{text:'q'}]);
+});
+
+test('holding Ctrl through a quick restart cannot turn the next shortcut into a letter',async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  const key=code=>({code,ctrlKey:true,preventDefault(){},stopPropagation(){}});
+  f.events.viewerkeydown(key('ControlLeft'));
+  f.input.ctrlToggle(false); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.events.viewerkeydown(key('KeyC')); f.events.viewerkeyup(key('KeyC'));
+  f.events.viewerkeyup(key('ControlLeft'));
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts.map(r=>r.batch),[[{key:29,down:true}],[{key:29,down:false}]]);
+});

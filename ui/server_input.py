@@ -169,6 +169,20 @@ INPUT_TEXT_LIMIT = 500  # characters per event
 INPUT_BATCH_LIMIT = 200  # events per request
 
 
+_MODIFIER_CODES = {29, 42, 54, 56, 97, 100, 125, 126}
+
+
+def _key_requirements(event, out):
+    if "requires" not in event:
+        return
+    codes = event["requires"]
+    if (not isinstance(codes, list) or len(codes) > len(_MODIFIER_CODES)
+            or any(type(c) is not int or c not in _MODIFIER_CODES for c in codes)):
+        raise Failure("Invalid keyboard modifiers", 400)
+    if out["down"]:
+        out["requires"] = codes
+
+
 def input_event(event):
     """Validate text/tap input and physical Linux key press/release events."""
     if not isinstance(event, dict):
@@ -206,6 +220,7 @@ def input_event(event):
         if "key" in out or "specialKey" in out or any(out.get(m) for m in ("ctrl", "alt", "shift", "super")):
             raise Failure("keyCode cannot also contain text, specialKey or modifier flags", 400)
         out.update(keyCode=code, down=event["down"])
+        _key_requirements(event, out)
     if not set(out) - {"ctrl", "alt", "shift", "super"}:
         raise Failure("input event has nothing to do", 400)
     return out
@@ -590,6 +605,8 @@ def pad_events(events, kde=False):
             # Physical keys have their own ordered press/release stream. Never
             # hand these stateful events to KDE Connect's text-only tap route.
             out.append({"key": e["keyCode"], "down": e["down"]})
+            if "requires" in e:
+                out[-1]["requires"] = e["requires"]
         if "dx" in e or "dy" in e:
             if not e.get("scroll"):
                 out.append({k: e[k] for k in ("dx", "dy") if k in e})
@@ -883,6 +900,7 @@ def touch_event(event):
         if isinstance(key, bool) or not isinstance(key, int) or not 0 < key < 768:
             raise Failure("key must be a Linux key code", 400)
         out["key"], out["down"] = key, event.get("down") is not False
+        _key_requirements(event, out)
     text_limit = _get("INPUT_TEXT_LIMIT")
     if "text" in event:
         text = event["text"]
@@ -941,21 +959,17 @@ def _send_touch(body, tool, events, slow=()):
     owner = (tool, page)
     # Holds belong to this process, not to its address or a particular renderer.
     # An old client without a window id still has separate Live and pad streams.
-    if proc is None or getattr(agent, "hold_proc", None) is not proc:
+    if proc is None or getattr(agent, "hold_proc", None) is not proc or proc.poll() is not None:
         agent.hold_proc, agent.holds, agent.owner = proc, {}, None
-    writing = slow or any(e.get("down") is not False for e in events)
-    if agent.holds and writing and owner != agent.owner:
-        releases = list(agent.holds.values())
-        if not agent.send(releases).get("sent"):
-            return {"state": "error", "sent": False, "message": "Couldn't release the previous controls. Try again."}
-        agent.holds.clear()
-        _get("_note_typed")(releases)
-
     # A late release from a different window or an old worker must not lift
     # another person's key. Within a batch, keep an intentional down/up pair.
     held = agent.holds.copy() if owner == agent.owner else {}
     batch = []
     for event in events:
+        # Suppress interrupted chords before a stale continuation can steal
+        # ownership back. Never invent a modifier press on a new helper.
+        if any(code not in held for code in event.pop("requires", ())):
+            continue
         # Preserve a physical chord earlier in the same batch. Plain text is
         # independent of captured keys, including on clients without a page id.
         if "text" in event and held:
@@ -974,11 +988,28 @@ def _send_touch(body, tool, events, slow=()):
     if slow and held:
         batch.extend(held.values())
         held.clear()
-    if events and not batch:
+    if events and not batch and not slow:
         return {**agent.status, "sent": True}
+    if agent.holds and owner != agent.owner and (batch or slow):
+        # Pointer motion alone can coexist with another window's keys. A held
+        # button, however, would turn that movement into a drag.
+        if (not slow and not any("button" in e for e in agent.holds.values())
+                and all(e.keys() <= {"dx", "dy", "fx", "fy", "window", "display"} for e in batch)):
+            return agent.send(batch)
+        releases = list(agent.holds.values())
+        result = agent.send(releases)
+        if not result.get("sent"):
+            if result.get("state") == "starting":
+                return result
+            return {"state": "error", "sent": False, "message": "Couldn't release the previous controls. Try again."}
+        agent.holds.clear()
+        _get("_note_typed")(releases)
     if any(e.get("down") and (held or "key" in e) for e in batch):
         # KDE Connect types asynchronously. A later hold must not overtake it.
         with _get("_kde_lock"):
+            if _get("_kde_error"):
+                return {"state": "error", "sent": False,
+                        "message": "Queued text is paused. Choose Try again in Keyboard and trackpad."}
             if _get("_kde_queue") or _get("time").time() < _get("_kde_until"):
                 return {"state": "waiting", "sent": False}
     status = agent.send(batch)

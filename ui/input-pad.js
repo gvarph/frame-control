@@ -36,6 +36,13 @@
   };
   const PAD_MODIFIERS = [["ctrlKey", [29, 97]], ["altKey", [56, 100]], ["shiftKey", [42, 54]], ["metaKey", [125, 126]]];
   const PAD_MODIFIER_CODES = new Set(PAD_MODIFIERS.flatMap(([, codes]) => codes));
+  // A physical chord may span requests. The other window may have taken
+  // control between them, so the letter needs its original modifiers.
+  function physicalKey(event, keys) {
+    if (!event.down) return event;
+    const required = [...keys].filter(k => PAD_MODIFIER_CODES.has(k) && k !== (event.key ?? event.keyCode));
+    return required.length ? { ...event, requires: required } : event;
+  }
   const PAD_SHORTCUTS = { copy: [29, 46], paste: [29, 47], undo: [29, 44], switch: [56, 15], terminal: [29, 56, 20], super: [125] };
   const PAD_SPEED = 1.6, PAD_SCROLL_STEP = 18;
 
@@ -196,13 +203,13 @@
       return resume();
     }
 
-    async function unreadableControl() {
+    async function stopControl(warning = "Couldn't confirm input. Check the Frame before turning Control on again.") {
       const device = win.connDevice, write = ctrlWrite;
       const pending = ctrl.queue.filter(e => e.text);
-      ctrlReset(true);
+      ctrlReset(true, !warning);
       ctrl.queue = pending;
       ctrl.sending = true; // a fast restart cannot type ahead of the releases
-      toast("Couldn't confirm input. Check the Frame before turning Control on again.", true);
+      if (warning) toast(warning, true);
       const current = ctrlGuard(), attempt = ctrlAttempt;
       try {
         if (write) {
@@ -277,17 +284,17 @@
     }
 
     function ctrlToggle(on) {
-      if (on && !inputReady()) return toast(waitingForDevice, true);
-      if (on && failedRelease) return retryRelease(() => ctrlToggle(true));
-      if (!on) ctrlRelease();
-      ctrl.on = on;
-      if (on) {
-        setZoom(1);
-        ctrlPoll(0);
-        if (getView() === "flat" && !getDesk().loaded) watchPanels();
-        if (!TOUCH) $("viewer")?.focus({ preventScroll: true });
-      }
-      if (win.frameApp && win.frameApp.captureKeys) win.frameApp.captureKeys(on && doc?.activeElement === $("viewer"));
+      // Retire pending actions and timers before any queued release can flush.
+      // Wait for an in-flight press, then release only what may have landed.
+      if (!on) return ctrl.on ? stopControl("") : undefined;
+      if (!inputReady()) return toast(waitingForDevice, true);
+      if (failedRelease) return retryRelease(() => ctrlToggle(true));
+      ctrl.on = true;
+      setZoom(1);
+      ctrlPoll(0);
+      if (getView() === "flat" && !getDesk().loaded) watchPanels();
+      if (!TOUCH) $("viewer")?.focus({ preventScroll: true });
+      if (win.frameApp && win.frameApp.captureKeys) win.frameApp.captureKeys(doc?.activeElement === $("viewer"));
       ctrlShow();
     }
 
@@ -296,7 +303,7 @@
       try {
         const r = await inputRequest(n ? "/api/touch" : "/api/touch?start=1");
         if (!current()) return;
-        if (!validStatus(r) || (!n && r.state === "off")) return unreadableControl();
+        if (!validStatus(r) || (!n && r.state === "off")) return stopControl();
         ctrl.state = r.state; ctrl.message = r.message || "";
       } catch (e) {
         if (!current()) return;
@@ -313,7 +320,7 @@
       }
     }
 
-    function ctrlReset(finishing = false) {
+    function ctrlReset(finishing = false, keepPanels = false) {
       ctrlAttempt++;
       ctrlClosing = finishing;
       if (!finishing) { ctrlWrite = failedRelease = null; remoteHolds.clear(); }
@@ -324,10 +331,12 @@
       if ($("ctrlType")) { $("ctrlType").value = ""; $("ctrlType").blur?.(); }
       ctrl.move = null; ctrl.rel = [0, 0]; ctrl.raf = 0; ctrl.retryAt = 0;
       ctrl.held.clear(); ctrl.keys.clear(); ctrl.pointers.clear(); ctrl.g = null;
-      const desk = getDesk();
-      desk.request++; desk.why = "";
-      desk.panels = []; desk.focus = null; desk.shown = null; desk.pick = ""; desk.loaded = false; desk.error = "";
-      if ($("panelPick")) $("panelPick").innerHTML = "";
+      if (!keepPanels) {
+        const desk = getDesk();
+        desk.request++; desk.why = "";
+        desk.panels = []; desk.focus = null; desk.shown = null; desk.pick = ""; desk.loaded = false; desk.error = "";
+        if ($("panelPick")) $("panelPick").innerHTML = "";
+      }
       win.frameApp?.captureKeys?.(false);
       ctrlShow();
     }
@@ -339,7 +348,7 @@
     }
 
     function ctrlSend(events) {
-      if (!inputReady()) return;
+      if (!ctrl.on || !inputReady()) return;
       ctrl.queue.push(...events.map(e => isMoveEvent(e) ? e : ctrlAim(e)).filter(Boolean));
       if (ctrl.queue.length > 300) {
         const q = ctrlKeepable(ctrl.queue), keep = new Set();
@@ -351,7 +360,7 @@
     }
 
     async function ctrlFlush() {
-      if (!inputReady() || failedRelease || ctrl.sending || !ctrl.queue.length) return;
+      if (!ctrl.on || !inputReady() || failedRelease || ctrl.sending || !ctrl.queue.length) return;
       const wait = (ctrl.retryAt || 0) - Date.now();
       if (wait > 0) {
         clearTimer(ctrl.retry);
@@ -366,16 +375,17 @@
         n++;
       }
       const batch = ctrl.queue.splice(0, n);
+      const typing = batch.some(e => e.text || (e.key && e.down));
       let again = 0;
       try {
         const r = await sendControl(batch, win.connDevice);
         if (!current()) return;
-        if (!validStatus(r, true)) return unreadableControl();
+        if (!validStatus(r, true)) return stopControl();
         if (r.sent) recordHolds(batch);
         ctrl.state = r.state; ctrl.message = r.message || "";
         if (r.stale) loadPanels();
         if (!r.sent && r.state === "error") {
-          if (batch.some(e => e.text)) return unreadableControl();
+          if (typing) return stopControl(r.message || "Input stopped. Turn Control on to try again.");
           ctrl.queue.unshift(...batch.filter(isRelease));
           again = 2000;
         } else if (!r.sent) {
@@ -384,7 +394,7 @@
         }
       } catch (e) {
         if (!current()) return;
-        if (!refused(e) || batch.some(event => event.text)) return unreadableControl();
+        if (!refused(e) || typing) return stopControl();
         ctrl.state = "error"; ctrl.message = e.message;
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
@@ -433,7 +443,7 @@
     function ctrlKeyEvent(code, down) {
       ctrlFlushMoves();
       if (down) ctrl.keys.add(code); else ctrl.keys.delete(code);
-      ctrlSend([ctrlAim({ key: code, down })]);
+      ctrlSend([ctrlAim(physicalKey({ key: code, down }, ctrl.keys))]);
     }
 
     function ctrlClick(name = "left") {
@@ -552,7 +562,15 @@
       if (!code) return;
       e.preventDefault();
       e.stopPropagation();
-      if (down && e.repeat && [29, 42, 54, 56, 97, 100, 125, 126].includes(code)) return;
+      if (down && e.repeat && PAD_MODIFIER_CODES.has(code)) return;
+      // After a restart the browser can still report a modifier whose down
+      // belonged to the previous session. Don't send the shortcut without it.
+      if (down && !PAD_MODIFIER_CODES.has(code)) {
+        for (const [flag, codes] of PAD_MODIFIERS) {
+          const held = IS_MAC && flag === "metaKey" ? ctrl.keys.has(29) : codes.some(c => ctrl.keys.has(c));
+          if (e[flag] && !held) return;
+        }
+      }
       if (!down && !ctrl.keys.has(code)) return;
       ctrlKeyEvent(code, down);
     }
@@ -725,7 +743,7 @@
 
     function padKeyState(code, down) {
       if (pad.keys.has(code) === down) return;
-      padSend({ keyCode: code, down });
+      padSend(physicalKey({ keyCode: code, down }, pad.keys));
       if (down) pad.keys.add(code); else pad.keys.delete(code);
     }
 

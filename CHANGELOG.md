@@ -103,7 +103,10 @@
   and the keyboard release held keys and buttons before another window
   types, even after a lost reply, reload or address edit. If that fails,
   choose **Try again** to release them first. **Send shortcut** sends the
-  whole combination together. Long pastes keep all their unsent lines for retry.
+  whole combination together. An interrupted shortcut won't type a stray
+  letter. Turning Control off cancels waiting key presses and clicks.
+  Unsent text waits until you turn Control back on. Long pastes keep all
+  their unsent lines for retry.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list

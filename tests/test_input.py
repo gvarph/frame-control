@@ -773,6 +773,65 @@ class SharedInput(unittest.TestCase):
             self.assertEqual(self.s._kde_queue, [{"key": "é"}])
             self.assertEqual(len(self.batches()), 2)
 
+    def test_foreign_motion_keeps_an_in_progress_keyboard_chord(self):
+        for live in (True, False):
+            self.replace()
+            send, code = (self.live, "key") if live else (self.pad, "keyCode")
+            send({code: 29, "down": True})
+            self.live({"dx": 2}, page="other")
+            send({code: 46, "down": True, "requires": [29]}, {code: 46, "down": False}, {code: 29, "down": False})
+            self.assertEqual(self.batches(), [[{"key": 29, "down": True}], [{"dx": 2}],
+                                              [{"key": 46, "down": True}, {"key": 46, "down": False},
+                                               {"key": 29, "down": False}]])
+
+    def test_interrupted_chord_cannot_type_a_letter_or_lift_the_new_owners_key(self):
+        for live in (True, False):
+            self.replace()
+            send, code = (self.live, "key") if live else (self.pad, "keyCode")
+            send({code: 29, "down": True})
+            self.live({"key": 29, "down": True}, page="other")
+            send({code: 46, "down": True, "requires": [29]}, {code: 46, "down": False}, {code: 29, "down": False})
+            self.assertEqual(self.batches(), [[{"key": 29, "down": True}], [{"key": 29, "down": False}],
+                                              [{"key": 29, "down": True}]])
+            self.live({"key": 29, "down": False}, page="other")
+            self.assertEqual(self.batches()[-1], [{"key": 29, "down": False}])
+
+    def test_invalid_modifier_requirements_cannot_become_plain_keys(self):
+        for validate, field in ((self.s.input_event, "keyCode"), (self.s.touch_event, "key")):
+            for required in (29, [True], [46], [29] * 9):
+                with self.assertRaises(self.s.Failure):
+                    validate({field: 46, "down": True, "requires": required})
+
+    def test_exited_helper_starts_a_replacement_without_an_old_release(self):
+        down = {"key": 29, "down": True}
+        self.live(down)
+        self.agent.proc.poll.return_value = 1
+        self.agent.status = {"state": "error"}
+
+        def start():
+            self.agent.status = {"state": "starting"}
+
+        with mock.patch.object(self.agent, "start", side_effect=start):
+            self.assertEqual(self.live(down, page="other"), {"state": "starting", "sent": False})
+        self.replace()
+        self.live(down, {"key": 46, "down": True, "requires": [29]},
+                  {"key": 46, "down": False}, {"key": 29, "down": False}, page="other")
+        self.assertEqual(self.batches(), [[down, {"key": 46, "down": True},
+                                           {"key": 46, "down": False}, {"key": 29, "down": False}]])
+
+    def test_paused_typing_requires_recovery_but_never_blocks_releases(self):
+        self.live({"key": 29, "down": True})
+        self.s._kde_queue.append({"key": "é"})
+        enter = {"key": 28, "down": True}
+        self.assertEqual(self.live(enter), {"state": "waiting", "sent": False})
+        self.s._kde_error = "Typing paused"
+        paused = self.live(enter)
+        self.assertEqual(paused["state"], "error")
+        self.assertFalse(paused["sent"])
+        self.assertIn("Try again", paused["message"])
+        self.assertTrue(self.live({"key": 29, "down": False})["sent"])
+        self.assertEqual(self.batches(), [[{"key": 29, "down": True}], [{"key": 29, "down": False}]])
+
 
 class PadDelivery(unittest.TestCase):
     """remote_input's promises: "sent" means the whole batch is taken; accents go once, in order."""
