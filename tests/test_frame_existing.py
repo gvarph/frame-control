@@ -3139,10 +3139,14 @@ class _CdpPage:
             if b0 & 0x80:
                 return json.loads(msg.decode("utf-8"))
 
-    def call(self, method, params=None):
+    class _NavigationError(RuntimeError):
+        pass
+
+    def call(self, method, params=None, *, deadline=None):
         self.seq += 1
         cid = self.seq
-        deadline = time.monotonic() + self.timeout
+        call_deadline = time.monotonic() + self.timeout
+        deadline = call_deadline if deadline is None else min(deadline, call_deadline)
         self._send(
             json.dumps({"id": cid, "method": method, "params": params or {}}),
             deadline=deadline,
@@ -3153,22 +3157,35 @@ class _CdpPage:
             msg = self._recv(deadline=deadline, context=method)
             if msg.get("id") == cid:
                 if "error" in msg:
-                    raise RuntimeError(f"CDP {method}: {msg['error']}")
+                    error = msg["error"]
+                    if method == "Runtime.evaluate" and error == {
+                        "code": -32000, "message": "Inspected target navigated or closed",
+                    }:
+                        raise self._NavigationError(f"CDP {method}: {error}")
+                    raise RuntimeError(f"CDP {method}: {error}")
                 return msg.get("result", {})
 
-    def eval(self, expr):
-        res = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True})
+    def eval(self, expr, *, deadline=None):
+        res = self.call("Runtime.evaluate", {
+            "expression": expr, "awaitPromise": True, "returnByValue": True,
+        }, deadline=deadline)
         if "exceptionDetails" in res:
             raise RuntimeError(f"JS exception: {res['exceptionDetails']}")
         return res.get("result", {}).get("value")
 
-    def wait_for(self, expr, timeout=SLOW):
+    def wait_for(self, expr, timeout=SLOW, *, reloading=False):
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
-            last = self.eval(expr)
-            if last:
-                return last
+            try:
+                last = self.eval(expr, deadline=deadline if reloading else None)
+                if last:
+                    return last
+            except self._NavigationError as exc:
+                # Between documents Chrome may have no context for the readiness check.
+                if not reloading:
+                    raise
+                last = exc
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.1, remaining))
@@ -3178,7 +3195,7 @@ class _CdpPage:
         # The old page answers until the new one is there, so it carries a mark.
         self.eval("window.beforeReload = true")
         self.call("Page.reload", {"ignoreCache": True})
-        self.wait_for("!window.beforeReload && document.readyState === 'complete'")
+        self.wait_for("!window.beforeReload && document.readyState === 'complete'", reloading=True)
 
     def screenshot(self, path):
         res = self.call("Page.captureScreenshot", {"format": "png"})
@@ -3577,6 +3594,34 @@ print(json.dumps(out))
         lines = [line for line in stdout.splitlines() if line.strip()]
         self.assertTrue(lines, f"probe produced no output; stderr={stderr}")
         return json.loads(lines[-1])
+
+    def test_reload_retries_only_the_readiness_probe(self):
+        page = _CdpPage.__new__(_CdpPage)
+        page.timeout = 20
+        page.seq = 0
+        page._send = mock.Mock()
+        navigation = {"code": -32000, "message": "Inspected target navigated or closed"}
+        page._recv = mock.Mock(side_effect=[
+            {"id": 1, "result": {"result": {"value": True}}},  # Mark the old page.
+            {"id": 2, "result": {}},  # Page.reload acknowledged.
+            {"id": 3, "error": navigation},
+            {"id": 4, "result": {"result": {"value": False}}},
+            {"id": 5, "result": {"result": {"value": True}}},
+            {"id": 6, "error": navigation},
+        ])
+        with mock.patch.object(time, "sleep"):
+            page.reload()
+        sent = [json.loads(call.args[0]) for call in page._send.call_args_list]
+        ready = "!window.beforeReload && document.readyState === 'complete'"
+        self.assertEqual([(msg["method"], msg["params"].get("expression")) for msg in sent], [
+            ("Runtime.evaluate", "window.beforeReload = true"),
+            ("Page.reload", None),
+            ("Runtime.evaluate", ready),
+            ("Runtime.evaluate", ready),
+            ("Runtime.evaluate", ready),
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Inspected target navigated or closed"):
+            page.wait_for(ready)
 
     def test_handshake_eof_fails_fast_and_closes_socket(self):
         for label, partial in (
