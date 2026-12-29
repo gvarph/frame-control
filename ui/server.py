@@ -3660,6 +3660,8 @@ class Handler(BaseHTTPRequestHandler):
         ensure_master()
         # stderr goes to a file: nothing reads it while streaming, and a full
         # pipe would stall ffmpeg. It's only read if the stream fails to start.
+        video_stop = threading.Event()
+        chunks = None
         errors = tempfile.TemporaryFile()
         try:
             proc = server_ssh.open_channel([*SSH, FRAME, remote], stdin=subprocess.PIPE,
@@ -3677,11 +3679,11 @@ class Handler(BaseHTTPRequestHandler):
                     old.terminate()
                 except OSError:
                     pass
-            chunks = _pipe_reader(proc.stdout)
+            chunks = _pipe_reader(proc.stdout, video_stop=video_stop)
             # Nothing is sent until the first bytes arrive, so a failure to
             # start still comes back as a JSON error.
             first = _next_chunk(chunks, 20)
-            if not first:
+            if not first or _stream_proc is not proc:
                 if LINK and LINK.gen != generation:
                     raise Failure("The headset connection changed. Start video again.", 409)
                 with _stream_lock:
@@ -3711,7 +3713,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
                 self.end_headers()
                 self.close_connection = True  # the body ends when the connection does
-                while chunk:
+                while chunk and _stream_proc is proc:
                     self.wfile.write(chunk)
                     self.wfile.flush()
                     # A stalled headset view ends the stream rather than
@@ -3720,6 +3722,13 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass  # the page stopped watching (or stopped reading); the body has started, so no JSON
         finally:
+            # The single producer checks stop before every read. Free one
+            # slot for its last put (including EOF) before stopping SSH,
+            # which also unblocks any outstanding read.
+            video_stop.set()
+            if chunks is not None:
+                with contextlib.suppress(queue.Empty):
+                    chunks.get_nowait()
             if proc.poll() is None:
                 try:
                     proc.terminate()

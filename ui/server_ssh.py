@@ -1041,19 +1041,21 @@ def fetch_file(remote, local):
         raise _get("openssh_failure")("scp", r)
 
 
-def _pipe_reader(pipe):
+def _pipe_reader(pipe, *, video_stop=None):
     """Chunks from a pipe via a thread; select() can't wait on pipes on Windows."""
-    chunks = queue.Queue()  # unbounded: the pump never blocks, so it ends at EOF
+    # Live applies backpressure after four 64 KiB reads. Keep draining rsync
+    # progress independently of the transfer's cancellation and wait paths.
+    chunks = queue.Queue(maxsize=4 if video_stop is not None else 0)
 
     def pump():
-        try:
-            while True:
+        while video_stop is None or not video_stop.is_set():
+            try:
                 chunk = pipe.read1(1 << 16) if hasattr(pipe, "read1") else os.read(pipe.fileno(), 1 << 16)
-                chunks.put(chunk)
-                if not chunk:
-                    return
-        except (OSError, ValueError):
-            chunks.put(b"")
+            except (OSError, ValueError):
+                chunk = b""
+            chunks.put(chunk)
+            if not chunk:
+                return
 
     _get("threading").Thread(target=pump, daemon=True).start()
     return chunks
