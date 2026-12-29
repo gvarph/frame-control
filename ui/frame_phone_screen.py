@@ -218,7 +218,12 @@ class Session:
                             or (now - start > 20 and not self.decoded.is_set())):
                         raise TimeoutError
                     header = struct.pack('>BQII', key, time.monotonic_ns() // 1000, seq, 0)
-                    self.ws.send(header + frame, 2)
+                    try:
+                        self.ws.send(header + frame, 2)
+                    except ConnectionError:
+                        # The write can detect a viewer disconnect before the reader does.
+                        self.cancel()
+                        return
             finally:
                 with self.lock:
                     self.ticket = None
