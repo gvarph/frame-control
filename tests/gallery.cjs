@@ -12,9 +12,10 @@ function packet(data) {
 }
 
 function fixture(n, reply, legacy = false, list) {
-  let images, active = 0, peak = 0;
+  let images, markup, active = 0, peak = 0;
   const win = { connDevice: 'a' }, requests = [], live = new Set();
   const grid = { set innerHTML(html) {
+    markup = html;
     images = Array.from(html.matchAll(/data-shot="(\d+)"/g), m => ({dataset: {shot: m[1]}}));
   }};
   const doc = { querySelectorAll(q) {
@@ -27,7 +28,7 @@ function fixture(n, reply, legacy = false, list) {
   };
   const ui = mount({
     window: win, document: doc, $: id => id === 'shotGrid' ? grid : null, bind: false, startPolling: false,
-    api: list ? path => list(path, listing) : async () => listing,
+    api: list ? (path, body) => list(path, listing, body) : async () => listing,
     URL: {
       createObjectURL(blob) { const url = URL.createObjectURL(blob); live.add(url); return url; },
       revokeObjectURL(url) { assert.ok(live.delete(url)); URL.revokeObjectURL(url); },
@@ -71,7 +72,7 @@ function fixture(n, reply, legacy = false, list) {
     await tick();
     assert.equal(live.size, 0);
   }
-  return {ui, requests, load, verify, listing, win, live, get images() { return images; }};
+  return {ui, requests, load, verify, listing, win, live, get images() { return images; }, get markup() { return markup; }};
 }
 
 test('first preview is independent, then bounded batches, no warm rereads', async () => {
@@ -101,6 +102,64 @@ test('manual refreshes share a slow preview and queue just one pass over failure
     assert.deepEqual(f.requests.map(r => r.ids), [ids.slice(0, 1), ids.slice(1), ...(fail ? [[ids[0]]] : [])]);
     await f.verify();
   }
+});
+
+test('Save and quiet metadata updates keep the active preview and publish only to the new card', async () => {
+  for (const quiet of [false, true]) {
+    let release, copies = 0;
+    const f = fixture(1, () => {
+      if (release) return new Response('{}', {status: 502}); // only a duplicate would fail
+      return new Promise(resolve => { release = resolve; });
+    }, false, (path, listing, body) => {
+      if (path === '/api/shots/save') {
+        assert.deepEqual(body.ids, [listing.shots[0].id]);
+        listing.shots[0].saved = true;
+        return {saved: ++copies};
+      }
+      return structuredClone(listing);
+    });
+    await f.ui.loadShots();
+    const old = f.images[0];
+    assert.match(f.markup, /data-shot-save="0"/);
+    if (quiet) {
+      f.listing.shots[0].saved = true;
+      await f.ui.loadShots(true);
+    } else {
+      await f.ui.saveShots(f.ui.shots.list);
+      await f.ui.shots.loading;
+    }
+    assert.equal(copies, quiet ? 0 : 1);
+    assert.match(f.markup, /On computer/);
+    assert.notEqual(f.images[0], old);
+    assert.equal(f.requests[0].signal.aborted, false);
+    release();
+    await f.ui.shots.filling;
+    await f.load(true);
+    await f.load(true);
+    assert.equal(f.requests.length, 1);
+    assert.ok(!old.src && !old.dataset.failed);
+    await f.verify();
+  }
+});
+
+test('redrawing labels during a batch retains completed previews and delivers the batch to current cards', async () => {
+  let release;
+  const f = fixture(36, ({batch}) => {
+    if (batch && !release) return new Promise(resolve => { release = resolve; });
+  });
+  await f.ui.loadShots();
+  await tick();
+  const old = f.images;
+  assert.ok(old[0].src);
+  f.listing.shots[9].saved = true;
+  await f.ui.loadShots(true);
+  assert.equal(f.images[0].src, old[0].src);
+  assert.equal(f.requests[1].signal.aborted, false);
+  release();
+  await f.ui.shots.filling;
+  assert.ok(old.slice(1).every(img => !img.src && !img.dataset.failed));
+  assert.deepEqual(f.requests.map(r => r.ids.length), [1, 32, 3]);
+  await f.verify();
 });
 
 test('a broken HTTP 200 list and subsequent polls preserve the working gallery', async () => {
@@ -173,8 +232,8 @@ test('one missing image stays failed until a manual refresh, which reads only th
   await f.verify();
 });
 
-test('a slow batch cannot retry or publish after a switch or same-device redraw', async () => {
-  for (const move of [false, true]) {
+test('a slow batch cannot retry or publish after list, generation or device replacement', async () => {
+  for (const change of ['list', 'generation', 'device']) {
     let release;
     const f = fixture(8, ({batch}) => {
       if (batch && !release) return new Promise(resolve => { release = resolve; });
@@ -188,18 +247,21 @@ test('a slow batch cannot retry or publish after a switch or same-device redraw'
     await f.ui.loadShots();
     assert.equal(f.requests.length, 2);
     assert.equal(f.requests[1].signal.aborted, false);
-    if (move) {
+    if (change === 'device') {
       f.ui.resetShots();
       f.win.connDevice = f.listing.device = 'b';
+    } else if (change === 'generation') {
+      f.listing.generation++;
+      f.listing.shots[0].saved = true;
     } else f.listing.shots.shift();
     const next = f.ui.loadShots();
     await Promise.resolve();
-    release(move ? undefined : new Response('', {status: 502}));
+    release(change === 'list' ? new Response('', {status: 502}) : undefined);
     await next;
     await tick();
     assert.ok(f.requests[1].signal.aborted);
     assert.ok(old.slice(1).every(img => !img.src && !img.dataset.failed));
-    assert.ok(f.requests.slice(2).every(r => r.device === f.win.connDevice));
+    assert.ok(f.requests.slice(2).every(r => r.device === f.win.connDevice && r.generation === String(f.listing.generation)));
     await f.verify();
   }
 });

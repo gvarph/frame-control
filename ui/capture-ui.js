@@ -109,7 +109,7 @@
     const video = { ctl: null, dec: null, gen: 0, shared: false };
     let obsState = { state: "idle" };
     const desk = { panels: [], focus: null, pick: "", timer: null, loaded: false, shown: null, why: "", error: "", request: 0, watch: 0 };
-    const shots = { list: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
+    const shots = { list: [], cards: [], sig: null, thumbs: new Map(), loading: null, gen: 0, fill: 0,
       ctl: null, filling: null, retryFailed: false, device: null, generation: null, batch: 1 };
     const autoSync = { s: null, copied: null };
     const rec = { state: "idle", timer: null };
@@ -537,7 +537,7 @@
     function resetShots() {
       closeMenu();
       stopThumbs();
-      shots.gen++; shots.loading = null; shots.list = []; shots.sig = null;
+      shots.gen++; shots.loading = null; shots.list = []; shots.cards = []; shots.sig = null;
       if ($("shotsRefresh")) $("shotsRefresh").disabled = false;
       shots.device = shots.generation = null;
       shots.batch = 1;
@@ -561,7 +561,7 @@
       } catch (e) {
         if (gen === shots.gen) {
           if (dirty && (!quiet || shots.sig === null)) dirty.shots = true;
-          if (!quiet) { stopThumbs(); shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
+          if (!quiet) { stopThumbs(); shots.cards = []; shots.sig = null; if ($("shotGrid")) failed($("shotGrid"), e); }
         }
         return;
       } finally { if (gen === shots.gen && $("shotsRefresh")) $("shotsRefresh").disabled = false; }
@@ -573,8 +573,13 @@
       shots.batch = target && Number.isInteger(got.generation) && got.thumbBatch === 32 ? 32 : 1;
       ({ shots: shots.list, folder: shots.folder } = got);
       const sig = JSON.stringify(shots.list.map(s => [s.id, s.saved, shotApp(s.appid)]));
-      if (sig !== shots.sig) { shots.sig = sig; drawShots(); }
-      else if (shots.filling) {
+      if (sig !== shots.sig) {
+        const sameIds = shots.cards.length === shots.list.length && shots.cards.every((card, i) => card.id === shots.list[i].id);
+        shots.sig = sig;
+        drawShots(sameIds);
+        if (!sameIds) { fillThumbs(quiet); return; }
+      }
+      if (shots.filling) {
         // Aborting the browser fetch doesn't stop an SSH read already in progress.
         if (!quiet) shots.retryFailed = true;
         return;
@@ -626,14 +631,14 @@
 
     async function loadPreviews(quiet, run, signal) {
       const current = () => run === shots.fill && (!win.connDevice || win.connDevice === shots.device);
-      if (!quiet) for (const img of doc.querySelectorAll("#shotGrid img[data-failed]")) delete img.dataset.failed;
-      const pending = Array.from(doc.querySelectorAll("#shotGrid img[data-shot]:not([src])" + (quiet ? ":not([data-failed])" : "")));
+      const pending = shots.cards.filter(({img}) => !img.src && !(quiet && img.dataset.failed));
+      if (!quiet) for (const {img} of pending) delete img.dataset.failed;
       // Show the first image without waiting for a whole batch on slow links.
       let size = shots.batch;
       for (let i = 0; i < pending.length && current();) {
         const group = pending.slice(i, i + (i === 0 ? 1 : size));
         i += group.length;
-        const ids = group.map(img => shots.list[+img.dataset.shot].id);
+        const ids = group.map(card => card.id);
         const missing = [...new Set(ids.filter(id => !shots.thumbs.has(id)))];
         let previews;
         if (missing.length > 1) {
@@ -649,14 +654,14 @@
             }
           }
         }
-        for (const [j, img] of group.entries()) {
+        for (const card of group) {
           if (!current()) return;
           try {
-            const url = await shotThumb(ids[j], signal, previews?.get(ids[j]));
-            if (current()) img.src = url;
+            const url = await shotThumb(card.id, signal, previews?.get(card.id));
+            if (current()) card.img.src = url;
           } catch (error) {
             if (!current() || error.status === 409) return;
-            img.alt = "Preview failed"; img.dataset.failed = 1;
+            card.img.alt = "Preview failed"; card.img.dataset.failed = 1;
           }
         }
       }
@@ -666,7 +671,7 @@
       }
     }
 
-    function drawShots() {
+    function drawShots(sameIds = false) {
       const ids = new Set(shots.list.map(s => s.id));
       for (const [id, p] of shots.thumbs) {
         if (!ids.has(id)) { shots.thumbs.delete(id); p.then(u => URLApi.revokeObjectURL(u), () => {}); }
@@ -686,6 +691,19 @@
               ${s.saved && !HOST.mobile ? `<span class="tag">On ${HOST.computer}</span>` : `<button class="small" data-shot-save="${i}">Save</button>`}
             </div></div>`).join("")
           : `<div class="sub">No screenshots on the Frame yet.</div>`;
+        // A saved flag or app label can change mid-read. Keep the same card
+        // objects so pending reads publish only to their replacement images.
+        const images = doc.querySelectorAll("#shotGrid img[data-shot]");
+        if (!sameIds) {
+          shots.cards = Array.from(images, (img, i) => ({id: shots.list[i].id, img}));
+        } else {
+          shots.cards.forEach((card, i) => {
+            const img = images[i];
+            if (card.img.src) img.src = card.img.src;
+            if (card.img.dataset.failed) { img.alt = card.img.alt; img.dataset.failed = 1; }
+            card.img = img;
+          });
+        }
       }
     }
 
