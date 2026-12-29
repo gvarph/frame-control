@@ -206,7 +206,7 @@
     async function stopControl(warning = "Couldn't confirm input. Check the Frame before turning Control on again.") {
       const device = win.connDevice, write = ctrlWrite;
       const pending = ctrl.queue.filter(e => e.text);
-      ctrlReset(true, !warning);
+      ctrlReset(true, !warning || pending.length > 0 || write?.batch.some(e => e.text));
       ctrl.queue = pending;
       ctrl.sending = true; // a fast restart cannot type ahead of the releases
       if (warning) toast(warning, true);
@@ -217,6 +217,7 @@
           if (!current()) return;
           if (result?.sent === false) ctrl.queue.unshift(...write.batch.filter(e => e.text));
           else recordHolds(write.batch, result?.sent === true);
+          if (result?.stale) stalePanel(write.batch, result.sent);
         }
         if (!remoteHolds.size) return;
         // Bypass the ordinary queue so no text or clicks can follow these releases.
@@ -226,9 +227,12 @@
         if (result?.sent === true) remoteHolds.clear();
         else {
           const waiting = ctrl.queue.filter(e => e.text);
+          const paused = textPaused;
           ctrlReset();
+          textPaused = paused;
           ctrl.queue = [...releases, ...waiting];
           failedRelease = { device, retrying: false };
+          ctrlShow();
           padShow({ state: "error", message: releaseWarning });
           toast(releaseWarning, true);
         }
@@ -237,6 +241,7 @@
           ctrlWrite = null;
           ctrl.sending = ctrlClosing = false;
           if (current()) {
+            ctrlShow();
             if (ctrl.on && ctrl.state === "ready") ctrlFlush();
             if (pad.queue.length) padFlush();
           }
@@ -264,7 +269,58 @@
       return { ok: true, panel: p };
     }
 
+    // A text event keeps its original destination. Only Desktop events have
+    // a window and display. Never aim a retained chunk at the new selection.
+    let textPaused = false, textStarting = false, helperFocus = null;
+    // Headset input uses relative coordinates. Keep its reported focus local,
+    // without turning it into a Desktop event or changing the wire format.
+    const headsetFocus = new WeakMap();
+    function textTargetMatches(event) {
+      if (!("window" in event)) {
+        const original = headsetFocus.get(event);
+        return getView() === "headset" && !getDesk().shown && (!original ||
+          (original.window === helperFocus?.window && (!original.display || original.display === helperFocus.display)));
+      }
+      const desk = getDesk();
+      if (getView() !== "flat" || !desk.loaded || desk.error) return false;
+      const target = ctrlTarget();
+      return target.ok && target.panel.window === event.window && target.panel.display === event.display;
+    }
+
+    function stalePanel(batch = [], sent = false) {
+      // The status may describe an earlier write. Pause remaining text, but
+      // never replay a chunk the helper may already have received.
+      if (ctrl.queue.some(e => e.text) || batch.some(e => e.text)) {
+        textPaused = true;
+        if (ctrlMode() === "abs") getDesk().focus = null;
+        if (sent && batch.some(e => e.text)) toast("The panel changed. Check the app before typing again.", true);
+      }
+      loadPanels();
+    }
+
+    function checkText() {
+      const writing = ctrlWrite?.batch.find(e => e.text);
+      const text = writing || ctrl.queue.find(e => e.text);
+      const matches = text && textTargetMatches(text);
+      // Changing back, even before a late response, isn't permission to type.
+      if (text && !matches) textPaused = true;
+      if (!text && !ctrlClosing) textPaused = false;
+      if ($("ctrlType")) $("ctrlType").disabled = textPaused;
+      if ($("ctrlPending")) $("ctrlPending").hidden = !textPaused;
+      if (!textPaused || !text) return;
+      const busy = !!writing || ctrlClosing || !!failedRelease;
+      const ready = ctrl.on && ctrl.state === "ready" && !textStarting && !busy && matches;
+      if ($("ctrlPendingMessage")) $("ctrlPendingMessage").textContent = !matches
+        ? ("window" in text ? "Text paused. Focus and capture the original Desktop panel to resume."
+          : "Text paused. Return to the original app in Headset view, capture it and restart Control.")
+        : ctrl.on ? "Text paused. Check the app before resuming." : "Text paused. Turn Control on to resume.";
+      if ($("ctrlResume")) $("ctrlResume").disabled = !ready;
+      if ($("ctrlDiscard")) $("ctrlDiscard").disabled = !!writing || ctrlClosing;
+      return ready;
+    }
+
     function ctrlShow() {
+      checkText();
       const v = $("viewer"), b = $("ctrlBadge");
       $("ctrlBtn")?.classList.toggle("on", ctrl.on);
       v?.classList.toggle("control", ctrl.on);
@@ -289,6 +345,7 @@
       if (!on) return ctrl.on ? stopControl("") : undefined;
       if (!inputReady()) return toast(waitingForDevice, true);
       if (failedRelease) return retryRelease(() => ctrlToggle(true));
+      textStarting = ctrlClosing || ctrl.queue.some(e => e.text);
       ctrl.on = true;
       setZoom(1);
       ctrlPoll(0);
@@ -305,9 +362,18 @@
         if (!current()) return;
         if (!validStatus(r) || (!n && r.state === "off")) return stopControl();
         ctrl.state = r.state; ctrl.message = r.message || "";
+        if (r.state === "ready") {
+          const text = ctrl.queue.find(e => e.text) || ctrlWrite?.batch.find(e => e.text);
+          // A startup reply can contradict a still-visible Desktop picture.
+          const mismatch = text?.window && "focus" in r &&
+            (r.focus !== text.window || (r.display && r.display !== text.display));
+          if (text && (r.stale || mismatch)) stalePanel([text]);
+          helperFocus = { window: r.focus, display: r.display };
+          textStarting = false;
+        }
       } catch (e) {
         if (!current()) return;
-        if (e.status === 409) { ctrlReset(); toast(e.message, true); return; }
+        if (e.status === 409) return stopControl(e.message);
         ctrl.state = "error"; ctrl.message = e.message;
       }
       if (!ctrl.on) return;
@@ -322,8 +388,9 @@
 
     function ctrlReset(finishing = false, keepPanels = false) {
       ctrlAttempt++;
+      textStarting = false;
       ctrlClosing = finishing;
-      if (!finishing) { ctrlWrite = failedRelease = null; remoteHolds.clear(); }
+      if (!finishing) { ctrlWrite = failedRelease = helperFocus = null; remoteHolds.clear(); }
       ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -369,14 +436,20 @@
         ctrl.retry = setTimer(ctrlFlush, wait);
         return;
       }
+      checkText();
+      // An outstanding paste must never block key and button releases.
+      const queue = textPaused || textStarting ? ctrl.queue.filter(e => !e.text) : ctrl.queue;
+      if (!queue.length) return;
       ctrl.sending = true;
       const current = ctrlGuard();
       let n = 0, chars = 0;
-      while (n < ctrl.queue.length && n < 200 && (n === 0 || chars + (ctrl.queue[n].text?.length || 0) <= 100)) {
-        chars += ctrl.queue[n].text?.length || 0;
+      while (n < queue.length && n < 200 && (n === 0 || chars + (queue[n].text?.length || 0) <= 100)) {
+        if (queue[n].text && !textTargetMatches(queue[n])) break;
+        chars += queue[n].text?.length || 0;
         n++;
       }
-      const batch = ctrl.queue.splice(0, n);
+      const batch = queue.splice(0, n);
+      if (queue !== ctrl.queue) ctrl.queue = [...ctrl.queue.filter(e => e.text), ...queue];
       const typing = batch.some(e => e.text || (e.key && e.down));
       let again = 0;
       try {
@@ -384,8 +457,9 @@
         if (!current()) return;
         if (!validStatus(r, true)) return stopControl();
         if (r.sent) recordHolds(batch);
+        if ("focus" in r) helperFocus = { window: r.focus, display: r.display };
         ctrl.state = r.state; ctrl.message = r.message || "";
-        if (r.stale) loadPanels();
+        if (r.stale) stalePanel(batch, r.sent);
         if (!r.sent && r.state === "error") {
           if (typing) return stopControl(r.message || "Input stopped. Turn Control on to try again.");
           ctrl.queue.unshift(...batch.filter(isRelease));
@@ -582,12 +656,18 @@
     }
 
     function ctrlText(text) {
+      checkText();
+      if (textPaused) return;
       const plain = text.replace(/[^\x20-\x7e\n\t]/g, "");
       if (plain !== text && !ctrlWarned) {
         ctrlWarned = true;
         toast("Control types plain letters, numbers and symbols. For accents and emoji, use Keyboard and trackpad below.");
       }
-      for (const part of plain.match(/[\s\S]{1,100}/g) || []) ctrlSend([{ text: part }]);
+      for (const part of plain.match(/[\s\S]{1,100}/g) || []) {
+        const event = { text: part };
+        if (ctrlMode() === "rel" && helperFocus?.window) headsetFocus.set(event, helperFocus);
+        ctrlSend([event]);
+      }
     }
 
     // ---- Keyboard and trackpad ----
@@ -845,6 +925,18 @@
 
     function bindEvents() {
       if ($("ctrlBtn")) $("ctrlBtn").onclick = () => ctrlToggle(!ctrl.on);
+      if ($("ctrlResume")) $("ctrlResume").onclick = () => {
+        if (!checkText()) return;
+        textPaused = false;
+        ctrlShow();
+        ctrlFlush();
+      };
+      if ($("ctrlDiscard")) $("ctrlDiscard").onclick = () => {
+        if (!textPaused || ctrlClosing || ctrlWrite?.batch.some(e => e.text)) return;
+        ctrl.queue = ctrl.queue.filter(e => !e.text);
+        ctrlShow();
+        ctrlFlush();
+      };
       if ($("viewer")) {
         $("viewer").tabIndex = 0;
         $("viewer").addEventListener("focus", () => { if (ctrl.on && win.frameApp?.captureKeys) win.frameApp.captureKeys(true); });
@@ -888,9 +980,12 @@
         canvasEl.addEventListener("contextmenu", e => { if (ctrl.on) e.preventDefault(); });
       }
       if ($("ctrlType")?.addEventListener) {
-        $("ctrlType").addEventListener("compositionstart", () => { ctrlComposition = inputGuard(); });
+        $("ctrlType").addEventListener("compositionstart", () => {
+          const current = inputGuard(), target = ctrlAim({});
+          ctrlComposition = () => current() && target && textTargetMatches(target);
+        });
         $("ctrlType").addEventListener("beforeinput", e => {
-          if (!ctrl.on || !inputReady()) return e.preventDefault();
+          if (!ctrl.on || !inputReady() || textPaused) return e.preventDefault();
           if (e.isComposing) return;
           e.preventDefault();
           if (!ctrlTarget().ok) return ctrlShow();

@@ -107,8 +107,9 @@
   letter, even if the active panel changes. While earlier text finishes,
   captured keys wait in order and **Esc** still ends capture.
   Turning Control off cancels waiting key presses and clicks.
-  Unsent text waits until you turn Control back on. Long pastes keep all
-  their unsent lines for retry.
+  Unsent text waits until you turn Control back on. If the view or panel
+  changes, return to the original target and choose **Resume text**, or
+  choose **Discard text**. Long pastes keep all their unsent lines for retry.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list

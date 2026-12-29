@@ -1298,18 +1298,19 @@ test('a pending install stays unique across a route change and only a fresh list
   assert.equal(starts,1);
 });
 
-function typingPage(p,padUsed=null) {
+function typingPage(p,padUsed=null,hooks={}) {
   const events = {}, polls = [], posts = [], timers = [], saved = [], captures = [];
   const listen = (id,name,fn) => {events[id + name] = fn;};
   const element = id => ({value:'',focus(){},classList:{toggle(){},remove(){}},
     addEventListener:(name,fn)=>listen(id,name,fn)});
-  for (const id of ['padOn','padState','padArea','padType','padBody','padHint','ctrlType','viewer']) p.els[id] = element(id);
+  for (const id of ['padOn','padState','padArea','padType','padBody','padHint','ctrlType','viewer',
+                    'ctrlBadge','ctrlPending','ctrlPendingMessage','ctrlResume','ctrlDiscard']) p.els[id] = element(id);
   const doc = {...element('doc'),activeElement:p.els.viewer,exitPointerLock(){this.pointerLockElement=null;}};
   p.els.padArea.requestPointerLock = () => {};
   const win = p.c.window;
   win.frameApp = {captureKeys:on=>captures.push(on)};
   const input = InputPad.mount({document:doc,window:win,$:id=>p.els[id],api:(...args)=>p.c.api(...args),
-    shared:p.c.connUI.shared, setTimeout:fn=>timers.push(fn),clearTimeout(){},requestAnimationFrame(){},
+    hooks,shared:p.c.connUI.shared, setTimeout:fn=>timers.push(fn),clearTimeout(){},requestAnimationFrame(){},
     clientPreferences:{ready:Promise.resolve(),get:()=>padUsed,set:key=>saved.push(key)}});
   p.hooks.padReset = input.padReset;
   p.hooks.ctrlReset = input.ctrlReset;
@@ -2373,4 +2374,158 @@ for (const outcome of ['cut','toggle','refused','switch']) test(`Live paste keep
   }
   assert.equal(delivered.length,lines.length);
   assert.deepEqual(delivered,lines);
+});
+
+async function livePastePage(original='flat',initial={}){
+  const p=latePage(), desk={request:0};
+  let view, panel;
+  const f=typingPage(p,null,{getView:()=>view,getDesk:()=>desk,deskPanel:()=>panel});
+  function show(next=original,window=7,display=':1',extra={}){
+    view=next;
+    panel={window,display};
+    const key=display+'/'+window;
+    Object.assign(desk,{loaded:true,error:'',focus:key,shown:view==='flat'?key:null},extra);
+    f.input.ctrlShow();
+  }
+  async function start(status={}){
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready',...status}); await tick();
+  }
+  const paste=data=>f.events.ctrlTypebeforeinput({inputType:'insertFromPaste',data,preventDefault(){}});
+  p.on('A'); show(); await start(initial);
+  paste('a'.repeat(100)+'second line\n');
+  assert.equal(f.posts.length,1);
+  return {...f,p,show,start,paste,...p.els};
+}
+
+for(const [why,original,destination] of [
+  ['cross-view','headset',['flat',7,':1',{focus:':1/8'}]],
+  ['different panel','flat',['flat',8]],
+  ['different display','flat',['flat',7,':2']],
+  ['opposite view','flat',['headset']],
+  ['unfocused panel','flat',['flat',7,':1',{focus:':1/8'}]],
+  ['stale picture','flat',['flat',7,':1',{shown:':1/8'}]],
+  ['unavailable list','flat',['flat',7,':1',{error:'offline'}]],
+]) test(`Live paste pauses on ${why} until explicitly resumed at its original destination`,async()=>{
+  const f=await livePastePage(original);
+  f.input.ctrlToggle(false);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.show(...destination); await f.start();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.equal(f.ctrlResume.disabled,true);
+  assert.equal(f.ctrlDiscard.disabled,false);
+  assert.equal(f.ctrlType.disabled,true);
+  assert.doesNotMatch(f.ctrlPendingMessage.textContent,/second line/);
+  f.ctrlResume.onclick(); f.paste('new text');
+  assert.equal(f.posts.length,1);
+  f.show(); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,false);
+  f.ctrlResume.onclick(); await tick();
+  assert.deepEqual(f.posts[1].batch,original==='flat'?
+    [{text:'second line\n',window:7,display:':1'}]:[{text:'second line\n'}]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.ctrlPending.hidden,true);
+  assert.equal(f.posts.length,2);
+});
+
+for (const restart of [false,true]) test(`Live paste notices a panel change and back during a write, restart: ${restart}`,async()=>{
+  const f=await livePastePage();
+  if(restart) f.input.ctrlToggle(false);
+  f.show('flat',8); f.show();
+  if(restart) await f.start();
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,false);
+  f.ctrlDiscard.onclick();
+  assert.equal(f.ctrlPending.hidden,true);
+  assert.equal(f.ctrlType.disabled,false);
+  f.paste('fresh');
+  assert.deepEqual(f.posts[1].batch,[{text:'fresh',window:7,display:':1'}]);
+});
+
+test('Live paste keeps a refused chunk and sends releases independently while paused',async()=>{
+  const f=await livePastePage();
+  f.show('flat',8);
+  f.posts[0].reply({state:'waiting',sent:false}); await tick();
+  f.input.ctrl.retryAt=0;
+  f.input.ctrlKeyEvent(29,true); f.input.ctrlKeyEvent(29,false);
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:true,window:8,display:':1'}]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[2].batch,[{key:29,down:false}]);
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+  f.show(); f.ctrlResume.onclick();
+  assert.equal(f.posts[3].batch[0].text,'a'.repeat(100));
+  f.posts[3].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts[4].batch[0].text,'second line\n');
+});
+
+test('Live paste ignores old recovery actions and callbacks after A-B-A',async()=>{
+  const f=await livePastePage();
+  f.show('flat',8);
+  const resume=f.ctrlResume.onclick;
+  f.p.on('B');f.p.on('A');
+  f.posts[0].reply({state:'ready',sent:false}); await tick();
+  f.show();await f.start();resume();
+  assert.equal(f.ctrlPending.hidden,true);
+  assert.equal(f.posts.length,1);
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+test('Live paste sees stale feedback after a quick restart without replaying the attempted chunk',async()=>{
+  const f=await livePastePage();
+  f.input.ctrlToggle(false); await f.start();
+  f.posts[0].reply({state:'ready',sent:true,stale:true,focus:8,display:':1'}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlPending.hidden,false);
+  assert.equal(f.ctrlResume.disabled,true);
+  f.show('flat',8); f.ctrlResume.onclick();
+  assert.equal(f.posts.length,1);
+  f.show(); f.ctrlResume.onclick();
+  assert.deepEqual(f.posts[1].batch,[{text:'second line\n',window:7,display:':1'}]);
+});
+
+test('Live paste survives a cut reply and cannot follow new input or a delayed start',async()=>{
+  const f=await livePastePage();
+  f.posts[0].truncate(); await tick();
+  f.input.ctrlToggle(true);
+  f.input.ctrlButton('left',true); f.input.ctrlButton('left',false);
+  assert.deepEqual(f.posts[1].batch,[{button:'left',down:true,window:7,display:':1'}]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts[2].batch,[{button:'left',down:false}]);
+  f.posts[2].reply({state:'ready',sent:true}); await tick();
+  assert.equal(f.posts.length,3);
+  f.show('flat',8);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  assert.equal(f.posts.length,3);
+  f.show(); f.ctrlResume.onclick();
+  assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:7,display:':1'}]);
+});
+
+test('Live paste checks the helper focus when restarting from the same Desktop picture',async()=>{
+  const f=await livePastePage();
+  f.input.ctrlToggle(false);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready',focus:8,display:':1'}); await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,true);
+  f.show();f.ctrlResume.onclick();
+  assert.deepEqual(f.posts[1].batch,[{text:'second line\n',window:7,display:':1'}]);
+});
+
+test('Live paste cannot resume at a different reported Headset focus',async()=>{
+  const original={focus:7,display:':1'};
+  const f=await livePastePage('headset',original);
+  f.input.ctrlToggle(false);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  await f.start({focus:8,display:':1'});
+  assert.equal(f.ctrlResume.disabled,true);
+  f.ctrlResume.onclick();
+  assert.equal(f.posts.length,1);
+  f.input.ctrlToggle(false); await f.start(original);
+  assert.equal(f.posts.length,1);
+  f.ctrlResume.onclick();
+  assert.deepEqual(f.posts[1].batch,[{text:'second line\n'}]);
 });
