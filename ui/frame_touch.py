@@ -62,6 +62,10 @@ PANELS_DEADLINE = 12.0  # seconds for a whole `panels` run: well inside the serv
 DEADLINE = [None]  # when the current `panels` run must stop asking X tools (monotonic), if it has one
 
 
+class PanelReadError(Exception):
+    """A failed X probe cannot establish a native foreground."""
+
+
 class OutOfTime(Exception):
     """The current run's deadline passed: stop and report what was found."""
 
@@ -84,9 +88,12 @@ def read_props(display, limit=TOOL_TIMEOUT):
     """gamescope's root properties on one display, in one xprop call: {name: [values]} for
     those the display has, {} if none (or xprop didn't answer)."""
     try:
-        out = subprocess.run(["xprop", "-root", *PROPS], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=budget(limit)).stdout
+        result = subprocess.run(["xprop", "-root", *PROPS], env=dict(os.environ, DISPLAY=display),
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=budget(limit))
+        if result.returncode:
+            return {}
+        out = result.stdout
     except (OSError, subprocess.SubprocessError):
         return {}
     props = {}
@@ -102,12 +109,27 @@ def window_info(display, window):
     """Name and geometry of a window on one X display, or None if it isn't there."""
     try:
         which = ["-root"] if window == "root" else ["-id", str(window)]
-        out = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=budget()).stdout
-    except (OSError, subprocess.SubprocessError):
+        result = subprocess.run(["xwininfo", *which], env=dict(os.environ, DISPLAY=display),
+                                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                timeout=budget())
+    except (OSError, subprocess.SubprocessError) as exc:
+        if DEADLINE[0] is not None:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise OutOfTime from None
+            raise PanelReadError from None
         return None
-    if "IsViewable" not in out:
+    # A missing id is normal when checking several displays. Only a
+    # successful command can supply geometry.
+    if result.returncode == 1 and window != "root" and not result.stdout.strip():
+        return None
+    info = None if result.returncode else _window_geometry(result.stdout)
+    if not info and DEADLINE[0] is not None:
+        raise PanelReadError
+    return info
+
+
+def _window_geometry(out):
+    if not re.search(r"^\s*Map State:\s*IsViewable\s*$", out, re.MULTILINE):
         return None
     info = {}
     for line in out.splitlines():
@@ -253,6 +275,30 @@ def focus(props=None):
     return {**panel, "app": app} if panel else {"window": None}
 
 
+def _focus_kind(props, now, found):
+    """Classify only a complete lookup of a window gamescope says is focused."""
+    focused = props.get("GAMESCOPE_FOCUSED_WINDOW", [])
+    windows = props.get("GAMESCOPE_FOCUSABLE_WINDOWS", [])
+    if len(focused) != 1 or not focused[0] or len(windows) % 3 or focused[0] not in windows[::3]:
+        return "unknown"
+    reported = focus_display(props)
+    if props.get("GAMESCOPE_FOCUS_DISPLAY") and not reported:
+        return "unknown"
+    if now.get("window"):
+        matches = reported in (None, now.get("display")) and any(p["focused"] for p in found)
+        return "named" if matches else "unknown"
+    if any(p["window"] == focused[0] for p in found) or not shutil.which("xwininfo"):
+        return "unknown"
+    # Both a missing id and an inaccessible display can give exit 1. Verify
+    # every candidate display independently before concluding native focus.
+    candidates = set(displays())
+    if reported:
+        candidates.add(reported)  # the socket might not be discoverable
+    if candidates and all(window_info(d, "root") for d in sorted(candidates)):
+        return "native"
+    return "unknown"
+
+
 def panels(limit=None):
     """Every app panel (gamescope's focusable windows), for watching one that hasn't focus.
 
@@ -260,8 +306,10 @@ def panels(limit=None):
     it, the panels found so far come back with a "why" saying the headset was too slow.
     """
     DEADLINE[0] = time.monotonic() + (PANELS_DEADLINE if limit is None else limit)
-    now, found, unfound, late = {}, [], 0, False
+    props, now, found, unfound = {}, {}, [], 0
+    kind, late, failed = "unknown", False, False
     try:
+        budget()
         props = gamescope()[1]
         now = focus(props)
         for window, app, pid in focusable(props):
@@ -272,15 +320,21 @@ def panels(limit=None):
                 panel.pop("root", None)
                 found.append({**panel, "app": app, "focused": (window, panel["display"]) ==
                               (now.get("window"), now.get("display"))})
-        late = time.monotonic() >= DEADLINE[0]  # the last read may have been cut short
+        outcome = _focus_kind(props, now, found)
+        budget()  # the final lookup may have exhausted the deadline
+        kind = outcome
     except OutOfTime:
         late = True
+    except PanelReadError:
+        failed = True
     finally:
         DEADLINE[0] = None
-    out = {"focus": now.get("window"), "focus_display": now.get("display"), "panels": found}
+    out = {"focus_kind": kind, "focus": now.get("window"), "focus_display": now.get("display"), "panels": found}
     if late:
         out["why"] = ("The headset took too long to list its panels (its X tools didn't answer in time). "
                       + ("Some may be missing. " if found else "") + "Try again, or use the Headset view.")
+    elif failed and shutil.which("xwininfo"):
+        out["why"] = "Couldn't read the headset's display. Check the app and try again."
     elif not found:
         out["why"] = why_none(unfound, props)
     return out

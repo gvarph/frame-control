@@ -444,20 +444,23 @@
       const busy = ctrl.sending || ctrlClosing || !!failedRelease;
       const original = headsetFocus.get(text);
       const unknown = original && !original.window && !textStarting;
-      const canConfirm = unknown && !original.lookup && helperFocus && !helperFocus.stale && !helperFocus.window &&
-        getView() === "headset" && !getDesk().shown;
+      const canConfirm = unknown && !original.lookup && !original.native && helperFocus &&
+        !helperFocus.lookup && !helperFocus.stale && !helperFocus.window && getView() === "headset" && !getDesk().shown;
       const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
         !textStarting && !busy && !focusCheck;
       const missingDisplay = original?.window && !original.display;
-      const recheck = original?.window && original.display && getView() === "headset" && !getDesk().shown;
+      const entry = original?.lookup && !textStarting;
+      const recheck = (entry || (original?.window && original.display)) && getView() === "headset" && !getDesk().shown;
       const canResume = ready && !original?.lookup && !missingDisplay && (matches || canConfirm);
       if ($("ctrlCheckFocus")) {
-        $("ctrlCheckFocus").hidden = !recheck || !ctrl.on || matches;
+        $("ctrlCheckFocus").hidden = !recheck || !ctrl.on || (matches && !entry);
         $("ctrlCheckFocus").disabled = !ready;
       }
       let message = "Text paused. Check the app before resuming.";
       if (!ctrl.on) message = "Text paused. Turn Control on to resume.";
       else if (focusCheck) message = "Checking the app in use…";
+      else if (entry && recheck) message = "Text not sent. Check the app you want to type in, then try again.";
+      else if (entry) message = "Return to Headset view to check the app and resume.";
       else if (recheck && focusMessage) message = focusMessage;
       else if (canConfirm) message = "The Frame didn't report an app. Check the original app before resuming.";
       else if (unknown) message = "Couldn't confirm the original app. Discard this text and paste again.";
@@ -467,7 +470,7 @@
         : "Return to Headset view and capture the original app.";
       if ($("ctrlPendingMessage")) $("ctrlPendingMessage").textContent = message;
       if ($("ctrlResume")) {
-        $("ctrlResume").hidden = !!recheck && ctrl.on && !matches;
+        $("ctrlResume").hidden = !!recheck && ctrl.on && (!matches || !!entry);
         $("ctrlResume").disabled = !canResume;
       }
       if ($("ctrlDiscard")) $("ctrlDiscard").disabled = !!writing || ctrlClosing;
@@ -483,11 +486,17 @@
     async function readFocus(fresh = false) {
       const result = await api("/api/panels", undefined, win.connDevice).catch(() => null);
       if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels)) return null;
-      // Only a fresh entry can use a confirmed absence of a Desktop panel.
-      if (fresh && result.focus === null && !result.panels.length) return { window: null };
+      // A native app can have other X panels behind it. It cannot identify
+      // a partially delivered paste. Older helpers can only prove named focus.
+      if (result.focus_kind === "native") {
+        return fresh && result.focus === null && result.focus_display === null &&
+          result.panels.every(p => p?.focused === false) ? { window: null, native: true } : null;
+      }
+      if ("focus_kind" in result && result.focus_kind !== "named") return null;
+      const focused = result.panels.filter(p => p?.focused === true);
       if (!Number.isSafeInteger(result.focus) || result.focus <= 0 || typeof result.focus_display !== "string" ||
-          !result.focus_display || !result.panels.some(p => p?.window === result.focus &&
-            p.display === result.focus_display && p.focused === true)) return null;
+          !/^:[0-9]{1,2}$/.test(result.focus_display) || focused.length !== 1 ||
+          focused[0].window !== result.focus || focused[0].display !== result.focus_display) return null;
       return { window: result.focus, display: result.focus_display };
     }
 
@@ -516,14 +525,16 @@
 
     async function checkAndResume(automatic = false) {
       const text = ctrl.queue.find(e => e.text), target = headsetFocus.get(text);
-      const fresh = automatic && target?.lookup && target === helperFocus;
+      // lookup stays true only until the first POST can be made. A retry
+      // may establish this entry's target, never a partially sent suffix's.
+      const fresh = target?.lookup && (!automatic || target === helperFocus);
       if (!ctrl.on || (!automatic && !textPaused) || (!fresh && (!target?.window || !target.display)) ||
           textStarting || ctrl.sending ||
           (!automatic && !["ready", "waiting"].includes(ctrl.state)) || failedRelease || focusCheck ||
           getView() !== "headset" || getDesk().shown) return;
       const current = ctrlGuard();
       const request = focusCheck = { text, paused: textPaused };
-      const report = lastReport;
+      const report = lastReport, previousFocus = helperFocus;
       request.timer = setTimer(() => {
         if (focusCheck !== request) return;
         pauseForFocus("Couldn't check the app. Try again or discard the text.");
@@ -538,11 +549,11 @@
         return pauseForFocus("Couldn't confirm the original app. Return to it and try again, or discard the text.");
       }
       if (fresh) {
-        // Only this attempt's fresh chunks share the placeholder. A restart
-        // creates another one and cannot attach old input to a later app.
-        if (helperFocus !== target) return pauseForFocus("The app changed. Check it before typing again.");
+        // A retry can bind only this wholly unsent entry. Its lookup flag
+        // is cleared before dispatch, including for a native foreground.
+        if (helperFocus !== previousFocus) return pauseForFocus("The app changed. Check it before typing again.");
         Object.assign(target, focus, { lookup: false });
-        if (!focus.window) rememberFocus(target);
+        if (focus.native) rememberFocus(target);
         else confirmFocus(target);
       } else confirmFocus(focus);
       if (!textTargetMatches(text)) return pauseForFocus("Return to the original app and check again.");
@@ -618,15 +629,18 @@
           if (acceptReport(r)) {
             if (text && (r.stale || mismatch)) stalePanel([text]);
             observeFocus(r);
+            if (!r.stale && "focus" in r && !r.focus && !startupFocus.window) {
+              helperFocus = Object.assign(startupFocus, { window: null, lookup: true });
+            }
           } else if (!helperFocus) {
             // A native app may have no X panel. Only pending Headset text
             // needs a destination check, never ordinary pointer startup.
-            if (text && !("window" in text) && getView() === "headset") {
+            const original = headsetFocus.get(text);
+            if (original && original !== startupFocus && getView() === "headset") {
               const report = lastReport;
               const focus = await readFocus();
               if (!current()) return;
               if (focus && report === lastReport) {
-                if (!startupFocus.window) Object.assign(startupFocus, focus);
                 confirmFocus(focus);
                 needsFocusCheck = false;
               } else {
@@ -634,7 +648,9 @@
                 focusMessage = "Couldn't confirm the original app. Return to it and try again, or discard the text.";
               }
             } else {
-              helperFocus = { window: null, lookup: true };
+              // Text queued before and after ready shares one guarded
+              // entry check. Pointer startup needs no Desktop lookup.
+              helperFocus = Object.assign(startupFocus, { window: null, lookup: true });
             }
           }
           clearTimer(startDeadline);
@@ -1291,7 +1307,9 @@
       if ($("ctrlDiscard")) $("ctrlDiscard").onclick = () => {
         if (!textPaused || ctrlClosing || ctrlWrite?.batch.some(e => e.text)) return;
         ctrl.queue = ctrl.queue.filter(e => !e.text);
-        if (!helperFocus && !textStarting && ctrl.on && ctrlMode() === "rel") helperFocus = { window: null };
+        if (!textStarting && ctrl.on && ctrlMode() === "rel" && (!helperFocus || helperFocus.lookup)) {
+          helperFocus = { window: null, lookup: true };
+        }
         needsFocusCheck = false;
         ctrlShow();
         ctrlFlush();

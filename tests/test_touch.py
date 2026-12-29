@@ -303,6 +303,7 @@ class FindingPanels(unittest.TestCase):
         saved_which = t.shutil.which
         self.real_displays = saved["displays"]
         self.real_read_props = saved["read_props"]
+        self.real_window_info = saved["window_info"]
 
         def restore():
             for n, v in saved.items():
@@ -328,6 +329,104 @@ class FindingPanels(unittest.TestCase):
         self.props[(display, "GAMESCOPE_FOCUS_DISPLAY")] = [0x303A]  # ":0"
         self.windows[(":0", 4194307)] = {"name": "KDE Wayland Compositor", "x": 0, "y": 0, "width": 1280, "height": 800}
         self.windows[(":0", "root")] = {"width": 1280, "height": 720}
+
+    def test_native_focus_does_not_depend_on_background_panels(self):
+        for display in self.t.displays():
+            self.windows[(display, "root")] = {"width": 1280, "height": 720}
+        for background in (False, True):
+            self.props[(":0", "GAMESCOPE_FOCUSED_WINDOW")] = [8]
+            self.props[(":0", "GAMESCOPE_FOCUSABLE_WINDOWS")] = [8, 1, 200] + ([7, 1, 100] if background else [])
+            self.windows[(":1", 7)] = {"width": 200, "height": 100}
+            out = self.t.panels()
+            self.assertEqual(out["focus_kind"], "native")
+            self.assertEqual(len(out["panels"]), int(background))
+            self.assertIsNone(out["focus"])
+            self.assertFalse(any(p["focused"] for p in out["panels"]))
+
+    def test_unconfirmed_focus_is_never_native(self):
+        for windows, focus in (([], []), ([8, 1, 2], [0]), ([7, 1, 2], [8]), ([8, 1], [8])):
+            self.props[(":0", "GAMESCOPE_FOCUSED_WINDOW")] = focus
+            self.props[(":0", "GAMESCOPE_FOCUSABLE_WINDOWS")] = windows
+            self.assertEqual(self.t.panels()["focus_kind"], "unknown")
+        self.props.clear()
+        self.assertEqual(self.t.panels()["focus_kind"], "unknown")
+        self.plasma_on(":0")
+        self.assertEqual(self.t.panels(limit=0)["focus_kind"], "unknown")
+        self.assertEqual(self.t.panels()["focus_kind"], "named")
+
+    def test_failed_tool_reads_cannot_authorize_focus(self):
+        t = self.t
+        self.plasma_on(":0")
+        t.window_info = self.real_window_info
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired("xwininfo", 1)):
+            with mock.patch.object(t.subprocess, "run", side_effect=error):
+                self.assertEqual(t.panels()["focus_kind"], "unknown")
+        partial = "GAMESCOPE_FOCUSABLE_WINDOWS(CARDINAL) = 7, 1, 2\nGAMESCOPE_FOCUSED_WINDOW(CARDINAL) = 7\n"
+        with mock.patch.object(t.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, partial, "")):
+            self.assertEqual(self.real_read_props(":0"), {})
+
+    def x_lookup(self, case):
+        """Run the real panel reader, replacing only gamescope properties and X tool results."""
+        self.t.window_info = self.real_window_info
+        self.t.displays = lambda: [":0"] if case == "undiscovered" else [":0", ":1"]
+        windows = [7, 1, 100] + ([6, 2, 200] if case == "background" else [])
+        self.props[(":0", "GAMESCOPE_FOCUSABLE_WINDOWS")] = windows
+        self.props[(":0", "GAMESCOPE_FOCUSED_WINDOW")] = [7]
+        self.props[(":0", "GAMESCOPE_FOCUS_DISPLAY")] = [0x313A]
+        geometry = "Width: 100\nHeight: 80\nMap State: IsViewable\n"
+
+        def probe(args, **kw):
+            self.assertEqual(args[0], "xwininfo")
+            display = kw["env"]["DISPLAY"]
+            if display == ":1":
+                if case in ("inaccessible", "undiscovered", "collision"):
+                    return subprocess.CompletedProcess(args, 1, "", "cannot open display")
+                if case == "timeout":
+                    raise subprocess.TimeoutExpired(args, 1)
+                if args[1] == "-root":
+                    if case == "bad root":
+                        return subprocess.CompletedProcess(args, 0, "unreadable", "")
+                    if case == "failed root":
+                        return subprocess.CompletedProcess(args, 1, geometry, "")
+                elif args[-1] == "7":
+                    if case == "nonzero with output":
+                        return subprocess.CompletedProcess(args, 1, geometry, "")
+                    if case == "empty":
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    if case == "incomplete":
+                        return subprocess.CompletedProcess(args, 0, "Width: 100\nMap State: IsViewable\n", "")
+                    if case == "malformed":
+                        return subprocess.CompletedProcess(args, 0, geometry.replace("80", "?"), "")
+                    if case == "unreadable":
+                        return subprocess.CompletedProcess(args, 0, "junk IsViewable\nWidth: 5\nHeight: 8", "")
+                    if case == "visible":
+                        return subprocess.CompletedProcess(args, 0, geometry, "")
+            if args[1] == "-root" or (display == ":0" and (args[-1] == "6" or case == "collision")):
+                return subprocess.CompletedProcess(args, 0, geometry, "")
+            return subprocess.CompletedProcess(args, 1, "", "No such window")
+
+        with mock.patch.object(self.t.subprocess, "run", side_effect=probe):
+            return self.t.panels()
+
+    def test_display_errors_are_not_missing_windows(self):
+        for case in ("inaccessible", "undiscovered", "collision", "bad root", "failed root",
+                     "nonzero with output", "empty", "incomplete", "malformed", "unreadable", "timeout"):
+            with self.subTest(case=case):
+                self.assertEqual(self.x_lookup(case)["focus_kind"], "unknown")
+        self.assertEqual(self.x_lookup("visible")["focus_kind"], "named")
+        self.assertEqual(self.x_lookup("absent")["focus_kind"], "native")
+        background = self.x_lookup("background")
+        self.assertEqual(background["focus_kind"], "native")
+        self.assertEqual([p["window"] for p in background["panels"]], [6])
+
+    @unittest.skipUnless(shutil.which("node"), "Node runs the page handlers")
+    def test_panel_json_controls_live_text_entry(self):
+        results = {case: self.x_lookup(case) for case in
+                   ("inaccessible", "collision", "empty", "malformed", "timeout", "visible", "absent", "background")}
+        run = subprocess.run(["node", "--test", "--test-name-pattern=panel JSON", str(ROOT / "tests/page_start.cjs")],
+                             env={**os.environ, "FRAME_TEST_PANEL_JSON": json.dumps(results)},
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_desktop_panel_on_display_0(self):
         self.plasma_on(":0")
@@ -409,6 +508,7 @@ class FindingPanels(unittest.TestCase):
         self.assertEqual([p["window"] for p in out["panels"]], [4194307])
         self.assertIn("took too long", out["why"])
         self.assertIn("Some may be missing", out["why"])
+        self.assertEqual(out["focus_kind"], "unknown")
         self.assertIsNone(t.DEADLINE[0])  # the next run (or the input helper) has no deadline left over
 
     def test_listed_window_that_isnt_x11_explains_itself(self):
@@ -429,7 +529,7 @@ class FindingPanels(unittest.TestCase):
     def test_nothing_open(self):
         self.props[(":0", "GAMESCOPE_FOCUSABLE_WINDOWS")] = []
         out = self.t.panels()
-        self.assertEqual(out, {"focus": None, "focus_display": None, "panels": [],
+        self.assertEqual(out, {"focus_kind": "unknown", "focus": None, "focus_display": None, "panels": [],
                                "why": "No app panel is open in the headset. Open the desktop or an app in "
                                       "the headset, then try again."})
 
@@ -470,7 +570,9 @@ class FindingPanels(unittest.TestCase):
         self.plasma_on(":0")
         self.t.shutil.which = lambda tool: None if tool == "xwininfo" else "/usr/bin/" + tool
         self.windows.clear()  # xwininfo can't run, so nothing resolves
-        self.assertIn("no xwininfo", self.t.panels()["why"])
+        out = self.t.panels()
+        self.assertIn("no xwininfo", out["why"])
+        self.assertEqual(out["focus_kind"], "unknown")
 
     def test_displays_include_abstract_sockets(self):
         # /tmp/.X11-unix not visible to the SSH session: the abstract sockets still name the displays.
@@ -542,6 +644,7 @@ class PanelsAsAFreshProcess(unittest.TestCase):
         out, _ = self.run_panels(0)
         self.assertEqual(out["focus"], 11)
         self.assertEqual(out["focus_display"], ":0")
+        self.assertEqual(out["focus_kind"], "named")
         self.assertEqual([(p["window"], p["display"], p["focused"]) for p in out["panels"]],
                          [(11, ":0", True), (12, ":0", False)])
         self.assertNotIn("why", out)

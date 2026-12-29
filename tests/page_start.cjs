@@ -2647,14 +2647,16 @@ for(const button of [false,true]) test(`only a required Live release bypasses st
   assert.equal(f.ctrlResume.disabled,true);
 });
 
-test('connecting Headset text with no reported app needs explicit confirmation',async()=>{
+test('connecting Headset text with null focus needs a positive check before typing',async()=>{
   const f=liveOrderingPage();
   f.paste('check');f.enter();
   await f.ready(null);
   assert.equal(f.posts.length,0);
-  assert.equal(f.ctrlResume.disabled,false);
-  assert.match(f.ctrlPendingMessage.textContent,/Check the original app/);
-  f.ctrlResume.onclick();
+  f.checks.shift().reply({focus:null,panels:[]});await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.ctrlResume.disabled,true);
+  const recheck=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(nativeFocus(true));await recheck;
   assert.deepEqual(f.posts[0].batch,[{text:'check'}]);
   f.posts[0].reply({state:'ready',focus:null,sent:true});await tick();
   assert.equal(f.posts.length,1);
@@ -2819,7 +2821,7 @@ async function cachedFocusPage(){
   return f;
 }
 function panelFocus(focus=7,display=':1'){
-  return {focus,focus_display:display,panels:[{window:focus,display,focused:true}]};
+  return {focus_kind:'named',focus,focus_display:display,panels:[{window:focus,display,focused:true}]};
 }
 
 test('read-only Headset check recovers all remaining chunks against a cached focus',async()=>{
@@ -3200,7 +3202,7 @@ test('fresh Headset starts work without Desktop panels after recovery',async()=>
     assert.deepEqual(click.batch,[{button:'left',down:true},{button:'left',down:false}]);
     click.reply({...f.cached,sent:true});await tick();
     f.paste('native');
-    f.checks.shift().reply({focus:null,panels:[]});await tick();
+    f.checks.shift().reply(nativeFocus());await tick();
     assert.deepEqual(f.posts.at(-1).batch,[{text:'native'}]);
     f.posts.at(-1).reply({...f.cached,sent:true});await tick();
   }
@@ -3217,6 +3219,7 @@ test('missing panel never authorizes an interrupted Headset continuation',async(
   assert.equal(f.ctrlResume.disabled,true);
   assert.equal(f.posts.length,3);
   f.ctrlDiscard.onclick();f.paste('fresh');
+  f.checks.shift().reply(nativeFocus());await tick();
   assert.deepEqual(f.posts[3].batch,[{text:'fresh'}]);
 });
 
@@ -3549,7 +3552,7 @@ test('a second interrupted paste in a different app stays with the new window an
 
 test('second interrupted paste stays unbound after a native entry and a later named panel',async()=>{
   const f=await emptyRestart();
-  f.checks.shift().reply({focus:null,panels:[]});await tick();
+  f.checks.shift().reply(nativeFocus());await tick();
   assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100)}]);
   f.input.ctrlToggle(false);f.posts[2].reply({...f.cached,sent:true});await tick();
   await f.start(f.cached);f.checks.shift().reply(panelFocus(8));await tick();
@@ -3559,3 +3562,196 @@ test('second interrupted paste stays unbound after a native entry and a later na
   f.ctrlDiscard.onclick();
   assert.equal(f.input.ctrl.queue.length,0);
 });
+
+function nativeFocus(background=false){
+  return {focus_kind:'native',focus:null,focus_display:null,
+    panels:background?[{window:7,display:':1',focused:false}]:[]};
+}
+
+async function newHeadsetEntry(during,data='fresh'){
+  const f=await completedRecovery();
+  f.input.ctrlToggle(false);f.input.ctrlToggle(true);
+  if(during)f.paste(data);
+  f.polls.shift().reply(f.cached);await tick();
+  if(!during){
+    assert.equal(f.checks.length,0);
+    f.paste(data);
+  }
+  assert.equal(f.checks.length,1);
+  assert.equal(f.posts.length,2);
+  return f;
+}
+
+for(const during of [false,true])for(const background of [false,true]){
+  test(`native foreground allows new Headset text, during start: ${during}, background: ${background}`,async()=>{
+    const f=await newHeadsetEntry(during);
+    f.checks.shift().reply(nativeFocus(background));await tick();
+    assert.deepEqual(f.posts[2].batch,[{text:'fresh'}]);
+    f.posts[2].reply({...f.cached,sent:true});await tick();
+    assert.equal(f.input.ctrl.queue.length,0);
+    assert.equal(f.ctrlPending.hidden,true);
+  });
+}
+
+for(const during of [false,true])for(const outcome of ['unknown','legacy','http','partial','conflict','stale']){
+  test(`inconclusive focus preserves all unsent input for recheck: ${outcome}, during start: ${during}`,async()=>{
+    const f=await newHeadsetEntry(during,'b'.repeat(100)+'second line\n');
+    const check=f.checks.shift();
+    const outcomes={
+      unknown:{focus_kind:'unknown',focus:null,panels:[],why:'Use Headset view'},
+      legacy:{focus:null,panels:[]},
+      partial:{...panelFocus(),focus_kind:'unknown'},
+      conflict:{...panelFocus(),focus_kind:'native'},
+      stale:{...nativeFocus(true),stale:true},
+    };
+    if(outcome==='http')check.reply({error:'try later'},502);
+    else check.reply(outcomes[outcome]);
+    await tick();
+    assert.equal(f.posts.length,2);
+    assert.equal(f.input.ctrl.queue.length,2);
+    assert.equal(f.ctrlPending.hidden,false);
+    assert.equal(f.ctrlResume.disabled,true);
+    assert.equal(f.ctrlCheckFocus.hidden,false);
+    assert.equal(f.ctrlCheckFocus.disabled,false);
+    assert.doesNotMatch(f.ctrlPendingMessage.textContent,/second line/);
+    const recheck=f.ctrlCheckFocus.onclick();
+    f.checks.shift().reply({...panelFocus(),focus_kind:'named'});await recheck;
+    assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100),window:7,display:':1'}]);
+    f.input.ctrlToggle(false);f.posts[2].truncate();await tick();
+    await f.start(f.cached);
+    f.checks.shift().reply(panelFocus(8));await tick();
+    assert.equal(f.posts.length,3);
+    const resume=f.ctrlCheckFocus.onclick();
+    f.checks.shift().reply(panelFocus());await resume;
+    assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:7,display:':1'}]);
+  });
+}
+
+test('discard after failed startup lookup requires a new entry check before repaste',async()=>{
+  const f=await newHeadsetEntry(true,'lost');
+  f.checks.shift().reply({error:'unavailable'},502);await tick();
+  f.ctrlDiscard.onclick();
+  f.paste('b'.repeat(100)+'second line\n');
+  assert.equal(f.posts.length,2);
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus(8,':2'));await tick();
+  assert.deepEqual(f.posts[2].batch,[{text:'b'.repeat(100),window:8,display:':2'}]);
+  f.input.ctrlToggle(false);f.posts[2].reply({...f.cached,sent:true});await tick();
+  await f.start(f.cached);f.checks.shift().reply(panelFocus(8,':2'));await tick();
+  assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:8,display:':2'}]);
+});
+
+for(const end of ['discard','off','A-B-A','view','timeout']){
+  test(`late unsent focus recheck cannot authorize typing after ${end}`,async()=>{
+    const f=await newHeadsetEntry(true);
+    f.checks.shift().reply({focus_kind:'unknown',focus:null,panels:[]});await tick();
+    const pending=f.ctrlCheckFocus.onclick(), reply=f.checks.shift();
+    assert.equal(reply.target,'A');
+    if(end==='discard')f.ctrlDiscard.onclick();
+    if(end==='off')f.input.ctrlToggle(false);
+    if(end==='A-B-A'){f.p.on('B');f.p.on('A');}
+    if(end==='view'){f.show('flat',8);f.show('headset');}
+    if(end==='timeout')f.deadlines.at(-1)();
+    reply.reply(panelFocus());await pending;await tick();
+    assert.equal(f.posts.length,2);
+  });
+}
+
+test('an interrupted native suffix cannot use a later unnamed startup as proof',async()=>{
+  const f=await newHeadsetEntry(false,'a'.repeat(100)+'suffix');
+  f.checks.shift().reply(nativeFocus(true));await tick();
+  f.input.ctrlToggle(false);
+  f.posts[2].reply({...f.cached,sent:true});await tick();
+  await f.start({focus:null,display:null,focusRevision:2});
+  assert.equal(f.ctrlResume.disabled,true);
+  f.ctrlResume.onclick();f.ctrlCheckFocus.onclick();await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlDiscard.disabled,false);
+});
+
+test('rechecking wholly unsent input twice cannot send an uncertain chunk again',async()=>{
+  const f=await newHeadsetEntry(false,'a'.repeat(100)+'suffix');
+  f.checks.shift().reply({focus_kind:'unknown',focus:null,panels:[]});await tick();
+  const check=f.ctrlCheckFocus.onclick();
+  f.ctrlCheckFocus.onclick();
+  assert.equal(f.checks.length,1);
+  f.checks.shift().reply(panelFocus());await check;
+  f.posts[2].disconnect();await tick();
+  await f.start(f.cached);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.deepEqual(f.posts.map(r=>r.batch[0].text.length),[100,12,100,6]);
+  assert.deepEqual(f.posts[3].batch,[{text:'suffix',window:7,display:':1'}]);
+});
+
+test('a new app report during an entry check cannot authorize or retarget waiting text',async()=>{
+  const f=await newHeadsetEntry(true);
+  const check=f.checks.shift();
+  assert.equal(f.input.ctrl.state,'ready');
+  const poll=f.input.ctrlPoll(1);
+  f.polls.shift().reply({state:'ready',focus:8,display:':1',focusRevision:2});await tick();
+  check.reply(panelFocus());await tick();
+  assert.equal(f.posts.length,2,'an older read cannot start a POST');
+  await poll;
+  assert.equal(f.posts.length,2);
+  assert.equal(f.ctrlPending.hidden,false);
+});
+
+test('legacy focus needs an unambiguous focused panel and a valid display',async()=>{
+  const f=await newHeadsetEntry(false);
+  f.checks.shift().reply({focus:null,focus_display:null,panels:[],why:'Use Headset view'});await tick();
+  const ambiguous=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply({focus:7,focus_display:':1',panels:[
+    {window:7,display:':1',focused:true},{window:8,display:':1',focused:true}
+  ]});await ambiguous;
+  assert.equal(f.posts.length,2);
+  for(const display of [null,'','invalid',':1']){
+    const pending=f.ctrlCheckFocus.onclick();
+    f.checks.shift().reply({focus:7,focus_display:display,panels:[{window:7,display,focused:true}]});
+    await pending;
+    assert.equal(f.posts.length,display===':1'?3:2);
+  }
+  assert.deepEqual(f.posts[2].batch,[{text:'fresh',window:7,display:':1'}]);
+});
+
+test('a named suffix cannot use a native foreground with its original panel in the background',async()=>{
+  const f=await emptyRestart();
+  f.checks.shift().reply(panelFocus());await tick();
+  f.input.ctrlToggle(false);f.posts[2].reply({...f.cached,sent:true});await tick();
+  await f.start(f.cached);
+  f.checks.shift().reply(nativeFocus(true));await tick();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.ctrlResume.disabled,true);
+  const recheck=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(nativeFocus(false));await recheck;
+  assert.equal(f.posts.length,3);
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus());await resume;
+  assert.deepEqual(f.posts[3].batch,[{text:'second line\n',window:7,display:':1'}]);
+});
+
+// test_touch.py supplies frame_touch.panels() output from simulated X displays.
+if(process.env.FRAME_TEST_PANEL_JSON){
+  const results=JSON.parse(process.env.FRAME_TEST_PANEL_JSON);
+  for(const during of [true,false]) for(const [name,result] of Object.entries(results)){
+    test(`panel JSON gates fresh text: ${name}, during start: ${during}`,async()=>{
+      const f=await newHeadsetEntry(during,'b'.repeat(100)+'second line\n');
+      f.checks.shift().reply(result);await tick();
+      const native=name==='absent'||name==='background';
+      if(name!=='visible' && !native){
+        assert.equal(f.posts.length,2);
+        assert.equal(f.input.ctrl.queue.length,2);
+        assert.equal(f.ctrlCheckFocus.disabled,false);
+        assert.equal(f.ctrlCheckFocus.hidden,false);
+        const checking=f.ctrlCheckFocus.onclick();
+        f.checks.shift().reply(results.visible);await checking;
+      }
+      const target=native?{}:{window:7,display:':1'};
+      for(const [index,text] of [[2,'b'.repeat(100)],[3,'second line\n']]){
+        assert.deepEqual(f.posts[index].batch,[{text,...target}]);
+        f.posts[index].reply({...f.cached,sent:true});await tick();
+      }
+      assert.equal(f.posts.length,4);
+      assert.equal(f.input.ctrl.queue.length,0);
+    });
+  }
+}
