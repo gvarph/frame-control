@@ -2394,6 +2394,7 @@ async function livePastePage(original='flat',initial={}){
     view=next;
     panel={window,display};
     const key=display+'/'+window;
+    if(view==='flat')desk.focusRead={request:++desk.request,result:panelFocus(window,display)};
     Object.assign(desk,{loaded:true,error:'',focus:key,shown:view==='flat'?key:null},extra);
     f.input.ctrlShow();
   }
@@ -3936,4 +3937,169 @@ test('a stale clear with no observed app cannot authorize a fresh paste',async()
   assert.equal(f.posts.length,1);
   f.checks.shift().reply(panelFocus(7,':0'));await tick();
   assert.deepEqual(f.posts[1].batch,[{window:7,display:':0',text:'fresh'}]);
+});
+
+// Keep the same Desktop picture and list objects across renders and Control starts.
+function focusPage(){
+  const p=latePage(),win=p.c.window;
+  const cap=require('../ui/capture-ui.js').mount({
+    bind:false,startPolling:false,window:win,api:(...args)=>p.c.api(...args),
+    hooks:{ctrlShow:()=>f.input.ctrlShow()},
+    Image:class{set src(url){this.onload()}},
+    fetch:async url=>new Response('image',{headers:{'X-Capture-Source':url.includes('panel')?'panel':'steamvr'}})
+  });
+  const f=typingPage(p,null,{getView:()=>cap.view,getDesk:()=>cap.desk,deskPanel:cap.deskPanel});
+  p.on('A');
+  const show=async view=>{cap.view=view;f.input.ctrlShow();assert.equal(await cap.capture(),true);};
+  const list=async (id=7,display=':0')=>{
+    const read=cap.loadPanels();f.checks.shift().reply(panelFocus(id,display));await read;
+  };
+  const toggle=()=>f.input.ctrlToggle(!f.input.ctrl.on);
+  const ready=async report=>{f.polls.shift().reply(report);await tick();};
+  const type=()=>{for(const data of 'review')f.events.ctrlTypebeforeinput({inputType:'insertText',data,preventDefault(){}});};
+  return {...f,...p.els,cap,p,show,list,toggle,ready,type};
+}
+
+const focusOnOne={state:'ready',focus:7,display:':1',focusRevision:1};
+for(const order of ['restart','redraw','late list','different ID'])test(`cached Desktop never authorizes a Headset suffix: ${order}`,async()=>{
+  const f=focusPage(),report={...focusOnOne,focus:order==='different ID'?8:7};
+  await f.list();await f.show('flat');
+  const late=order==='late list'&&f.cap.loadPanels();
+  f.toggle();await f.ready(report);
+  if(late){f.checks.shift().reply(panelFocus(7,':0'));await late;}
+  if(order==='redraw'){await f.show('headset');await f.show('flat');}
+  else{await f.toggle();f.toggle();await f.ready(report);}
+  await f.show('headset');
+  f.input.ctrlText('a'.repeat(100)+'second line\n');
+  assert.equal(f.posts.length,0);
+  f.checks.shift().reply(panelFocus(report.focus));await tick();
+  assert.deepEqual(f.posts[0].batch,[{window:report.focus,display:':1',text:'a'.repeat(100)}]);
+  const off=f.toggle();
+  f.posts[0].reply({...report,sent:true});await off;
+  f.toggle();await f.ready(report);
+  f.checks.shift().reply(panelFocus(7,':0'));await tick();
+  assert.equal(f.posts.length,1);
+  assert.equal(f.ctrlResume.disabled,true);
+  const resume=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(panelFocus(report.focus));await resume;
+  assert.deepEqual(f.posts[1].batch,[{window:report.focus,display:':1',text:'second line\n'}]);
+});
+
+test('a newer Desktop list supersedes a repeated helper snapshot exactly once',async()=>{
+  const f=focusPage();
+  f.toggle();await f.ready(focusOnOne);
+  await f.list();await f.show('flat');await f.show('headset');
+  f.input.ctrlText('new');f.input.ctrlTap(28);
+  f.posts[0].reply({...focusOnOne,sent:true});await tick();
+  assert.deepEqual(f.posts[1].batch,[{key:28,down:true,window:7,display:':0'},{key:28,down:false}]);
+  f.posts[1].reply({...focusOnOne,sent:true,focusRevision:2});await tick();
+  await f.show('flat');await f.show('headset');f.type();
+  assert.equal(f.posts.length,2);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.equal(f.posts[2].batch.map(e=>e.text).join(''),'review');
+  assert.ok(f.posts[2].batch.every(e=>e.display===':1'));
+});
+
+async function unsentStartup(reason){
+  const f=focusPage();
+  if(reason==='cached'){
+    await f.list(7,':1');await f.show('flat');
+    f.toggle();await f.ready(focusOnOne);await f.toggle();
+  }
+  f.toggle();await f.show('headset');f.type();
+  const start=f.polls.shift();
+  if(reason==='stale'){
+    await f.list(7,':1');await f.show('flat');
+    start.reply(staleReady);await tick();await f.show('headset');
+  }else if(reason==='cached'){
+    start.reply(focusOnOne);await tick();
+    assert.equal(f.checks.length,1);
+    f.checks.shift().reply({focus_kind:'unknown',panels:[]});await tick();
+  }else{
+    if(reason==='disconnect')start.disconnect();
+    else if(reason==='late')await f.toggle();
+    else f.deadlines[0]();
+    await tick();f.toggle();await f.ready(focusOnOne);
+    if(reason!=='disconnect'){start.reply({...focusOnOne,display:':0'});await tick();}
+  }
+  assert.equal(f.posts.length,0);
+  assert.equal(f.input.ctrl.queue.map(e=>e.text).join(''),'review');
+  assert.equal(f.ctrlCheckFocus.hidden,false);
+  assert.equal(f.ctrlCheckFocus.disabled,false);
+  assert.equal(f.ctrlResume.disabled,true);
+  return f;
+}
+
+for(const reason of ['stale','disconnect','late','timeout','cached'])test(`wholly unsent startup text can be checked after ${reason}`,async()=>{
+  const f=await unsentStartup(reason);
+  const check=f.ctrlCheckFocus.onclick();
+  assert.equal(f.checks[0].target,'A');
+  f.checks.shift().reply(panelFocus());await check;
+  assert.equal(f.posts.length,1);
+  assert.equal(f.posts[0].batch.map(e=>e.text).join(''),'review');
+  assert.ok(f.posts[0].batch.every(e=>e.window===7&&e.display===':1'));
+  f.posts[0].reply({...focusOnOne,sent:true});await tick();
+  assert.equal(f.input.ctrl.queue.length,0);
+});
+
+for(const end of ['off','view','A-B-A','discard'])test(`wholly unsent startup check retires on ${end}`,async()=>{
+  const f=await unsentStartup('disconnect');
+  const check=f.ctrlCheckFocus.onclick(),old=f.checks.shift();
+  if(end==='off'){await f.toggle();f.toggle();await f.ready(focusOnOne);}
+  if(end==='view'){await f.list();await f.show('flat');await f.show('headset');}
+  if(end==='A-B-A'){f.p.on('B');f.p.on('A');}
+  if(end==='discard')f.ctrlDiscard.onclick();
+  old.reply(panelFocus());await check;await tick();
+  assert.equal(f.posts.length,0);
+});
+
+test('a newer helper confirmation cannot revive a conflict with an old picture',async()=>{
+  const f=focusPage();await f.list();await f.show('flat');
+  f.toggle();await f.ready(focusOnOne);await f.show('headset');
+  f.input.ctrlText('a'.repeat(100)+'end');
+  f.checks.shift().reply(panelFocus());await tick();
+  f.posts[0].reply({...focusOnOne,focusRevision:2,sent:true});await tick();
+  assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'end'}]);
+});
+
+test('a first Desktop list already in flight at startup cannot supply Headset focus',async()=>{
+  const f=focusPage();
+  const list=f.cap.loadPanels();
+  f.toggle();await f.ready(focusOnOne);
+  f.checks.shift().reply(panelFocus(7,':0'));await list;
+  await f.show('flat');await f.show('headset');f.type();
+  assert.equal(f.posts.length,0);
+  f.checks.shift().reply(panelFocus());await tick();
+  assert.equal(f.posts[0].batch[0].display,':1');
+});
+
+test('a captured panel with incomplete focus evidence cannot authorize Headset text',async()=>{
+  const f=focusPage();
+  f.toggle();await f.ready(focusOnOne);
+  const list=f.cap.loadPanels();
+  f.checks.shift().reply({...panelFocus(7,':0'),focus_kind:'unknown'});await list;
+  await f.show('flat');await f.show('headset');f.type();
+  assert.equal(f.posts.length,0);
+  f.checks.shift().reply({focus_kind:'unknown',panels:[]});await tick();
+  assert.equal(f.posts.length,0);
+  assert.equal(f.ctrlCheckFocus.disabled,false);
+});
+
+for(const native of [false,true])test(`an attempted startup paste cannot rebind its remaining text, native: ${native}`,async()=>{
+  const f=focusPage();f.toggle();f.input.ctrlText('a'.repeat(100)+'end');
+  f.polls.shift().disconnect();await tick();f.toggle();await f.ready(focusOnOne);
+  const check=f.ctrlCheckFocus.onclick();
+  f.checks.shift().reply(native?nativeFocus(true):panelFocus());await check;
+  assert.equal(f.posts[0].batch[0].text,'a'.repeat(100));
+  f.posts[0].disconnect();await tick();f.toggle();await f.ready(focusOnOne);
+  f.checks.shift().reply(panelFocus(7,':0'));await tick();
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.input.ctrl.queue,[{text:'end'}]);
+  assert.equal(f.ctrlResume.disabled,true);
+  if(native)assert.equal(f.ctrlCheckFocus.hidden,true);
+  else{
+    const resume=f.ctrlCheckFocus.onclick();
+    f.checks.shift().reply(panelFocus());await resume;
+    assert.deepEqual(f.posts[1].batch,[{window:7,display:':1',text:'end'}]);
+  }
 });

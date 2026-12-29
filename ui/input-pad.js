@@ -320,7 +320,7 @@
     // same event objects survive a definite refusal and the ensuing retry.
     const pinned = new WeakSet(), retired = new WeakSet();
     let startDeadline, focusCheck, focusMessage = "", needsFocusCheck = false;
-    let lastReport = null, observedPanel = null;
+    let lastReport = null, panelsThrough = 0;
 
     // A panel check supersedes a helper snapshot, not just a batch of text.
     // Keep that distinction across idle periods and Control restarts. Older
@@ -336,6 +336,7 @@
       if (lastReport && status.focus === lastReport.window && status.display === lastReport.display &&
           !!status.stale === lastReport.stale && (!revision || revision === lastReport.revision)) return !lastReport.superseded;
       if (status.state === "ready" || status.stale) {
+        panelsThrough = getDesk().request || 0;
         lastReport = { window: status.focus, display: status.display, revision, stale: !!status.stale };
       }
       return true;
@@ -356,19 +357,31 @@
       return pinned.has(event) && retired.has(event);
     }
 
+    function conflictingPanel(focus) {
+      const desk = getDesk();
+      return focus?.window && desk.loaded && desk.focus && desk.focusRead?.request > (focus.checkedThrough || 0) &&
+        desk.focus !== panelKey(focus);
+    }
+
     // All chunks typed during a start share that attempt's binding. Only the
     // first usable report can fill it in. A restart gets a different object.
-    function observeFocus(status) {
-      if (status.stale) {
+    function observeFocus(status, repeatedStart = false) {
+      if (!status.stale && status.state !== "ready") return;
+      const focus = { window: status.focus, display: status.display };
+      // A later confirmation of a verified target keeps its precedence
+      // over earlier Desktop reads.
+      if (!status.stale && !textStarting && focus.window && focus.window === helperFocus?.window &&
+          focus.display === helperFocus.display) return;
+      if (status.stale || conflictingPanel(focus) || (repeatedStart && status.focus && getDesk().focusRead)) {
         // Pointer input can continue. The next fresh Headset paste needs
         // its own app check, even after switching views or discarding text.
-        if (!helperFocus?.lookup) helperFocus = { window: null, lookup: true };
+        if (textStarting && !startupFocus.window) helperFocus = startupFocus;
+        else if (!helperFocus?.lookup) helperFocus = { window: null, lookup: true };
         return;
       }
-      if (status.state !== "ready") return;
       if (status.focus) {
-        helperFocus = { window: status.focus, display: status.display };
-        if (textStarting && !startupFocus.window) Object.assign(startupFocus, helperFocus);
+        helperFocus = focus;
+        if (textStarting && !startupFocus.window) Object.assign(startupFocus, helperFocus, { lookup: false });
       } else if (!helperFocus || ("focus" in status && helperFocus.window)) {
         // A cleared focus is inconclusive. Preserve the legacy behavior
         // only for helpers that omit the field entirely.
@@ -444,14 +457,16 @@
       const busy = ctrl.sending || ctrlClosing || !!failedRelease;
       const original = headsetFocus.get(text);
       const unknown = original && !original.window && !textStarting;
-      const canConfirm = unknown && !original.lookup && !original.native && helperFocus &&
+      // Older helpers omit focus entirely. Keep their explicit confirmation
+      // only while neither side has identified a destination.
+      const canConfirm = unknown && !original.native && helperFocus && !helperFocus.native &&
         !helperFocus.lookup && !helperFocus.window && getView() === "headset" && !getDesk().shown;
       const ready = ctrl.on && (ctrl.state === "ready" || ctrl.state === "waiting") &&
         !textStarting && !busy && !focusCheck;
       const missingDisplay = original?.window && !original.display;
-      const entry = original?.lookup && !textStarting;
+      const entry = original?.lookup && !textStarting && !canConfirm;
       const recheck = (entry || (original?.window && original.display)) && getView() === "headset" && !getDesk().shown;
-      const canResume = ready && !original?.lookup && !missingDisplay && (matches || canConfirm);
+      const canResume = ready && !entry && !missingDisplay && (matches || canConfirm);
       if ($("ctrlCheckFocus")) {
         $("ctrlCheckFocus").hidden = !recheck || !ctrl.on || (matches && !entry);
         $("ctrlCheckFocus").disabled = !ready;
@@ -485,6 +500,10 @@
 
     async function readFocus(fresh = false) {
       const result = await api("/api/panels", undefined, win.connDevice).catch(() => null);
+      return panelFocus(result, fresh);
+    }
+
+    function panelFocus(result, fresh = false) {
       if (!result || typeof result !== "object" || "error" in result || result.stale || !Array.isArray(result.panels)) return null;
       // A native app can have other X panels behind it. It cannot identify
       // a partially delivered paste. Older helpers can only prove named focus.
@@ -500,7 +519,9 @@
       return { window: result.focus, display: result.focus_display };
     }
 
-    function rememberFocus(focus) {
+    function rememberFocus(focus, through = getDesk().request || 0) {
+      panelsThrough = through;
+      focus.checkedThrough = through;
       helperFocus = focus;
       if (lastReport) lastReport.superseded = true;
     }
@@ -564,11 +585,14 @@
     }
 
     function ctrlShow() {
-      // A newly listed and captured Desktop panel can be newer than the
-      // shared helper's status. Keep the evidence for later Headset actions.
-      const panel = ctrl.on && ctrlMode() === "abs" && getDesk().loaded && !getDesk().error && ctrlTarget().panel;
-      if (panel && panel !== observedPanel) rememberFocus({ window: panel.window, display: panel.display });
-      observedPanel = panel;
+      // A redraw, a cached picture or a list requested before the last
+      // focus observation cannot supersede it. Consume each new list once.
+      const desk = getDesk();
+      if (ctrl.on && ctrlMode() === "abs" && desk.loaded && !desk.error && desk.focusRead?.request > panelsThrough &&
+          ctrlTarget().ok) {
+        const focus = panelFocus(desk.focusRead.result);
+        if (focus && panelKey(focus) === desk.shown) rememberFocus(focus, desk.focusRead.request);
+      }
       checkText();
       const v = $("viewer"), b = $("ctrlBadge");
       $("ctrlBtn")?.classList.toggle("on", ctrl.on);
@@ -599,7 +623,10 @@
       if (failedRelease) return retryRelease(() => ctrlToggle(true));
       needsFocusCheck = ctrl.queue.some(e => e.text);
       textStarting = true;
-      startupFocus = {};
+      // Until this attempt acquires a destination, its wholly unsent
+      // text can be checked explicitly, even if startup never replies.
+      startupFocus = { window: null, lookup: true };
+      panelsThrough = getDesk().request || 0;
       helperFocus = null;
       ctrl.on = true;
       setZoom(1);
@@ -626,16 +653,15 @@
           // A startup reply can contradict a still-visible Desktop picture.
           const mismatch = text?.window && "focus" in r &&
             (r.focus !== text.window || (r.display && r.display !== text.display));
+          const previous = lastReport;
           if (acceptReport(r)) {
             // A stale snapshot cannot identify the app for a new paste.
             // Keep the first usable binding and any earlier attempt intact.
             const staleEntry = r.stale && textStarting && !startupFocus.window && ctrlMode() === "rel" &&
               (!text || headsetFocus.get(text) === startupFocus);
             if (text && !staleEntry && (r.stale || mismatch)) stalePanel([text]);
-            observeFocus(r);
-            if (staleEntry || (!r.stale && "focus" in r && !r.focus && !startupFocus.window)) {
-              helperFocus = Object.assign(startupFocus, { window: null, lookup: true });
-            }
+            observeFocus(r, previous === lastReport);
+            if (!r.stale && "focus" in r && !r.focus && !startupFocus.window) helperFocus = startupFocus;
           } else if (!helperFocus) {
             // A native app may have no X panel. Only pending Headset text
             // needs a destination check, never ordinary pointer startup.
@@ -654,7 +680,7 @@
             } else {
               // Text queued before and after ready shares one guarded
               // entry check. Pointer startup needs no Desktop lookup.
-              helperFocus = Object.assign(startupFocus, { window: null, lookup: true });
+              helperFocus = startupFocus;
             }
           }
           clearTimer(startDeadline);
@@ -688,7 +714,7 @@
       ctrl.held.clear(); ctrl.keys.clear(); ctrl.pointers.clear(); ctrl.g = null;
       if (!keepPanels) {
         const desk = getDesk();
-        desk.request++; desk.why = "";
+        desk.request++; desk.focusRead = null; desk.why = "";
         desk.panels = []; desk.focus = null; desk.shown = null; desk.pick = ""; desk.loaded = false; desk.error = "";
         if ($("panelPick")) $("panelPick").innerHTML = "";
       }
@@ -720,7 +746,12 @@
         const e = isMoveEvent(event) ? event : ctrlAim(event);
         if (!e) continue;
         if (!isRelease(e)) {
-          if (ctrlMode() === "rel") headsetFocus.set(e, textStarting ? startupFocus : helperFocus || startupFocus);
+          if (ctrlMode() === "rel") {
+            // A list already in flight at startup may have arrived since
+            // the report. Only a new entry can acquire a new destination.
+            if (e.text && !textStarting && conflictingPanel(helperFocus)) helperFocus = { window: null, lookup: true };
+            headsetFocus.set(e, textStarting ? startupFocus : helperFocus || startupFocus);
+          }
           if (!e.text && (ctrl.queue.some(orderedInput) || ctrlWrite?.batch.some(orderedInput))) pinned.add(e);
         }
         ctrl.queue.push(e);
@@ -1130,7 +1161,8 @@
 
     function padReset() {
       inputId = newInputId();
-      lastReport = observedPanel = null;
+      lastReport = null;
+      panelsThrough = 0;
       padAttempt++;
       padComposition = null; lockRequest = null;
       clearTimer(pad.poll); pad.poll = null;

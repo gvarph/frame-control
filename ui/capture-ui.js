@@ -456,6 +456,9 @@
         desk.panels = r.panels || []; desk.loaded = true; desk.error = "";
         desk.why = r.why || "";
         desk.focus = r.focus ? `${r.focus_display}/${r.focus}` : null;
+        // The request that supplied this focus, independent of later renders
+        // and of any refresh still in flight.
+        desk.focusRead = { request, result: r };
         if (desk.pick && !desk.panels.some(p => panelKey(p) === desk.pick)) desk.pick = "";
         renderPanelPick();
         const now = panelKey(deskPanel());

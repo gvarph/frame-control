@@ -119,16 +119,18 @@
   when the trackpad has captured your mouse. If delivery is uncertain,
   waiting clicks are canceled. Headset view checks the app before a new
   paste if the previous focus is out of date, even after switching views
-  or discarding text. An interrupted paste won't resume on a different
-  display just because the window ID matches. You can type
-  in a native app with Desktop panels open behind it. If the check fails
-  before any text goes out, choose **Check app and resume** to try again.
+  or discarding text. An old Desktop picture can't redirect a paste.
+  An interrupted paste won't resume on a different display just because
+  the window ID matches. You can type in a native app with Desktop panels
+  open behind it. If the check fails before any text goes out, choose
+  **Check app and resume** to try again.
   Control checks the app again before continuing an interrupted paste.
   Desktop can still capture a visible panel when another window is hidden
   or takes too long to respond.
-  If Control can't start, turn it on again. Long pastes keep all
-  their unsent lines for retry. Live Control keeps every key press and
-  release in order while another window finishes typing.
+  If Control can't start, turn it on again. Return to Headset view and
+  choose **Check app and resume** for text you typed while connecting.
+  Long pastes keep all their unsent lines for retry. Live Control keeps
+  every key press and release in order while another window finishes typing.
 
 - **Linux apps** refreshes quick picks when a headset is identified or switched.
   Apps already installed for all users stay off the list. If the list
