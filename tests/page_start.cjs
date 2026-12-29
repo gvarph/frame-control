@@ -1652,7 +1652,7 @@ test('after an unreadable touch reply only unsent text waits for Control on the 
   assert.equal(f.input.ctrl.queue.length,1);
   f.input.ctrlToggle(true);
   f.polls.shift().reply({state:'ready',focus:null}); await tick();
-  assert.deepEqual(f.posts.map(r=>[r.target,r.count]),[['A',1],['A',1]]);
+  assert.deepEqual(f.posts.map(r=>[r.target,r.batch]),[['A',[{text:'x'}]],['A',[{text:'y'}]]]);
   f.posts[1].reply({state:'ready',sent:true}); await tick();
   assert.equal(f.input.ctrl.queue.length,0);
 });
@@ -1670,22 +1670,35 @@ test('an unreadable check will not restart possible server-side queued text just
   assert.equal(f.input.pad.state,'error');
 });
 
-test('touch does not replay an uncertain press but still releases the held key on explicit restart',async()=>{
-  const p=latePage(), f=typingPage(p);
-  p.on('A');
-  f.input.ctrlToggle(true);
-  f.polls.shift().reply({state:'ready'}); await tick();
-  f.input.ctrlKeyEvent(29,true);
-  f.posts[0].truncate(); await tick();
-  assert.equal(f.posts.length,1);
-  assert.equal(f.input.ctrl.on,false);
-  assert.deepEqual(f.input.ctrl.queue.map(e=>[e.key,e.down]),[[29,false]]);
-  f.input.ctrlToggle(true);
-  f.polls.shift().reply({state:'ready'}); await tick();
-  assert.equal(f.posts.length,2);
-  f.posts[1].reply({state:'ready',sent:true}); await tick();
-  assert.equal(f.input.ctrl.queue.length,0);
-});
+for (const kind of ['key','button']) for (const failure of ['truncated','disconnect']) {
+  test(`an uncertain Live ${kind} releases before either input path after ${failure}`,async()=>{
+    const p=latePage(), f=typingPage(p);
+    p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+    const key={code:'ControlLeft',preventDefault(){},stopPropagation(){}};
+    if (kind==='key') f.events.viewerkeydown(key); else f.input.ctrlButton('left',true);
+    const down=kind==='key'?{key:29,down:true}:{button:'left',down:true};
+    assert.deepEqual(f.posts[0].batch,[down]);
+    f.input.ctrlText('q');
+    if (failure==='truncated') f.posts[0].truncate(); else f.posts[0].disconnect();
+    await tick();
+    assert.equal(f.input.ctrl.on,false);
+    assert.equal(f.posts.length,2);
+    assert.equal(f.posts[1].target,'A');
+    assert.deepEqual(f.posts[1].batch,[{...down,down:false}]);
+    f.events.viewerkeyup(key); f.events.viewerblur();
+    f.type();
+    assert.equal(f.posts.length,2);
+    f.posts[1].reply({state:'ready',sent:true}); await tick();
+    assert.deepEqual(f.posts[2].batch,[{key:'x'}]);
+    f.posts[2].reply({state:'ready',sent:true}); await tick();
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+    assert.deepEqual(f.posts[3].batch,[{text:'q'}]);
+    f.posts[3].reply({state:'ready',sent:true}); await tick();
+    assert.equal(f.posts.length,4);
+  });
+}
 
 for (const released of [false,true]) test(`unreadable scroll immediately releases acknowledged controls only, blur first: ${released}`, async () => {
   const p=latePage(), f=typingPage(p);
@@ -1958,13 +1971,16 @@ for (const refused of [false,true]) test(`a late ${refused?'refused':'uncertain'
   if (refused) f.posts[0].reply({state:'starting',sent:false});
   else f.posts[0].disconnect();
   await tick();
-  assert.equal(f.posts.length,1);
+  assert.equal(f.posts.length,refused?1:2);
+  if (!refused) {
+    assert.deepEqual(f.posts[1].batch,[{button:'left',down:false}]);
+    f.posts[1].reply({state:'ready',sent:true}); await tick();
+  }
   f.input.ctrlToggle(true);
   f.polls.shift().reply({state:'ready'}); await tick();
-  assert.equal(f.posts.length,2);
-  assert.equal(f.posts[1].batch.some(e=>e.down===true),false);
-  assert.equal(f.posts[1].batch.filter(e=>e.text).length,1);
-  if (!refused) assert.deepEqual(f.posts[1].batch[0],{button:'left',down:false});
+  assert.equal(f.posts.length,refused?2:3);
+  assert.deepEqual(f.posts.at(-1).batch,[{text:'x'}]);
+  assert.equal(f.posts.flatMap(r=>r.batch).filter(e=>e.down===true).length,1);
 });
 
 test('an unconfirmed late modifier release also stops the shared keyboard queue',async()=>{
@@ -1982,4 +1998,105 @@ test('an unconfirmed late modifier release also stops the shared keyboard queue'
   p.on('B');
   assert.equal(f.input.pad.queue.length,0);
   assert.equal(f.input.ctrl.queue.length,0);
+});
+
+for (const restart of [false,true]) test(`a broken start and press still require an up, quick restart: ${restart}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.input.ctrlKeyEvent(29,true);
+  f.polls.shift().truncate(); await tick();
+  f.events.viewerblur();
+  if (restart) {
+    f.input.ctrlToggle(true);
+    f.polls.shift().reply({state:'ready'}); await tick();
+    f.input.ctrlText('q');
+  }
+  f.type();
+  f.posts[0].truncate(); await tick();
+  assert.equal(f.posts.length,2);
+  assert.deepEqual(f.posts[1].batch,[{key:29,down:false}]);
+  f.posts[1].reply({state:'ready',sent:true}); await tick();
+  assert.deepEqual(f.posts.slice(2).flatMap(r=>r.batch),restart?[{text:'q'},{key:'x'}]:[{key:'x'}]);
+});
+
+for (const back of [false,true]) test(`uncertain Live release is discarded across a switch, return to A: ${back}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlButton('left',true);
+  f.posts[0].disconnect(); await tick();
+  assert.deepEqual(f.posts[1].batch,[{button:'left',down:false}]);
+  f.type();
+  p.on('B'); if(back) p.on('A');
+  f.posts[1].disconnect(); await tick();
+  assert.equal(f.input.pad.queue.length,0);
+  assert.equal(f.posts.length,2);
+  f.input.padShow({state:'ready'}); f.type();
+  assert.deepEqual(f.posts[2].batch,[{key:'x'}]);
+  assert.equal(f.posts[2].target,back?'A':'B');
+});
+
+for (const waiting of [false,true]) test(`failed release requires a separate explicit recovery, already waiting: ${waiting}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlKeyEvent(29,true);
+  f.posts[0].reply({state:'ready',sent:true}); await tick();
+  f.input.ctrlSend([{scroll:[0,2]}]);
+  f.input.ctrlText('q');
+  f.posts[1].truncate(); await tick();
+  if (waiting) f.type();
+  f.posts[2].disconnect(); await tick();
+  assert.equal(f.input.pad.state,'error');
+  assert.equal(p.els.padType.disabled,true);
+  f.type();
+  assert.equal(f.posts.length,3);
+  assert.equal(f.input.pad.queue.length,waiting?1:0);
+  const retry=p.els.padOn.onclick();
+  assert.equal(f.polls.length,0);
+  assert.equal(f.posts[3].target,'A');
+  assert.deepEqual(f.posts[3].batch,[{key:29,down:false}]);
+  f.posts[3].reply({state:'ready',sent:true}); await tick();
+  f.polls.shift().reply({state:'ready'}); await retry;
+  if (!waiting) f.type();
+  assert.deepEqual(f.posts[4].batch,[{key:'x'}]);
+  assert.deepEqual(f.input.ctrl.queue,[{text:'q'}]);
+  assert.equal(f.posts.length,5);
+});
+
+for (const switched of [false,true]) test(`uncertain Live click needs confirmed recovery on the same headset, switch: ${switched}`,async()=>{
+  const p=latePage(), f=typingPage(p);
+  p.on('A'); f.input.padShow({state:'ready'}); f.input.ctrlToggle(true);
+  f.polls.shift().reply({state:'ready'}); await tick();
+  f.input.ctrlClick('left'); f.input.ctrlText('q'); f.type();
+  assert.equal(f.posts.length,1);
+  f.posts[0].disconnect(); await tick();
+  const up=[{button:'left',down:false}];
+  assert.deepEqual(f.posts[1].batch,up);
+  f.posts[1].truncate(); await tick();
+  f.input.ctrlToggle(true); p.els.padOn.onclick();
+  assert.equal(f.posts.length,3);
+  assert.deepEqual(f.posts[2].batch,up);
+  f.posts[2].reply({sent:false,state:'starting'}); await tick();
+  assert.equal(f.polls.length,0);
+  assert.equal(f.input.pad.state,'error');
+  f.input.ctrlToggle(true);
+  assert.deepEqual(f.posts[3].batch,up);
+  if (switched) {
+    p.on('B');
+    assert.equal(f.input.pad.state,'off');
+    p.on('A');
+  }
+  f.posts[3].reply({sent:true,state:'ready'}); await tick();
+  assert.equal(f.posts.length,4);
+  assert.equal(f.polls.length,switched?0:1);
+  if (switched) {
+    assert.equal(f.input.pad.queue.length,0);
+    assert.equal(f.input.ctrl.queue.length,0);
+    assert.equal(f.input.ctrl.on,false);
+  } else {
+    f.polls.shift().reply({state:'ready'}); await tick();
+    assert.deepEqual(f.posts[4].batch,[{text:'q'}]);
+    assert.deepEqual(f.input.pad.queue,[{key:'x'}]);
+  }
 });

@@ -52,6 +52,8 @@
       ((!write && !("sent" in reply)) || typeof reply.sent === "boolean");
   }
 
+  // These local handler errors reject input before it reaches the helper.
+  const refused = e => [400, 403, 404, 409, 413].includes(e.status);
   const isMoveEvent = e => ("fx" in e || "dx" in e) && !("button" in e) && !("key" in e);
   const isRelease = e => ("button" in e || "key" in e) && e.down === false;
   const isMove = e => Object.keys(e).every(k => k === "dx" || k === "dy");
@@ -143,7 +145,7 @@
     }
 
     // Local keyup or blur can remove a hold while its release is still queued.
-    // Track what the helper has acknowledged separately from local key state.
+    // An attempted down may have arrived. Only a confirmed up clears it.
     const remoteHolds = new Map();
     function releaseFor(event) {
       return "key" in event ? { key: event.key, down: false } : { button: event.button, down: false };
@@ -151,20 +153,38 @@
 
     // A startup poll can fail while a write is still reaching the helper.
     // Keep that write until either the sender or shutdown accounts for it.
-    let ctrlWrite = null, ctrlClosing = false;
+    let ctrlWrite = null, ctrlClosing = false, failedRelease = null;
+    const releaseWarning = "Couldn't confirm that the Frame released the keys and buttons. Choose Try again before typing.";
     function sendControl(batch, device) {
       const reply = api("/api/touch", { events: batch }, device);
       ctrlWrite = { batch, reply };
       return reply;
     }
 
-    function recordHolds(batch) {
+    function recordHolds(batch, confirmed = true) {
       for (const event of batch) {
         const code = event.key ?? event.button;
         if (code == null) continue;
         if (event.down) remoteHolds.set(code, releaseFor(event));
-        else remoteHolds.delete(code);
+        else if (confirmed) remoteHolds.delete(code);
       }
+    }
+
+    // After a failed cleanup neither control may send other input until an
+    // explicit restart has confirmed a separate release-only request.
+    async function retryRelease(resume) {
+      const failed = failedRelease, current = inputGuard();
+      if (failed.retrying || failed.device !== win.connDevice) return;
+      failed.retrying = true;
+      const releases = ctrl.queue.filter(isRelease);
+      const result = await api("/api/touch", { events: releases }, failed.device).catch(() => null);
+      if (failed !== failedRelease) return;
+      failed.retrying = false;
+      if (!current()) return;
+      if (result?.sent !== true) return toast(releaseWarning, true);
+      failedRelease = null;
+      ctrl.queue = ctrl.queue.filter(e => !isRelease(e));
+      return resume();
     }
 
     async function unreadableControl() {
@@ -177,18 +197,10 @@
       const current = ctrlGuard(), attempt = ctrlAttempt;
       try {
         if (write) {
-          const result = await write.reply.catch(() => null);
+          const result = await write.reply.catch(e => refused(e) ? { sent: false } : null);
           if (!current()) return;
-          if (result?.sent === true) recordHolds(write.batch);
-          else {
-            if (result?.sent === false) ctrl.queue.unshift(...write.batch.filter(e => e.text));
-            // Keep only releases for uncertain presses, never the presses themselves.
-            for (const event of write.batch) {
-              const code = event.key ?? event.button;
-              if (code != null && !remoteHolds.has(code) && (result?.sent !== false || isRelease(event)))
-                ctrl.queue.unshift(releaseFor(event));
-            }
-          }
+          if (result?.sent === false) ctrl.queue.unshift(...write.batch.filter(e => e.text));
+          else recordHolds(write.batch, result?.sent === true);
         }
         if (!remoteHolds.size) return;
         // Bypass the ordinary queue so no text or clicks can follow these releases.
@@ -197,12 +209,12 @@
         if (!current()) return;
         if (result?.sent === true) remoteHolds.clear();
         else {
-          const waiting = ctrl.queue.filter(e => e.text || isRelease(e));
+          const waiting = ctrl.queue.filter(e => e.text);
           ctrlReset();
           ctrl.queue = [...releases, ...waiting];
-          const message = "Couldn't confirm that the Frame released the keys and buttons. Check before typing.";
-          if (pad.queue.length) padShow({ state: "error", message });
-          toast(message, true);
+          failedRelease = { device, retrying: false };
+          padShow({ state: "error", message: releaseWarning });
+          toast(releaseWarning, true);
         }
       } finally {
         if (attempt === ctrlAttempt) {
@@ -257,6 +269,7 @@
 
     function ctrlToggle(on) {
       if (on && !inputReady()) return toast(waitingForDevice, true);
+      if (on && failedRelease) return retryRelease(() => ctrlToggle(true));
       if (!on) ctrlRelease();
       ctrl.on = on;
       if (on) {
@@ -294,7 +307,7 @@
     function ctrlReset(finishing = false) {
       ctrlAttempt++;
       ctrlClosing = finishing;
-      if (!finishing) { ctrlWrite = null; remoteHolds.clear(); }
+      if (!finishing) { ctrlWrite = failedRelease = null; remoteHolds.clear(); }
       ctrlComposition = null;
       clearTimer(ctrl.retry); caf(ctrl.raf);
       if (ctrl.g?.timer) clearTimer(ctrl.g.timer);
@@ -329,7 +342,7 @@
     }
 
     async function ctrlFlush() {
-      if (!inputReady() || ctrl.sending || !ctrl.queue.length) return;
+      if (!inputReady() || failedRelease || ctrl.sending || !ctrl.queue.length) return;
       const wait = (ctrl.retryAt || 0) - Date.now();
       if (wait > 0) {
         clearTimer(ctrl.retry);
@@ -361,6 +374,7 @@
         }
       } catch (e) {
         if (!current()) return;
+        if (!refused(e)) return unreadableControl();
         ctrl.state = "error"; ctrl.message = e.message;
         ctrl.queue.unshift(...batch.filter(isRelease));
         again = 1000;
@@ -373,6 +387,7 @@
         ctrl.retryAt = again ? Date.now() + again : 0;
         if (again) { if (ctrl.queue.length) ctrl.retry = setTimer(ctrlFlush, again); }
         else if (ctrl.queue.length) ctrlFlush();
+        if (pad.queue.length) padFlush();
       }
     }
 
@@ -567,6 +582,7 @@
     function padShow(status) {
       const waiting = !inputReady();
       if (waiting) status = { state: "off" };
+      else if (failedRelease && failedRelease.device === win.connDevice) status = { state: "error", message: releaseWarning };
       pad.state = status.state || "off";
       if (pad.state === "error") padAttempt++;
       if ($("padType")) $("padType").disabled = waiting || pad.state === "error";
@@ -607,6 +623,7 @@
       if (!inputReady()) return padShow({ state: "off" });
       // Opening the typing tool or tapping the trackpad isn't consent to send waiting text.
       if (pad.state === "error" && !retry) return $("padOn")?.focus?.();
+      if (failedRelease) return retryRelease(() => padStart(true));
       padAttempt++;
       const current = padGuard();
       padShow({ state: "starting" });
@@ -659,7 +676,8 @@
 
     async function padFlush() {
       // Both controls use the same gamescope helper and share its held modifiers.
-      if (!inputReady() || ctrlClosing || pad.sending || !pad.queue.length || pad.state !== "ready") return;
+      if (ctrlWrite?.batch.some(e => e.down) || remoteHolds.size) return;
+      if (!inputReady() || failedRelease || ctrlClosing || pad.sending || !pad.queue.length || pad.state !== "ready") return;
       pad.sending = true;
       const current = inputGuard();
       const events = pad.queue.splice(0, 200);
@@ -671,8 +689,7 @@
         if (pad.state !== "error" && (status.state !== "ready" || status.queued)) padShow(status);
       } catch (e) {
         if (!current()) return;
-        // The local handler rejects these requests before input reaches the helper.
-        if ([400, 403, 404, 409, 413].includes(e.status)) failedPadWrite(events, false, e.message);
+        if (refused(e)) failedPadWrite(events, false, e.message);
         else failedPadWrite(events);
       } finally {
         if (current()) {
