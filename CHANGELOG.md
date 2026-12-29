@@ -140,6 +140,9 @@
   works on a real Frame, but comparing across those changes hasn't been tried
   there.
 
+- Closing the **Android phone screen** while a frame is being sent no longer
+  shows a “Phone video ended” error. Tested with a simulated phone.
+
 - **Travel mode** no longer says it's off when SteamVR hasn't confirmed it. If
   SteamVR stops answering while you turn it off, the card says so and lets you
   try again, and an old error clears once SteamVR confirms it's off. Tested

@@ -190,6 +190,22 @@ class Session(unittest.TestCase):
         self.wait('off')
         self.check_cleanup()
 
+    def test_viewer_disconnect_detected_by_video_writer_first(self):
+        with patch.object(FakeAndroid, 'video_data', b''):
+            self.watch()
+        # Keep the reader connected until the worker encounters the broken pipe.
+        with patch.object(self.receiver.session.ws, 'send', side_effect=BrokenPipeError) as send:
+            self.device.video.sendall(VIDEO)
+            self.wait('off')
+            send.assert_called_once()
+        self.check_cleanup()
+
+    def test_phone_video_eof_is_still_an_error(self):
+        self.watch()
+        self.device.video.shutdown(socket.SHUT_WR)
+        self.assertIn('Phone video ended', self.wait('error')['message'])
+        self.check_cleanup()
+
     def test_rejected_or_interrupted_pair_connect_push_are_private(self):
         for reject, text in [('pair','Pairing failed'), ('connect','Could not connect'), ('push','Could not mirror')]:
             with self.subTest(reject=reject):
