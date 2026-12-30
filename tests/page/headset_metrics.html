@@ -1,0 +1,43 @@
+<!doctype html><html><head></head><body><button id="headsetMetricsOpen">Live metrics</button><div id="headsetUtilities"></div><pre id="result">pending</pre>
+<script>
+let calls = 0, pending = [], timers = new Map(), nextTimer = 1, pageHidden = false;
+Object.defineProperty(document, 'hidden', {get: () => pageHidden});
+window.setTimeout = (fn, delay) => { const id = nextTimer++; timers.set(id, {fn, delay}); return id; };
+window.clearTimeout = id => timers.delete(id);
+function runTimer(delay) { const item = [...timers].find(([, t]) => t.delay === delay); if (!item) throw Error(`missing ${delay} timer`); timers.delete(item[0]); item[1].fn(); }
+function api(path) { if (path !== '/api/headset/metrics') throw Error('wrong endpoint'); calls++; return new Promise((resolve, reject) => pending.push({resolve, reject})); }
+const tick = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const assert = (ok, msg) => { if (!ok) throw Error(msg); };
+</script>
+<script>__METRICS_SCRIPT__</script>
+<script>
+(async () => {
+  const open = document.querySelector('#headsetMetricsOpen'), close = document.querySelector('#headsetMetricsClose');
+  const panel = document.querySelector('#headsetMetrics'), status = document.querySelector('#headsetMetricsStatus');
+  const grid = document.querySelector('#headsetMetricsGrid');
+  assert(calls === 0 && panel.hidden, 'initially closed');
+  open.click(); await tick(); assert(calls === 1 && !panel.hidden, 'open starts one request');
+  pending.shift().resolve({cpuTicks:[200,100],gpuMHz:420,battery:{percent:0,status:'Discharging'},temperatures:[{label:'<CPU>',celsius:45.3}],fans:[{label:'fan',rpm:0}],memory:{usedBytes:2147483648,totalBytes:4294967296}});
+  await tick();
+  assert(grid.textContent.includes('0%') && grid.textContent.includes('45.3 °C') && grid.textContent.includes('0 RPM') && grid.textContent.includes('50%'), 'readings');
+  assert(grid.textContent.includes('<CPU>') && !grid.querySelector('cpu'), 'sensor labels remain text');
+  runTimer(5000); await tick(); assert(calls === 2, 'poll while open');
+  pending.shift().resolve({cpuTicks:[300,160],gpuMHz:420,battery:{percent:80},temperatures:[],fans:[],memory:null});
+  await tick();
+  assert(grid.textContent.includes('40%') && grid.textContent.includes('420 MHz'), 'CPU delta and GPU clock');
+  runTimer(5000);
+  await tick();
+  close.click(); pending.shift().resolve({battery:{percent:99},temperatures:[],fans:[],memory:null}); await tick();
+  assert(panel.hidden && !grid.textContent.includes('99%') && ![...timers.values()].some(t => t.delay === 5000), 'close discards stale result and pauses');
+  open.click(); await tick(); pending.shift().reject(Error('offline')); await tick();
+  assert(status.textContent.includes('could not be loaded'), 'error visible');
+  runTimer(5000); await tick(); pending.shift().resolve({battery:{percent:null,status:null},temperatures:[],fans:[],memory:null}); await tick();
+  assert((grid.textContent.match(/Unavailable/g) || []).length === 6, 'missing values visible');
+  pageHidden = true; document.dispatchEvent(new Event('visibilitychange'));
+  assert(![...timers.values()].some(t => t.delay === 5000), 'hidden page pauses');
+  pageHidden = false; document.dispatchEvent(new Event('visibilitychange')); await tick();
+  assert(calls === 6, 'visible page refreshes');
+  runTimer(8000); assert(status.textContent.includes('taking too long'), 'slow request visible');
+  document.querySelector('#result').textContent = 'PASS';
+})().catch(e => document.querySelector('#result').textContent = 'FAIL: ' + e.message);
+</script></body></html>
