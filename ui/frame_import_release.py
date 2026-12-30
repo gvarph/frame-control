@@ -217,14 +217,16 @@ def unpack(z, entries, dest, before):
             shutil.copyfileobj(src, out, 1 << 20)
         unix_mode = info.external_attr >> 16
         mode = unix_mode & 0o777
-        if path in before and stat.S_ISREG(before[path][0]):
-            mode |= before[path][0] & 0o111
-        elif path not in before and path != exe and unix_mode in (0, 0o600):
-            # ZIP writers without Unix permissions often store just 0600.
-            # Give only the owner execute access to recognizable new programs.
-            with open(target, "rb") as f:
-                if f.read(4).startswith((b"#!", b"\x7fELF")):
-                    mode |= stat.S_IXUSR
+        # ZIP writers without Unix permissions often store just 0600.
+        # Explicit helper modes take precedence over the previous install.
+        if path != exe and unix_mode in (0, 0o600):
+            if path in before and stat.S_ISREG(before[path][0]):
+                mode |= before[path][0] & 0o111
+            if not (mode & stat.S_IXUSR):
+                # A helper previously run through a shell may now be executed directly.
+                with open(target, "rb") as f:
+                    if f.read(4).startswith((b"#!", b"\x7fELF")):
+                        mode |= stat.S_IXUSR
         os.chmod(target, (mode or 0o644) | 0o600 | (0o111 if path == exe else 0))
 
 def keep_added(entries, before, dest):
@@ -270,7 +272,8 @@ def identity(path, files=None):
     st = os.lstat(path)
     require(stat.S_ISDIR(st.st_mode) and not os.path.ismount(path), COLLISION)
     inventory = installed_files(path) if files is None else files
-    return [st.st_dev, st.st_ino, hashlib.sha256(repr(sorted(inventory.items())).encode()).hexdigest()]
+    return [st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode),
+            hashlib.sha256(repr(sorted(inventory.items())).encode()).hexdigest()]
 
 def publish_backup(path, previous, replace):
     require(identity(path) == previous and identity(BACKUP) == replace, COLLISION)

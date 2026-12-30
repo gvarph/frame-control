@@ -1217,8 +1217,9 @@
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
         if (canUpdate && !item.update.builtin) {
-          const revision = detailRevision;
-          $("importedUpdateLink").oninput = e => importedLinks.set(draft, { revision, value: e.target.value });
+          $("importedUpdateLink").oninput = e => importedLinks.set(draft, {
+            revision: item.update_revision ?? null, value: e.target.value,
+          });
         }
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
@@ -1240,6 +1241,7 @@
           || !current?.update || (current.update_revision ?? null) !== revision) return;
       const edit = importedLinks.get(draft);
       if (field && found.update_revision && found.update_revision !== revision) {
+        importedSeq++;  // Ignore lists requested before the publisher was saved.
         current.update_revision = found.update_revision;
         current.update.link = found.source ?? request.link;
         if (edit?.revision === revision) edit.revision = found.update_revision;

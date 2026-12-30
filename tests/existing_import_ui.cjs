@@ -487,7 +487,7 @@ test('imported native app: checks on request, updates only what was confirmed, a
   assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
 });
 
-async function moonDetails(check, { mobile = false } = {}) {
+async function moonDetails(check, { mobile = false, apply, android } = {}) {
   const headset = '1234567890abcdef';
   let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
     update_revision: '1'.repeat(32),
@@ -497,11 +497,16 @@ async function moonDetails(check, { mobile = false } = {}) {
     item = { ...item, update_revision: revision, update: { builtin: false, link } };
   };
   const calls = [], prompts = [];
-  const { f, storeUI } = setup(async (_path, body) => {
+  const { f, storeUI } = setup(async (path, body) => {
+    if (path === '/api/android' && android) {
+      return android({ apps: [], imported: [{ ...item, update: { ...item.update } }],
+        imported_meta: { target: { headset_id: headset } } });
+    }
     if (!body || body.action === 'refresh') {
       return { items: [{ ...item, update: { ...item.update } }], target: { headset_id: headset } };
     }
     calls.push(body);
+    if (body.action === 'apply-release' && apply) return apply();
     return body.action === 'check-release' ? check() : { message: 'Done' };
   }, message => { prompts.push(message); return true; });
   f.context.document.body.classList = f.el('body').classList;
@@ -522,7 +527,20 @@ async function moonDetails(check, { mobile = false } = {}) {
     dataset: { imp, impId: item.id, name: item.name },
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   } });
-  return { open, edit, click, calls, prompts, headset, replaceSaved, html: () => f.el('installedDetailBody').innerHTML };
+  const html = () => f.el('installedDetailBody').innerHTML;
+  const checkRedrawn = async (value, revision) => {
+    // The fixture keeps its input object when innerHTML changes. Simulate
+    // the browser creating the new input from the rendered value, without typing.
+    const rendered = html().match(/id="importedUpdateLink"[^>]*value="([^"]*)"/);
+    assert.ok(rendered);
+    field.value = rendered[1];
+    const count = calls.length;
+    await click('update');
+    assert.equal(calls.length, count + 1);
+    const last = calls.at(-1);
+    assert.deepEqual([rendered[1], last.action, last.link, last.update_revision], [value, 'check-release', value, revision]);
+  };
+  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -586,6 +604,47 @@ test('finishing an earlier check preserves the latest edit', async () => {
   await waiting;
   assert.equal(page.prompts.length, 0);
   assert.match(page.html(), /id="importedUpdateLink"[^>]*value=""/);
+});
+
+for (const value of ['https://apps.example.org/next.json', '']) {
+  test('publisher field ' + (value ? 'edited' : 'cleared') + ' during apply survives job completion', async () => {
+    const started = deferred(), job = deferred();
+    const source = 'https://apps.example.org/saved.json', revision = '2'.repeat(32);
+    let checked = false;
+    const page = await moonDetails(() => {
+      if (checked) return { message: 'Up to date', update_revision: revision };
+      checked = true;
+      return { token: 'plan', source, update_revision: revision, available: '2.0.0',
+        folder: '~/Moon', backup: '~/Moon.frame-control-backup', host: 'github.com' };
+    }, { apply: () => { started.resolve(); return job.promise; } });
+    page.edit(source);
+    const waiting = page.click('update');
+    await started.promise;
+    page.edit(value);
+    job.resolve({ message: 'Updated' });
+    await waiting;
+    assert.deepEqual(page.calls.map(b => b.action), ['check-release', 'apply-release']);
+    await page.checkRedrawn(value, revision);
+  });
+}
+
+test('an older Android library response cannot undo a saved publisher and the next edit', async () => {
+  const pending = deferred();
+  const revision = '2'.repeat(32), next = 'https://apps.example.org/next.json';
+  const page = await moonDetails(() => ({ message: 'Up to date', update_revision: revision }), {
+    android: async snapshot => {
+      await pending.promise;
+      return { ...snapshot, apps: [{ package: 'org.example.other', label: 'Other' }] };
+    },
+  });
+  const loading = page.storeUI.loadAndroid();
+  page.edit('https://apps.example.org/saved.json');
+  await page.click('update');
+  page.edit(next);
+  pending.resolve();
+  await loading;
+  assert.equal(page.storeUI.androidApps[0].package, 'org.example.other');
+  await page.checkRedrawn(next, revision);
 });
 
 test('a removed reference leaves no publisher draft behind on reimport', async () => {

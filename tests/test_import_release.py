@@ -307,6 +307,19 @@ class ImportedRelease(unittest.TestCase):
         self.zip, self.manifest = build("1.1.0"), {"tag": "v1.1.0"}
         self.refuses("backup", lambda: self.apply(self.check()))
 
+    def test_restricting_just_the_backup_root_prevents_rotation(self):
+        self.folder.chmod(0o755)
+        self.apply(self.check())
+        backup = self.home / "frameplayerx.frame-control-backup"
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o755)
+        live_inode, backup_inode = self.folder.stat().st_ino, backup.stat().st_ino
+        backup.chmod(0o700)
+        self.zip, self.manifest = build("1.1.0"), {"tag": "v1.1.0"}
+        with self.subTest("refuse to rotate a modified backup"):
+            self.refuses("backup", lambda: self.apply(self.check()))
+        self.assertEqual((backup.stat().st_ino, stat.S_IMODE(backup.stat().st_mode)), (backup_inode, 0o700))
+        self.assertEqual((self.folder.stat().st_ino, stat.S_IMODE(self.folder.stat().st_mode)), (live_inode, 0o755))
+
     def test_package_folder_cannot_replace_a_user_file(self):
         (self.folder / "prefs").write_text("mine")
         self.zip = build("1.0.0", {"prefs/default": "defaults"})
@@ -692,16 +705,27 @@ class ImportedRelease(unittest.TestCase):
     def test_zip_without_unix_modes_moves_helper_into_bin(self):
         self.assert_helper_launches("bin/helper")
 
-    def assert_helper_launches(self, new_path):
+    def test_zip_switches_from_interpreted_to_directly_executed_helper(self):
+        self.assert_helper_launches("helper", interpreted=True)
+
+    def assert_helper_launches(self, new_path, *, interpreted=False):
         self.import_moon()
         helper = self.folder / "helper"
         helper.write_text("#!/bin/sh\necho old\n")
-        helper.chmod(0o755)
+        helper.chmod(0o644 if interpreted else 0o755)
+        if interpreted:
+            # The opposite transition has an explicit non-executable mode in the ZIP.
+            old_sample = self.folder / "example.sh"
+            old_sample.write_text("#!/bin/sh\necho previous\n")
+            old_sample.chmod(0o755)
 
-        def wrapper(path):
-            return f'#!/bin/sh\nexec "$(dirname "$0")/{path}"\n'
+        def wrapper(path, interpreter=""):
+            return f'#!/bin/sh\nexec {interpreter}"$(dirname "$0")/{path}"\n'
 
-        (self.folder / "run.sh").write_text(wrapper("helper"))
+        launcher = self.folder / "run.sh"
+        launcher.write_text(wrapper("helper", "/bin/sh " if interpreted else ""))
+        launcher.chmod(0o755)
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"old\n")
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
             z.writestr("Moon/run.sh", wrapper(new_path))
@@ -713,9 +737,9 @@ class ImportedRelease(unittest.TestCase):
             z.writestr(sample, "#!/bin/sh\necho example\n")
         self.zip = out.getvalue()
         self.apply(self.check(link=OTHER))
-        self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"new\n")
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"new\n")
         self.assertTrue(os.access(self.folder / new_path, os.X_OK))
-        if new_path != "helper":
+        if interpreted or new_path != "helper":
             self.assertEqual((self.folder / new_path).stat().st_mode & 0o111, 0o100)
         for name in ("bin/data", "example.sh"):
             self.assertEqual((self.folder / name).stat().st_mode & 0o111, 0)
@@ -884,6 +908,19 @@ class ImportedRelease(unittest.TestCase):
         for n in range(12):
             (self.folder / f"holiday{n}.mp4").write_text("video")
         self.refuses("holds other files", lambda: self.apply(self.check()))
+
+    def test_restricting_just_the_app_root_after_staging_stops_the_swap(self):
+        self.folder.chmod(0o755)
+        inode = self.folder.stat().st_ino
+        found = self.check()
+        sync = "        os.sync()\n"
+        self.assertIn(sync, release._REMOTE)
+        changed = release._REMOTE.replace(sync, "        os.chmod(ROOT, 0o700)\n")
+        with mock.patch.object(release, "_REMOTE", changed), self.subTest("refuse stale permissions"):
+            self.refuses("changed", lambda: self.apply(found))
+        self.assertEqual((self.folder.stat().st_ino, stat.S_IMODE(self.folder.stat().st_mode)), (inode, 0o700))
+        self.assertFalse((self.home / "frameplayerx.frame-control-backup").exists())
+        self.assertFalse(list(self.home.glob(".frameplayerx.frame-update-*")))
 
     def test_change_during_the_update_and_failed_swap_restore_everything(self):
         real = release._REMOTE
