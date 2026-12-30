@@ -26,16 +26,21 @@ class HeadsetMetrics(unittest.TestCase):
         return result
 
     def fixture(self, files):
+        # Windows disallows colons in directory names. Only translate at the
+        # fixture boundary so the probe still sees Linux IIO paths and globs.
+        def local_path(path):
+            return self.root / str(path).lstrip('/').replace('iio:device', 'iio-device')
+
         for path, content in files.items():
-            node = self.root / path.lstrip('/')
+            node = local_path(path)
             node.parent.mkdir(parents=True, exist_ok=True)
             node.write_text(content)
         real_glob = metrics.glob.glob
         self.patch(metrics.glob, 'glob', side_effect=lambda pattern: [
-            '/' + Path(p).relative_to(self.root).as_posix()
-            for p in real_glob(str(self.root / pattern.lstrip('/')))])
+            '/' + Path(p).relative_to(self.root).as_posix().replace('iio-device', 'iio:device')
+            for p in real_glob(str(local_path(pattern)))])
         real_read = metrics._read
-        self.patch(metrics, '_read', side_effect=lambda path: real_read(self.root / str(path).lstrip('/')))
+        self.patch(metrics, '_read', side_effect=lambda path: real_read(local_path(path)))
 
     def test_sensor_readings_and_zero_values(self):
         self.ticks.return_value = (500, 100)
