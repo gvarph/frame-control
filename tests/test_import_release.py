@@ -74,6 +74,7 @@ class ImportedRelease(unittest.TestCase):
         (self.folder / "lib/plugin.link").symlink_to("libavcodec.so")
         self.shortcut(self.folder / "frameplayerx.sh")
         self.account = "111111"
+        self.cef_shortcuts = []
         self.device, self.zip = "unit-a", build("1.0.0", {"lib/new.so": "new"})
         self.manifest = {}
         self.addCleanup(release.clear_plans)
@@ -110,7 +111,7 @@ class ImportedRelease(unittest.TestCase):
     def ssh(self, cmd, input=None, timeout=120):
         if input:
             input = input.replace('"/etc/machine-id"', repr(str(self.hs["etc"] / "machine-id")))
-            cef = dict(running=True, active_account=self.account, running_appids=[], shortcuts=[])
+            cef = dict(running=True, active_account=self.account, running_appids=[], shortcuts=self.cef_shortcuts)
             input = input.replace("cef = _cef_probe()", f"cef = {cef!r}")
         env = dict(os.environ, HOME=str(self.home), PATH=str(self.hs["bin"]) + os.pathsep + os.environ["PATH"])
         p = subprocess.run(["sh", "-c", cmd], input=input, capture_output=True, text=True, env=env, cwd=self.home,
@@ -227,6 +228,20 @@ class ImportedRelease(unittest.TestCase):
         self.assertEqual(snapshot_tree(self.home / "frameplayerx.frame-control-backup"), before)
         self.assertNotIn("token", self.check())
 
+    def test_check_identifies_pending_previous_version_when_older_backup_is_visible(self):
+        self.apply(self.check())
+        self.zip, self.manifest = build("1.1.0"), {"tag": "v1.1.0"}
+        swap = "        exchange(staged, ROOT)\n"
+        crash = release._REMOTE.replace(swap, swap + "        os._exit(1)\n")
+        with mock.patch.object(release, "_REMOTE", crash), self.assertRaises(frame_android.FrameError):
+            self.apply(self.check())
+        pending, = self.home.glob(".frameplayerx.frame-update-*")
+        self.assertEqual((pending / "VERSION").read_text(), "1.0.0\n")
+        self.assertEqual((self.home / "frameplayerx.frame-control-backup/VERSION").read_text(), "1.0.0-beta.4\n")
+        before = snapshot_tree(self.home)
+        self.assertIn(pending.name, self.check()["message"])
+        self.assertEqual(snapshot_tree(self.home), before)
+
     def test_package_file_cannot_replace_a_folder_of_saves(self):
         (self.folder / "saves").mkdir()
         (self.folder / "saves/slot1").write_text("mine")
@@ -308,6 +323,29 @@ class ImportedRelease(unittest.TestCase):
         self.assertNotIn("token", found)
         self.assertIn("newer than the publisher's latest release", found["message"])
 
+    def test_installed_version_with_bom_blocks_downgrade(self):
+        (self.folder / "VERSION").write_bytes(b"\xef\xbb\xbf3.0.0\n")
+        found = self.check()
+        self.assertNotIn("token", found)
+        self.assertEqual(found["current"], "3.0.0")
+
+    def test_bom_in_matching_package_version_is_accepted(self):
+        self.zip = build("1.0.0", {"VERSION": b"\xef\xbb\xbf1.0.0\n"})
+        self.apply(self.check())
+        self.assertEqual(self.check()["current"], "1.0.0")
+
+    def test_invalid_version_marker_is_not_a_missing_marker(self):
+        for marker in (b"", b"nightly", b"\xff\xfe"):
+            with self.subTest(marker=marker):
+                (self.folder / "VERSION").write_bytes(marker)
+                self.refuses("version|VERSION", self.check)
+
+    def test_unversioned_payload_changed_behind_stable_wrapper(self):
+        (self.folder / "VERSION").unlink()
+        found = self.check()
+        (self.folder / "frameplayerx").write_text("newer local build")
+        self.refuses("changed", lambda: self.apply(found))
+
     def test_unknown_installed_version_says_so_and_same_files_change_nothing(self):
         (self.folder / "VERSION").unlink()
         self.assertIsNone(self.check()["current"])
@@ -372,6 +410,71 @@ class ImportedRelease(unittest.TestCase):
         self.refuses("changed", lambda: self.apply(old))
         self.download.assert_not_called()
 
+    def test_slow_check_cannot_overwrite_a_later_publisher_choice(self):
+        self.import_moon()
+        newer = "https://apps.example.org/moon/new.json"
+        checked = {}
+
+        def fetch(url, allow_local):
+            if url == OTHER:
+                checked.update(self.check(link=newer))
+            return self.fetch(url, allow_local)
+
+        self.fetched.side_effect = fetch
+        self.refuses("changed", lambda: self.check(link=OTHER))
+        self.assertEqual(self.check()["source"], newer)
+        self.apply(checked)
+
+    def test_slow_check_cannot_attach_its_link_to_a_new_reference(self):
+        self.import_moon()
+
+        def fetch(url, allow_local):
+            server.imported_action({"action": "remove", "id": self.item})
+            self.assertEqual(self.import_app("Moon"), self.item)
+            return self.fetch(url, allow_local)
+
+        self.fetched.side_effect = fetch
+        self.refuses("changed", lambda: self.check(link=OTHER))
+        self.refuses("Paste", self.check)
+
+    def test_source_changed_while_copying(self):
+        self.import_moon()
+        found = self.check(link=OTHER)
+
+        def switch(src, dest):
+            self.copy(src, dest)
+            self.check(link="https://apps.example.org/moon/new.json")
+
+        with mock.patch.object(frame_android, "_copy", side_effect=switch):
+            self.refuses("changed", lambda: self.apply(found))
+
+    def test_same_app_reimported_with_same_publisher_requires_new_consent(self):
+        self.import_moon()
+        found = self.check(link=OTHER)
+        server.imported_action({"action": "remove", "id": self.item})
+        self.assertEqual(self.import_app("Moon"), self.item)
+        self.check(link=OTHER)
+        self.refuses("changed", lambda: self.apply(found))
+        self.download.assert_not_called()
+
+    def test_reference_cannot_be_changed_during_publication(self):
+        self.import_moon()
+        found = self.check(link=OTHER)
+        remote = release._remote
+        newer = "https://apps.example.org/moon/new.json"
+
+        def publish(app, archive=None, *args, **kwargs):
+            if archive:
+                self.refuses("being updated", lambda: self.check(link=newer))
+                self.refuses("being updated", lambda: server.imported_action({"action": "remove", "id": self.item}))
+            return remote(app, archive, *args, **kwargs)
+
+        with mock.patch.object(release, "_remote", side_effect=publish):
+            self.apply(found)
+        self.check(link=newer)
+        self.assertEqual(self.check()["current"], "2.0.0")
+        self.fetched.assert_called_with(newer, False)
+
     def test_cleared_link_does_not_contact_the_saved_publisher(self):
         self.import_moon()
         self.check(link=OTHER)
@@ -396,6 +499,56 @@ class ImportedRelease(unittest.TestCase):
         self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
         self.assertIn("2.0.0", (self.folder / "bin/run.sh").read_text())
         self.assertEqual((self.folder / "lib/libavcodec.so").read_text(), "codec 2.0.0")
+
+    def test_nested_launcher_cannot_bypass_the_app_version(self):
+        self.import_moon("bin/run.sh")
+        (self.folder / "VERSION").write_text("3.0.0")
+        self.zip = build("2.0.0", {"frameplayerx": None}, top="", exe="run.sh")
+        self.manifest["file"]["exe"] = "run.sh"
+        self.refuses("folder|layout|version", lambda: self.check(link=OTHER))
+
+    def test_running_launcher_handed_off_to_another_script(self):
+        self.import_moon()
+        launcher = self.folder / "run.sh"
+        launcher.write_text('#!/bin/sh\nexec /bin/sh "$HOME/Moon/main.sh"\n')
+        (self.folder / "main.sh").write_text("echo ready\nread -r line\n")
+        self.zip = build("2.0.0", {"frameplayerx": None, "main.sh": "echo new"}, top="Moon/", exe="run.sh")
+        found = self.check(link=OTHER)
+        with subprocess.Popen(["/bin/sh", str(launcher)], cwd=self.home, env={"HOME": str(self.home)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
+            self.assertEqual(app.stdout.readline(), b"ready\n")
+            self.refuses("is running", lambda: self.apply(found))
+
+    def test_zip_without_unix_modes_preserves_executable_helper(self):
+        self.import_moon()
+        helper = self.folder / "helper"
+        helper.write_text("#!/bin/sh\necho old\n")
+        helper.chmod(0o755)
+        wrapper = '#!/bin/sh\nexec "$(dirname "$0")/helper"\n'
+        (self.folder / "run.sh").write_text(wrapper)
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("Moon/run.sh", wrapper)
+            z.writestr("Moon/VERSION", "2.0.0")
+            z.writestr("Moon/helper", "#!/bin/sh\necho new\n")
+        self.zip = out.getvalue()
+        self.apply(self.check(link=OTHER))
+        self.assertTrue(os.access(helper, os.X_OK))
+        self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"new\n")
+
+    def test_uppercase_scheme_survives_reload_and_apply(self):
+        self.import_moon()
+        found = self.check(link=OTHER.replace("https:", "HTTPS:"))
+        self.apply(found)
+        self.assertEqual(self.check()["current"], "2.0.0")
+
+    def test_import_note_does_not_promise_updates_leave_launchers_untouched(self):
+        item = next(x for x in server.imported_action({"action": "refresh"})["items"] if x["id"] == self.item)
+        self.assertTrue(item["update"])
+        self.assertNotIn("launcher and saves stay untouched", " ".join(item["notes"]))
+        item["notes"] = ["Reference only — original Steam shortcut, launcher and saves stay untouched."]
+        old = frame_existing.reconcile_items([item], frame_existing.probe_frame())[0]
+        self.assertNotIn("launcher and saves stay untouched", " ".join(old["notes"]))
 
     def test_only_native_shortcuts_in_the_home_folder_can_update(self):
         rows = [({}, True), ({"kind": "flatpak"}, False), ({"status": "stale"}, False),
@@ -453,10 +606,31 @@ class ImportedRelease(unittest.TestCase):
         self.assertFalse((self.home / "frameplayerx.frame-control-backup").exists())
 
     def test_shortcut_repointed_after_unpack(self):
+        self.assert_shortcut_change_refused(self.folder / "frameplayerx")
+
+    def test_shortcut_switched_to_android_after_unpack(self):
+        self.assert_shortcut_change_refused(self.folder / "frameplayerx.sh", "--open /home/example/Other.apk")
+        items = server.imported_action({"action": "refresh"})["items"]
+        self.assertEqual(next(x for x in items if x["id"] == self.item)["status"], "stale")
+
+    def test_live_steam_options_changed_during_copy_with_unchanged_vdf(self):
+        self.cef_shortcuts = [{"appid": 3200000301, "name": "FramePlayerX", "exe": str(self.folder / "frameplayerx.sh"),
+                               "start_dir": "", "launch_options": ""}]
+        found = self.check()
+
+        def switch(src, dest):
+            self.copy(src, dest)
+            self.cef_shortcuts[0]["launch_options"] = "--open /home/example/Other.apk"
+
+        with mock.patch.object(frame_android, "_copy", side_effect=switch):
+            self.refuses("changed", lambda: self.apply(found))
+
+    def assert_shortcut_change_refused(self, launcher, options=""):
         found = self.check()
         before = snapshot_tree(self.folder)
         replacement = build_shortcuts_vdf([{"appid": 3200000301, "name": "FramePlayerX",
-                                            "exe": f'"{self.folder / "frameplayerx"}"'}])
+                                            "exe": f'"{launcher}"', "start_dir": f'"{self.folder}"',
+                                            "launch_options": options}])
         change = f'        with open({str(self.hs["acct1_vdf"])!r}, "wb") as f: f.write({replacement!r})\n'
         script = release._REMOTE.replace("        os.sync()\n", change)
         with mock.patch.object(release, "_REMOTE", script), self.assertRaisesRegex(frame_android.FrameError, "changed"):

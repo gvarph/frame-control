@@ -55,8 +55,11 @@ are kept, which includes files you added and any the old version left behind.
 The previous version stays next to it in `<folder>.frame-control-backup`.
 The next update replaces only an unchanged backup that Frame Control recognizes.
 If a different folder already uses that name or you edited the backup, move
-it aside first. To go back, close the app, move the new folder away and rename
-the backup to the original name.
+it aside first. If the connection dropped during an update, choose **Check for
+updates** before rolling back. If it reports an interrupted backup, the hidden
+folder it names holds the previous version. The usual backup may be older.
+To go back, close the app, move the new folder away and rename the folder
+holding the previous version to the original name.
 
 This works for an app that:
 
@@ -69,15 +72,16 @@ This works for an app that:
 Frame Control reads the installed version from a `VERSION` file in the app's
 folder and never offers an older version. For a known version, the publisher
 must provide a comparable version or release tag, and the ZIP's `VERSION`
-must match the offer. Without an installed `VERSION` file it says the
+must match the offer. An unreadable version or a version found only in a
+parent folder stops the update. Without an installed `VERSION` file it says the
 installed version is unknown, and changes nothing if the download turns out to
 be the same. It follows the publisher's latest release, so FramePlayerX betas
 come from the app's own **Settings › Updates**.
 
 The update stops, and leaves the installed version in place, if the app is
 running, the download doesn't match its SHA-256, the folder holds mostly other
-files, or the app or headset changed since the check. Update titles that Frame
-Control installed itself by opening their install link again.
+files, or the app, shortcut, publisher link or headset changed since the check.
+For titles installed through Frame Control, open their install link again.
 
 ## What is discovered
 

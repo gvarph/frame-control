@@ -60,7 +60,8 @@ def manifest_url(link):
         link = ""
     if not link:
         raise FrameError("Paste the app's install link. It starts with frame-control://install?manifest= or https://")
-    return link
+    scheme, separator, rest = link.partition(":")
+    return scheme.lower() + separator + rest
 
 
 # Runs on the Frame. Paths come from the reconciled import, never from the manifest or the page.
@@ -81,6 +82,7 @@ def check_shortcut():
     active = cef.get("active_account") or (accounts[0] if len(accounts) == 1 else None)
     require(active == account and account not in errors, "Steam account changed. Check again.")
     require(appid not in cef.get("running_appids", []), "The app is running. Close it, then check again.")
+    fields = []
     for shortcuts, required in ((rows.get(account, []), True), (cef.get("shortcuts", []), False)):
         matches = [s for s in shortcuts if s.get("appid") == appid]
         if not matches and not required:
@@ -88,6 +90,8 @@ def check_shortcut():
         require(len(matches) == 1)
         target = matches[0].get("exe", "").strip().strip('"')
         require(target.startswith(("/", "~/")) and os.path.realpath(os.path.expanduser(target)) == os.path.join(ROOT, exe))
+        fields.append([matches[0].get(k) for k in ("exe", "start_dir", "launch_options", "devkit_gameid")])
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 def digest(path):
     h = hashlib.sha256()
@@ -105,7 +109,16 @@ def check_app():
     require(st.st_uid == os.getuid())
     launcher = os.path.join(ROOT, exe)
     require(os.path.isfile(launcher) and not os.path.islink(launcher))
-    return [st.st_dev, st.st_ino, installed_version(), os.lstat(launcher).st_ino, digest(launcher)]
+    version = read_version(ROOT)
+    if version is None:
+        # A short manifest path can otherwise turn Moon/bin into the app
+        # and hide Moon/VERSION from the downgrade check.
+        parent = os.path.dirname(ROOT)
+        while parent.startswith(HOME + "/"):
+            require(not os.path.lexists(os.path.join(parent, "VERSION")),
+                    "The app's version is in a different folder. Use the app's own installer.")
+            parent = os.path.dirname(parent)
+    return dict(version=version, launcher=digest(launcher), shortcut=check_shortcut(), install=identity(ROOT))
 
 def is_running():
     for pid in filter(str.isdigit, os.listdir("/proc")):
@@ -120,19 +133,28 @@ def is_running():
             with open("/proc/%s/cmdline" % pid, "rb") as f:
                 args = f.read(65536).split(b"\0")
             cwd = os.readlink("/proc/%s/cwd" % pid)
-            if any(os.path.normpath(os.path.join(cwd, os.fsdecode(arg))) == os.path.join(ROOT, exe)
-                   for arg in args[:8] if arg):
+            if any(os.path.normpath(os.path.join(cwd, os.fsdecode(arg))).startswith(ROOT + "/")
+                   for arg in args if arg):
                 return True
         except OSError:
             continue
     return False
 
-def installed_version():
+def read_version(folder):
+    path = os.path.join(folder, "VERSION")
+    message = "Can't read the app's VERSION file. Use the app's own installer."
     try:
-        with open(os.path.join(ROOT, "VERSION"), encoding="utf-8") as f:
-            return f.read(200).strip()
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(st.st_mode) and st.st_size <= 200, message)
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            version = f.read(201).strip()
     except (OSError, ValueError):
-        return ""
+        sys.exit(message)
+    require(re.fullmatch(version_pattern, version, re.ASCII), message)
+    return version
 
 def installed_files(folder_root):
     """Everything in the folder, by relative path: enough to notice a change."""
@@ -177,13 +199,15 @@ def package(z):
     require(exe in entries, layout)
     return entries, total
 
-def unpack(z, entries, dest):
+def unpack(z, entries, dest, before):
     for path, info in entries.items():
         target = os.path.join(dest, path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with z.open(info) as src, open(target, "xb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
         mode = (info.external_attr >> 16) & 0o777
+        if path in before and stat.S_ISREG(before[path][0]):
+            mode |= before[path][0] & 0o111
         os.chmod(target, (mode or 0o644) | 0o600 | (0o111 if path == exe else 0))
 
 def keep_added(entries, before, dest):
@@ -211,6 +235,8 @@ def exchange(a, b):
     rename(a, b, 2)  # RENAME_EXCHANGE
 
 BACKUP = ROOT + backup_suffix
+PARENT, NAME = os.path.split(ROOT)
+PREFIX = "." + NAME + ".frame-update-"
 MARKER = "user.frame-control.previous"
 COLLISION = "The backup folder is unrecognized or changed. Move it aside and check again."
 
@@ -232,26 +258,31 @@ def publish_backup(path, previous, replace):
         if identity(path) == replace:
             shutil.rmtree(path, ignore_errors=True)
 
-def recover(parent, prefix):
+def backup_record():
     # The marker travels with the new install at the instant of exchange.
     # Never infer ownership from a staging prefix or a backup's name.
-    current = identity(BACKUP)
     try:
         record = json.loads(os.getxattr(ROOT, MARKER))
     except OSError as e:
         if e.errno != errno.ENODATA:
             raise
-        require(current is None, COLLISION)
-        return None
+        return None, None
     except ValueError:
         sys.exit(COLLISION)
     require(isinstance(record, dict) and record.get("previous"), COLLISION)
+    name = record.get("stage")
+    require(isinstance(name, str) and name.startswith(PREFIX) and "/" not in name, COLLISION)
+    return record, os.path.join(PARENT, name)
+
+def recover():
+    record, pending = backup_record()
+    current = identity(BACKUP)
+    if not record:
+        require(current is None, COLLISION)
+        return None
     previous = record["previous"]
     if current == previous:
         return current
-    name = record.get("stage")
-    require(isinstance(name, str) and name.startswith(prefix) and "/" not in name, COLLISION)
-    pending = os.path.join(parent, name)
     if not os.path.lexists(pending) and current is None:
         return None  # the user moved the completed backup away
     require(current is None or current == record.get("replace"), COLLISION)
@@ -262,25 +293,21 @@ def check_version(staged, entries, before):
     if "VERSION" not in entries:
         require("VERSION" not in before, "The download has no VERSION file. Use the app's own installer.")
         return
-    with open(os.path.join(staged, "VERSION"), "rb") as f:
-        version = f.read(200).decode("utf-8", "replace").strip()
-    match = re.fullmatch(version_pattern, version, re.ASCII)
+    version = read_version(staged)
     if offered:
+        match = re.fullmatch(version_pattern, version, re.ASCII)
         require(match and [int(match[1]), int(match[2]), int(match[3] or 0), match[4]] == offered,
                 "The download's version doesn't match the publisher's offer. Check again.")
 
 def update():
     archive_path = os.path.join(HOME, archive)
-    parent, name = os.path.split(ROOT)
-    prefix = "." + name + ".frame-update-"
     staged, staging_inode = None, None
-    lock = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    lock = os.open(PARENT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(check_app() == stamp)
         require(not is_running(), "The app is running. Close it, then check again.")
-        check_shortcut()
-        replace = recover(parent, prefix)
+        replace = recover()
         require(digest(archive_path) == sha256, "The download was damaged on the way to the headset. Try again.")
         with zipfile.ZipFile(archive_path) as z:
             entries, size = package(z)
@@ -289,11 +316,11 @@ def update():
                     "The app's folder holds other files too. Use the app's own installer.")
             before = installed_files(ROOT)
             size += sum(s for p, (m, s, *_r) in before.items() if stat.S_ISREG(m) and p not in entries)
-            require(shutil.disk_usage(parent).free > size + size // 20 + (256 << 20),
+            require(shutil.disk_usage(PARENT).free > size + size // 20 + (256 << 20),
                     "Not enough free space on the Frame. Free some up, then check again.")
-            staged = tempfile.mkdtemp(prefix=prefix, dir=parent)
+            staged = tempfile.mkdtemp(prefix=PREFIX, dir=PARENT)
             staging_inode = os.lstat(staged).st_ino
-            unpack(z, entries, staged)
+            unpack(z, entries, staged, before)
         check_version(staged, entries, before)
         if all(p in before and stat.S_ISREG(before[p][0])
                and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries):
@@ -305,8 +332,7 @@ def update():
         os.setxattr(staged, MARKER, json.dumps(record).encode())
         os.sync()
         require(identity(BACKUP) == replace, COLLISION)
-        check_shortcut()
-        require(check_app() == stamp and installed_files(ROOT) == before)
+        require(check_app() == stamp)
         require(not is_running(), "The app is running. Close it, then check again.")
         exchange(staged, ROOT)
         # The new version is in place. Trouble with the backup mustn't look like a failed update.
@@ -325,7 +351,9 @@ try:
         print(json.dumps({"result": update()}))
     else:
         checked = check_app()
-        print(json.dumps({"stamp": checked, "version": checked[2]}))
+        record, pending = backup_record()
+        previous = record["stage"] if record and identity(pending) == record["previous"] else None
+        print(json.dumps({"stamp": checked, "version": checked["version"], "pending": previous}))
 except BlockingIOError:
     sys.exit("This app is already being updated.")
 except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
@@ -412,24 +440,27 @@ def check(item_id, headset_id, link=None, device_id=None):
         raise FrameError("The publisher didn't give a comparable version. Use the app's own installer.")
     if new:
         app["offered"] = [*new[:3], VERSION.fullmatch(available.strip())[4]]
-    if given:
-        existing.save_update_link(item_id, given, headset, device_id)
+    revision = existing.save_update_link(item, given, headset, device_id) if given else item.get("update_revision")
+    notice = ""
+    if found["pending"]:
+        path = posixpath.join("~", posixpath.dirname(app["root"]), found["pending"])
+        notice = f". The backup was interrupted. The previous version is in the hidden folder {path}"
     shown = {"name": item["name"], "current": found["version"][:64] if current else None,
              "available": available[:64] if new else None}
     if new and current and new <= current:
         same = "is up to date" if new == current else f"is newer than the publisher's latest release, {shown['available']}"
-        return {**shown, "message": f"{item['name']} {shown['current']} {same}"}
+        return {**shown, "message": f"{item['name']} {shown['current']} {same}{notice}"}
     token = secrets.token_urlsafe(18)
     with _lock:
         while len(_plans) >= MAX_PLANS:
             _plans.pop(next(iter(_plans)))
         _plans[token] = {"created": time.monotonic(), "id": item_id, "device_id": device_id, "app": app,
                          "stamp": found["stamp"], "release": release, "target": item["launcher"]["target"],
-                         "available": shown["available"]}
+                         "available": shown["available"], "revision": revision}
     return {**shown, "token": token, "folder": "~/" + app["root"], "backup": "~/" + app["root"] + BACKUP_SUFFIX,
             "host": release["host"], "size": release["size"], "source": source, "file": release["file"],
             "publisher_name": release["name"],
-            "message": f"{item['name']} {shown['available'] or 'update'} is available"}
+            "message": f"{item['name']} {shown['available'] or 'update'} is available{notice}"}
 
 
 def take(token, item_id, headset_id):
@@ -449,7 +480,7 @@ def apply(plan, device_id=None, report=lambda stage, percent=None: None):
     def live():
         item, _ = _live(plan["id"], device_id, app["headset"])
         if (device_id != plan["device_id"] or item["launcher"]["target"] != plan["target"]
-                or item["update"]["link"] != release["source"]):
+                or item["update"]["link"] != release["source"] or item.get("update_revision") != plan["revision"]):
             raise ConflictError(CHANGED)
         if item.get("running"):
             raise ConflictError("The app is running. Close it, then check again.")
@@ -470,7 +501,8 @@ def apply(plan, device_id=None, report=lambda stage, percent=None: None):
         try:
             frame_android._copy(path, archive)
             report("Installing")
-            result = _remote(app, archive, release["sha256"], plan["stamp"], timeout=1800)["result"]
+            with existing.publishing_update(plan["id"], plan["revision"], app["headset"], device_id):
+                result = _remote(app, archive, release["sha256"], plan["stamp"], timeout=1800)["result"]
         finally:
             try:
                 frame_android.ssh("rm -f ~/" + shlex.quote(archive), timeout=30)

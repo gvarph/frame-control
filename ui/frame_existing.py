@@ -30,6 +30,7 @@ import shlex
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import frame_android
@@ -64,6 +65,9 @@ IMPORT_ID_RE = re.compile(r"^imp_[0-9a-f]{16}$")
 SAFE_DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 _store_lock = threading.RLock()
+_publishing = set()
+_SHORTCUT_NOTE = "Importing this reference leaves the Steam shortcut, launcher and saves untouched."
+_OLD_SHORTCUT_NOTE = "Reference only — original Steam shortcut, launcher and saves stay untouched."
 _scans_lock = threading.Lock()
 _scans = {}
 
@@ -303,8 +307,10 @@ def _normalize_saved_item(raw):
         if isinstance(n, str) and n.strip() and not _has_control_chars(n)
     ][:6]
     link = raw.get("update_link")
+    revision = raw.get("update_revision")
     return {
         **({"update_link": link} if isinstance(link, str) and link.startswith("http") and len(link) <= 2048 else {}),
+        **({"update_revision": revision} if isinstance(revision, str) and re.fullmatch("[0-9a-f]{32}", revision) else {}),
         "id": item_id,
         "kind": kind,
         "category": category,
@@ -2256,7 +2262,7 @@ def analyze_probe(probe, saved_items=(), device_id=None):
             "location": check.get("display_resolved") or "",
             "recommended": True,
             "already_visible_in": None,
-            "notes": ["Reference only — original Steam shortcut, launcher and saves stay untouched."],
+            "notes": [_SHORTCUT_NOTE],
             "status": "importable",
         })
 
@@ -3133,15 +3139,48 @@ def _update_source(item):
     return {"link": builtin or item.get("update_link") or "", "builtin": bool(builtin)}
 
 
-def save_update_link(item_id, link, headset_id, device_id=None):
-    """Remember where an imported app's updates come from."""
+def _require_idle(key, item_id):
+    if (key, item_id) in _publishing:
+        raise ConflictError("This app is already being updated. Wait for it to finish.")
+
+
+def _checked_reference(store, key, item_id, revision):
+    bucket = store["targets"].get(key)
+    item = bucket and next((x for x in bucket["items"] if x["id"] == item_id), None)
+    if not item or item.get("update_revision") != revision:
+        raise ConflictError("The imported app or publisher changed. Refresh status and check again.")
+    return item
+
+
+def save_update_link(checked, link, headset_id, device_id=None):
+    """Only remember a link if this is still the reference that started the check."""
+    key = target_key_for(headset_id=headset_id, device_id=device_id)
     with _store_lock:
         store = _load_store()
-        bucket = store["targets"].get(target_key_for(headset_id=headset_id, device_id=device_id)) or {"items": []}
-        item = next((x for x in bucket["items"] if x["id"] == item_id), None)
-        if item and item.get("update_link") != link:
+        item = _checked_reference(store, key, checked["id"], checked.get("update_revision"))
+        if item.get("update_link") != checked.get("update_link"):
+            raise ConflictError("The publisher changed. Check again.")
+        if item.get("update_link") != link:
+            _require_idle(key, item["id"])
             item["update_link"] = link
+            item["update_revision"] = secrets.token_hex(16)
             _save_store(store)
+        return item.get("update_revision")
+
+
+@contextmanager
+def publishing_update(item_id, revision, headset_id, device_id=None):
+    """Check again after transfer and reserve just this reference during the remote swap."""
+    key = target_key_for(headset_id=headset_id, device_id=device_id)
+    with _store_lock:
+        _checked_reference(_load_store(), key, item_id, revision)
+        _require_idle(key, item_id)
+        _publishing.add((key, item_id))
+    try:
+        yield
+    finally:
+        with _store_lock:
+            _publishing.remove((key, item_id))
 
 
 def reconcile_items(saved_items, probe):
@@ -3222,6 +3261,8 @@ def reconcile_items(saved_items, probe):
     reconciled = []
     for raw in saved_items:
         item = dict(raw)
+        if _OLD_SHORTCUT_NOTE in item.get("notes", []):
+            item["notes"] = [_SHORTCUT_NOTE if n == _OLD_SHORTCUT_NOTE else n for n in item["notes"]]
         launcher = item.get("launcher") or {"method": "none"}
         method = launcher.get("method", "none")
         running = False
@@ -3606,6 +3647,9 @@ def import_selected(scan_token, ids, device_id=None):
             if not record or (live_method != "none" and record["launcher"].get("method") == "none"):
                 skipped.append({"id": item_id, "name": live_cand.get("name"), "reason": "Unsupported entry."})
                 continue
+            if record["kind"] == "shortcut":
+                # The same account and appid can be reimported within the same second.
+                record["update_revision"] = secrets.token_hex(16)
             bucket["items"].append(record)
             existing_ids.add(item_id)
             imported.append(record)
@@ -3640,6 +3684,7 @@ def remove_reference(item_id, device_id=None):
     resolved_key = target_key_for(headset_id=probe.get("headset_id"), device_id=device_id)
 
     with _store_lock:
+        _require_idle(resolved_key, item_id)
         store = _load_store()
         bucket = store["targets"].get(resolved_key)
         if not bucket:
