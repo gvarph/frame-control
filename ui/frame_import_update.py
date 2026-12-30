@@ -60,39 +60,52 @@ def literal_path(path):
             return HOME + path[len(prefix):]
     return path
 
+def shortcut_arguments(field):
+    words = shlex.shlex(field, posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    words.commenters = ""
+    for word in words:
+        # Check attached option values as well as positional arguments.
+        value = re.sub(r"^[\w-]+=", "", word)
+        if value != word and "/" not in word:
+            yield word  # '=' is also legal in a filename
+        if value and not re.match(r"^[A-Za-z][\w+.-]*://", value):
+            yield value
+
 def check_shortcut_paths(sc, files):
-    # Only the headset can resolve directory links, which can change without
-    # changing shortcuts.vdf. Inspect literal arguments, never run the command.
-    for field in (sc["exe"], sc["launch_options"]):
-        if "launch.sh" not in field and "app.apk" not in field:
-            continue
-        try:
-            words = shlex.shlex(field, posix=True, punctuation_chars=True)
-            words.whitespace_split = True
-            words.commenters = ""
-            for word in words:
-                arg = re.sub(r"^[\w-]+=", "", word)
-                if os.path.basename(arg) not in ("launch.sh", "app.apk"):
-                    # A path embedded in a shell expression is not a verified
-                    # unrelated file. Do not interpret the expression to find out.
-                    if re.search(r"""(?:^|[/\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
-                        raise ValueError
-                    continue
+    # A link can change names or targets without a VDF change. Resolve every
+    # literal file on the headset, including bare names relative to StartDir.
+    start = literal_path(sc["start_dir"].strip().strip("\"'"))
+    # The verifier has changed directory into the package. Never resolve
+    # another account's arguments against that working directory.
+    base = os.path.join(HOME, start)
+    try:
+        for field in (sc["exe"], sc["launch_options"]):
+            for arg in shortcut_arguments(field):
                 path = literal_path(arg)
                 if not os.path.isabs(path):
-                    start = literal_path(sc["start_dir"].strip().strip("\"'"))
-                    if not os.path.isabs(start):
+                    if not os.path.isabs(start) and ("/" in path or path in files):
                         raise ValueError
-                    path = os.path.join(start, path)
-                # Let the filesystem traverse symlinks and '..' in order.
-                st = os.stat(path)
+                    path = os.path.join(base, path)
+                if "/" not in arg and arg not in files:
+                    # Ordinary flags and values have no directory entry. A
+                    # dangling symlink does, so its failed stat must block.
+                    try:
+                        os.lstat(path)
+                    except FileNotFoundError:
+                        if re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
+                            raise ValueError  # ambiguous embedded command
+                        continue
+                st = os.stat(path)  # traverse links and '..' in filesystem order
+                if stat.S_ISDIR(st.st_mode) and not os.path.samefile(path, folder):
+                    continue
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError
                 for name in ("launch.sh", "app.apk"):
                     if files[name] and [st.st_dev, st.st_ino] == files[name][:2]:
                         sys.exit("This folder also belongs to another Steam account. Use its original installer.")
-        except (OSError, ValueError):
-            sys.exit("Can't verify another Steam account's launcher. Use the app's original installer.")
+    except (OSError, ValueError):
+        sys.exit("Can't verify another Steam account's launcher. Use the app's original installer.")
 
 def verify():
     before = state()
@@ -183,9 +196,8 @@ def _uses_folder(sc, folder, probe):
     if existing._shortcut_in_dir(sc, check, folder, home=home, home_aliases=aliases):
         return True
 
-    # Interpreters can name the app in arguments instead of Exe. Treat a
-    # shared working directory or literal target as shared ownership. Never
-    # evaluate shell expressions, including those inside a quoted command.
+    # Reject direct references here. Only the headset can verify the file
+    # identities of arbitrary argument paths, including symlinks.
     def normalize(path):
         path = path.replace('${HOME}/', '~/').replace('$HOME/', '~/')
         return existing._normalize_probe_path(path, home=home, home_aliases=aliases)
@@ -194,18 +206,7 @@ def _uses_folder(sc, folder, probe):
     if start == folder or start.startswith(folder + '/'):
         return True
     command = sc['exe'] + ' ' + sc['launch_options']
-    if f"/Applications/Android/{posixpath.basename(folder)}/" in command:
-        return True
-    for word in re.split(r"""[\s"'=;|&()<>]+""", command):
-        if posixpath.basename(word) in ('launch.sh', 'app.apk'):
-            path = normalize(word)
-            if not path.startswith('/'):
-                if not start or '$' in path:
-                    return True
-                path = posixpath.normpath(posixpath.join(start, path))
-            if path.startswith(folder + '/'):
-                return True
-    return False
+    return f"/Applications/Android/{posixpath.basename(folder)}/" in command
 
 
 def _live(item_id, headset, device):

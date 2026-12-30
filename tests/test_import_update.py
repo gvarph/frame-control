@@ -301,6 +301,79 @@ class ImportedUpdate(unittest.TestCase):
         self.index.assert_not_called()
         self.assertFalse((self.home / 'should-not-run').exists())
 
+    def inactive_argument(self, name, target, options, *, lepton=False):
+        games = self.home / 'Games'
+        games.mkdir(exist_ok=True)
+        link = games / name
+        link.symlink_to(target)
+        exe = '/bin/bash'
+        if lepton:
+            exe = games / 'lepton'
+            exe.write_text('#!/bin/sh\ntouch "$HOME/should-not-run"')
+            exe.chmod(0o755)
+        other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(build_shortcuts_vdf([dict(appid=3200000119, name='Game', exe=f'"{exe}"',
+                                                    start_dir=f'"{games}"', launch_options=options.format(link=link))]))
+        return link
+
+    def test_renamed_file_links_block_linked_and_unlinked_before_lookup(self):
+        for linked in (True, False):
+            if not linked:
+                self.hs['acct1_vdf'].unlink()
+                self.import_unlinked()
+            for name, target, options in (
+                    ('Play.sh', 'launch.sh', '"{link}"'),
+                    ('Reader.apk', 'app.apk', 'waitforexitandrun -- "{link}"'),
+                    ('Open Me', 'launch.sh', '"Open Me"'),
+                    ('game.payload', 'app.apk', '--input="./game.payload"'),
+                    ('reader', 'app.apk', 'waitforexitandrun -- reader')):
+                link = self.inactive_argument(name, self.folder / target, options, lepton=target == 'app.apk')
+                self.assertTrue(link.samefile(self.folder / target))
+                before = snapshot_tree(self.home)
+                with self.subTest(linked=linked, name=name), self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                    self.check()
+                self.assertEqual(snapshot_tree(self.home), before)
+                link.unlink()
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_renamed_link_retargeted_at_publish(self):
+        unrelated = self.home / 'unrelated'
+        unrelated.write_bytes(b'other')
+        for name, target, options in (('Play.sh', 'launch.sh', '"{link}"'),
+                                      ('Reader.apk', 'app.apk', 'waitforexitandrun -- "{link}"'),
+                                      ('Open', 'launch.sh', 'Open')):
+            link = self.inactive_argument(name, unrelated, options, lepton=target == 'app.apk')
+            plan = self.check()
+
+            def retarget(stream):
+                link.unlink()
+                link.symlink_to(self.folder / target)
+
+            self.before_publish = retarget
+            with self.subTest(name=name), self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                self.apply(plan)
+            self.assertTrue(link.samefile(self.folder / target))
+            self.assertEqual(self.apk.read_bytes(), self.old)
+            self.assertFalse(list(self.folder.glob('*.bak')))
+            self.assertFalse(list(self.folder.glob('.update-*')))
+
+    def test_dangling_bare_link_is_uncertain_but_unrelated_options_are_allowed(self):
+        unrelated = self.home / 'other file'
+        link = self.inactive_argument('Other', unrelated,
+                                      '--quiet --mode=flat --width 1280 --url=https://example.invalid/a '
+                                      '--directory="$HOME/Games" waitforexitandrun -- Other', lepton=True)
+        with self.assertRaisesRegex(server.Failure, "Can't verify"):
+            self.check()
+        self.index.assert_not_called()
+        unrelated.write_bytes(b'other')
+        self.apply(self.check())
+        self.assertTrue(link.samefile(unrelated))
+        self.assertEqual(unrelated.read_bytes(), b'other')
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertFalse((self.home / 'should-not-run').exists())
+
     def test_disable_while_hashing_blocks_index(self):
         remote = frame_import_update._remote
 
