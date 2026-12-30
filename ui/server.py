@@ -963,12 +963,12 @@ def _clips_frame(args, timeout):
     return steam_frame(*args, timeout=timeout, script="frame_clips.py")
 
 
-def list_clips():
+def list_clips(*, clips_only=False):
     _clips_here()
     try:
         device = agent_target()["id"]
         with working(device):
-            return frame_clips.list_clips(_clips_frame, device_id=device)
+            return frame_clips.list_clips(_clips_frame, device_id=device, clips_only=clips_only)
     except frame_clips.ClipError as e:
         raise Failure(str(e), e.status)
 
@@ -1018,7 +1018,8 @@ def _sync_list(listing):
 
 
 _stop_sync = threading.Event()
-autosync = frame_autosync.AutoSync(_sync_list(list_shots), _sync_shots, _sync_list(list_clips), _sync_clip,
+autosync = frame_autosync.AutoSync(_sync_list(list_shots), _sync_shots,
+                                   _sync_list(lambda: list_clips(clips_only=True)), _sync_clip,
                                    _sync_device, lambda: _work[0] > 0, offline=lambda e: unreachable(str(e)),
                                    shots_folder=SHOTS_DIR, clips_folder=frame_clips.VIDEOS_DIR)
 
