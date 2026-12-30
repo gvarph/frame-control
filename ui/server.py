@@ -83,6 +83,7 @@ import frame_existing  # noqa: E402
 import frame_touch  # noqa: E402
 import frame_voice  # noqa: E402
 import frame_webinstall  # noqa: E402
+import frame_import_release  # noqa: E402
 import frame_wireless  # noqa: E402
 import frame_vr  # noqa: E402
 import frame_utilities  # noqa: E402
@@ -1496,10 +1497,10 @@ def imported_list(query=""):
 
 
 def imported_action(body):
-    """Discover, reference-import, refresh, safely open, or forget externally sideloaded apps."""
+    """Discover, reference-import, refresh, safely open, update, or forget externally sideloaded apps."""
     action = body.get("action")
-    if action not in ("scan", "import", "refresh", "launch", "remove"):
-        raise Failure("action must be scan, import, refresh, launch or remove", 400)
+    if action not in ("scan", "import", "refresh", "launch", "remove", "check-release", "apply-release"):
+        raise Failure("action must be scan, import, refresh, launch, remove, check-release or apply-release", 400)
     if action == "import":
         scan_token = body.get("scan_token")
         ids = body.get("ids")
@@ -1509,14 +1510,22 @@ def imported_action(body):
             raise Failure("Select at least one app to import.", 400)
         if len(ids) > 200 or not all(isinstance(i, str) and frame_existing.IMPORT_ID_RE.fullmatch(i) for i in ids):
             raise Failure("Invalid imported app selection.", 400)
-    elif action in ("launch", "remove"):
+    elif action != "scan" and action != "refresh":
         item_id = body.get("id")
         if not isinstance(item_id, str) or not frame_existing.IMPORT_ID_RE.fullmatch(item_id):
             raise Failure("Invalid imported app ID.", 400)
+        if LOCAL and action in ("check-release", "apply-release"):
+            raise Failure("Update imported apps from Frame Control on your computer.", 400)
 
     ensure_master()
     dev_id = _active_device_id()
     try:
+        if action == "check-release":
+            return frame_import_release.check(body["id"], body.get("link"), device_id=dev_id)
+        if action == "apply-release":
+            plan = frame_import_release.take(body.get("token"), body["id"])
+            return start_job("Update imported app", lambda report: frame_import_release.apply(
+                plan, device_id=_active_device_id(), report=report), progress=True)
         if action == "scan":
             return frame_existing.scan(device_id=dev_id)
         if action == "import":
@@ -2358,6 +2367,7 @@ def _tmp_places():
     """Where each kind of staging folder goes, and its name before the server's PID."""
     tmp = Path(tempfile.gettempdir())
     return [(tmp, WEB_TMP_PREFIX), (tmp, ANDROID_BACKUP_TMP), (tmp, frame_titles.TMP_PREFIX), (tmp, frame_android.TMP_PREFIX),
+            (tmp, frame_import_release.TMP_PREFIX),
             (tmp, frame_agent.TMP_PREFIX), (tmp, frame_link.SSH_TMP_PREFIX),
             (frame_host.cache_dir("apk-sources"), apk_fdroid.TMP_PREFIX),
             (frame_host.cache_dir(), server_ssh.LOCAL_BIN_PREFIX)]

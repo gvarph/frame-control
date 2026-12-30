@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Imported apps without a Flatpak** can now be updated from **Details**.
+  **Check for updates** works for FramePlayerX straight away. For another app
+  that comes as a ZIP, paste its publisher's **Install with Frame Control**
+  link once. The update keeps the Steam shortcut and any files you added to the
+  app's folder, and leaves the previous version next to it as a backup. Close
+  the app first. Tested with a simulated headset.
+
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
   saved headset, the app checks the SSH key before sending the file and

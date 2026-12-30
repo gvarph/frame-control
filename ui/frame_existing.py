@@ -47,6 +47,10 @@ class ConflictError(FrameError):
 class NotFoundError(FrameError):
     """Referenced import does not exist for this target (HTTP 404)."""
 STORE_FILE = "imported-apps.json"
+# Install manifests (docs/web-install.md) of apps whose launcher has a name of its own.
+UPDATE_LINKS = {
+    "frameplayerx.sh": "https://github.com/remotesojourner/frameplayerx/releases/latest/download/frameplayerx.json",
+}
 MAX_TARGET_LEN = 4096
 SCAN_TTL = 600
 MAX_SCANS = 16
@@ -298,7 +302,9 @@ def _normalize_saved_item(raw):
         for n in (raw.get("notes") if isinstance(raw.get("notes"), list) else [])
         if isinstance(n, str) and n.strip() and not _has_control_chars(n)
     ][:6]
+    link = raw.get("update_link")
     return {
+        **({"update_link": link} if isinstance(link, str) and link.startswith("http") and len(link) <= 2048 else {}),
         "id": item_id,
         "kind": kind,
         "category": category,
@@ -3114,6 +3120,27 @@ def _revalidate_steam_shortcut_identity(
     return None
 
 
+def _update_source(item):
+    """{"link", "builtin"} for a native app that frame_import_release can update, else None."""
+    target = item["launcher"].get("target") or ""
+    if (item["kind"] != "shortcut" or item["launcher"]["method"] != "steam_shortcut"
+            or item["status"] != "ready" or not target.startswith("~/")):
+        return None
+    builtin = UPDATE_LINKS.get(posixpath.basename(target))
+    return {"link": builtin or item.get("update_link") or "", "builtin": bool(builtin)}
+
+
+def save_update_link(item_id, link, headset_id, device_id=None):
+    """Remember where an imported app's updates come from."""
+    with _store_lock:
+        store = _load_store()
+        bucket = store["targets"].get(target_key_for(headset_id=headset_id, device_id=device_id)) or {"items": []}
+        item = next((x for x in bucket["items"] if x["id"] == item_id), None)
+        if item and item.get("update_link") != link:
+            item["update_link"] = link
+            _save_store(store)
+
+
 def reconcile_items(saved_items, probe):
     """Attach live status and safe-open eligibility to persisted reference imports."""
     active_account, account_state, steam_accounts, steam_running = _determine_steam_account(probe)
@@ -3421,6 +3448,7 @@ def reconcile_items(saved_items, probe):
             launch_supported=launch_supported,
             steam_running=steam_running,
         )
+        item["update"] = _update_source(item)
         reconciled.append(item)
 
     reconciled.sort(key=lambda x: (x["name"].lower(), x.get("status") != "ready", x.get("steam_account") or "", x["id"]))

@@ -1095,6 +1095,7 @@
     let latestTitleIds = new Set();
     const androidPending = new Set();
     const importedPending = new Set();
+    const importedLinks = new Map();  // typed update links, kept when the details are drawn again
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1194,18 +1195,33 @@
       if (item.location) facts.push(["Location on Frame", item.location]);
       const notes = [item.status_detail, ...(item.notes || [])].filter(Boolean);
       if ($("installedDetailBody")) {
-        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference · original files unchanged</span><h2 id="installedTitle">${esc(name)}</h2>
+        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference</span><h2 id="installedTitle">${esc(name)}</h2>
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
             ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
+          ${item.update ? `<h3>Updates</h3>
+          ${item.update.builtin ? "" : `<label>Publisher's install link <input type="text" id="importedUpdateLink" value="${esc(importedLinks.get(id) ?? item.update.link)}" placeholder="frame-control://install?manifest=…" autocomplete="off" spellcheck="false"></label>`}
+          <p class="hint">${item.update.builtin ? "Checks the publisher's latest release." : "Copy the address of the publisher's Install with Frame Control button."} Nothing is downloaded until you confirm.</p>
+          <div class="detail-actions"><button type="button" data-imp="update" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Check for updates"}</button></div>` : ""}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
+    }
+
+    async function updateImportedApp(id, name, generation) {
+      const field = importedApps.find(x => x.id === id)?.update?.builtin ? null : $("importedUpdateLink");
+      const link = field?.value.trim() || "";
+      if (field) importedLinks.set(id, link);
+      const found = await act(`Check ${name} for updates`, () => api("/api/imported", { action: "check-release", id, link }));
+      if (!found?.token || generation !== shared.devGen) return;
+      const size = found.size ? ` (${Math.max(1, Math.round(found.size / 1e6))} MB)` : "";
+      if (!confirmFn(`Update ${name}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nDownload from: ${found.host}${size}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files you added to the folder are kept. The previous version is kept in ${found.backup}, replacing any older backup there.`)) return;
+      await runJob(`Update ${name}`, `import-update:${id}`, () => api("/api/imported", { action: "apply-release", id, token: found.token }));
     }
 
     function renderImportedShortcuts(titles) {
@@ -1708,7 +1724,7 @@
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
       androidLoaded = false; latestTitleIds.clear(); libraryView = null;
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
-      androidPending.clear(); importedPending.clear();
+      androidPending.clear(); importedPending.clear(); importedLinks.clear();
       installedPackage = null; installedImportedId = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
@@ -2021,6 +2037,8 @@
                   renderHome();
                   renderFirstDay();
                 }
+              } else if (action === "update") {
+                await updateImportedApp(id, name, actionGeneration);
               } else if (action === "launch") {
                 await act(`Open ${name}`, () => api("/api/imported", { action: "launch", id }), null);
                 if (actionGeneration === shared.devGen) {

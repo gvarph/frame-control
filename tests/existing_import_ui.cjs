@@ -424,3 +424,61 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_1111111111111111'), false);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_2222222222222222'), true);
 });
+
+test('imported native app: checks on request, updates only what was confirmed, and keeps a typed link', async () => {
+  const base = { id: 'imp_dddddddddddddddd', kind: 'shortcut', category: 'shortcut', name: 'FramePlayerX', status: 'ready',
+    launcher: { method: 'steam_shortcut', appid: 3200000301, target: '~/frameplayerx/frameplayerx.sh' }, launch_supported: true };
+  const calls = [], prompts = [];
+  let accept = false;
+  const found = { token: 'plan', current: '1.0.0', available: 'v1.1.0', folder: '~/frameplayerx', host: 'github.com',
+    size: 81209110, backup: '~/frameplayerx.frame-control-backup', message: 'FramePlayerX v1.1.0 is available' };
+  let check = async () => found;
+  const { f, storeUI } = setup(async (path, body) => {
+    calls.push(body);
+    return body.action === 'check-release' ? check() : { message: 'Updated' };
+  }, message => { prompts.push(message); return accept; });
+  const body = () => f.el('installedDetailBody').innerHTML;
+  const click = () => f.listeners['body-click']({ target: {
+    dataset: { imp: 'update', impId: base.id, name: base.name },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  } });
+
+  storeUI.importedApps = [{ ...base, update: null }];
+  storeUI.openInstalledImported(base.id);
+  assert.doesNotMatch(body(), /data-imp="update"/);
+
+  storeUI.importedApps = [{ ...base, update: { link: 'https://example.org/fpx.json', builtin: true } }];
+  storeUI.openInstalledImported(base.id);
+  assert.match(body(), /Check for updates/);
+  assert.doesNotMatch(body(), /importedUpdateLink/);
+  assert.equal(calls.length, 0);
+  await click();
+  assert.deepEqual(calls.map(b => b.action), ['check-release']);
+  for (const part of [/1\.0\.0/, /v1\.1\.0/, /github\.com \(81 MB\)/, /~\/frameplayerx\n/, /frame-control-backup/]) assert.match(prompts[0], part);
+  accept = true;
+  await click();
+  assert.deepEqual(calls.at(-1), { action: 'apply-release', id: base.id, token: 'plan' });
+
+  check = async () => ({ message: 'FramePlayerX 1.1.0 is up to date' });
+  await click();
+  assert.equal(prompts.length, 2);
+
+  // A link typed for another app survives the details being drawn again.
+  storeUI.importedApps = [{ ...base, update: { link: '', builtin: false } }];
+  storeUI.openInstalledImported(base.id);
+  assert.match(body(), /importedUpdateLink/);
+  f.el('importedUpdateLink').value = ' https://example.org/"moon".json ';
+  await click();
+  assert.equal(calls.at(-1).link, 'https://example.org/"moon".json');
+  assert.match(body(), /value="https:\/\/example\.org\/&quot;moon&quot;\.json"/);
+
+  // The headset was switched while the check ran: nothing to confirm.
+  const pending = deferred();
+  check = () => pending.promise;
+  const waiting = click();
+  f.shared.devGen++;
+  pending.resolve(found);
+  await waiting;
+  assert.equal(prompts.length, 2);
+  assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
+});
