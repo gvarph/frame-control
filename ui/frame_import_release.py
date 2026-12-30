@@ -111,6 +111,9 @@ def check_app():
     require(os.path.isfile(launcher) and not os.path.islink(launcher))
     version = read_version(ROOT)
     if version is None:
+        # A path like moon/run.sh may include a ZIP wrapper. Without a
+        # marker or a confirmed wrapper we can't safely choose its parent.
+        require(wrapper or "/" not in exe, "Can't identify the app's folder. Use the app's own installer.")
         # A short manifest path can otherwise turn Moon/bin into the app
         # and hide Moon/VERSION from the downgrade check.
         parent = os.path.dirname(ROOT)
@@ -133,7 +136,7 @@ def is_running():
             with open("/proc/%s/cmdline" % pid, "rb") as f:
                 args = f.read(65536).split(b"\0")
             cwd = os.readlink("/proc/%s/cwd" % pid)
-            if any(os.path.normpath(os.path.join(cwd, os.fsdecode(arg))).startswith(ROOT + "/")
+            if any(os.path.realpath(os.path.join(cwd, os.fsdecode(arg))).startswith(ROOT + "/")
                    for arg in args if arg):
                 return True
         except OSError:
@@ -141,6 +144,13 @@ def is_running():
     return False
 
 def read_version(folder):
+    # A marker below the proposed root means we'd be replacing a container
+    # of apps. Check both the live and the unpacked launcher path.
+    inner = os.path.dirname(exe)
+    while inner:
+        require(not os.path.lexists(os.path.join(folder, inner, "VERSION")),
+                "The app's version is in a different folder. Use the app's own installer.")
+        inner = os.path.dirname(inner)
     path = os.path.join(folder, "VERSION")
     message = "Can't read the app's VERSION file. Use the app's own installer."
     try:
@@ -205,9 +215,16 @@ def unpack(z, entries, dest, before):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with z.open(info) as src, open(target, "xb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
-        mode = (info.external_attr >> 16) & 0o777
+        unix_mode = info.external_attr >> 16
+        mode = unix_mode & 0o777
         if path in before and stat.S_ISREG(before[path][0]):
             mode |= before[path][0] & 0o111
+        elif path not in before and path != exe and unix_mode in (0, 0o600):
+            # ZIP writers without Unix permissions often store just 0600.
+            # Give only the owner execute access to recognizable new programs.
+            with open(target, "rb") as f:
+                if f.read(4).startswith((b"#!", b"\x7fELF")):
+                    mode |= stat.S_IXUSR
         os.chmod(target, (mode or 0o644) | 0o600 | (0o111 if path == exe else 0))
 
 def keep_added(entries, before, dest):
@@ -224,6 +241,13 @@ def keep_added(entries, before, dest):
         elif stat.S_ISLNK(mode) or stat.S_ISREG(mode):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copy2(source, target, follow_symlinks=False)
+        else:
+            sys.exit("The app folder contains a special file that can't be copied. Use the app's own installer.")
+    # os.walk inventories parents first. Finish copying before restoring
+    # restrictive directory modes, from the deepest directories up.
+    for path, (mode, *_rest) in reversed(before.items()):
+        if stat.S_ISDIR(mode):
+            os.chmod(os.path.join(dest, path), stat.S_IMODE(mode))
 
 def rename(a, b, flags):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -289,11 +313,11 @@ def recover():
     publish_backup(pending, previous, current)
     return previous
 
-def check_version(staged, entries, before):
-    if "VERSION" not in entries:
+def check_version(staged, before):
+    version = read_version(staged)
+    if version is None:
         require("VERSION" not in before, "The download has no VERSION file. Use the app's own installer.")
         return
-    version = read_version(staged)
     if offered:
         match = re.fullmatch(version_pattern, version, re.ASCII)
         require(match and [int(match[1]), int(match[2]), int(match[3] or 0), match[4]] == offered,
@@ -321,7 +345,7 @@ def update():
             staged = tempfile.mkdtemp(prefix=PREFIX, dir=PARENT)
             staging_inode = os.lstat(staged).st_ino
             unpack(z, entries, staged, before)
-        check_version(staged, entries, before)
+        check_version(staged, before)
         if all(p in before and stat.S_ISREG(before[p][0])
                and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries):
             return "same"
@@ -418,9 +442,13 @@ def _app(item, headset, release):
             "appid": item["launcher"]["appid"]}
 
 
-def check(item_id, headset_id, link=None, device_id=None):
+def check(item_id, headset_id, update_revision, link=None, device_id=None):
     """Compare the installed app with the publisher's latest release. Changes nothing on the Frame."""
     item, headset = _live(item_id, device_id, headset_id)
+    # A second window can save a link or reimport this ID during the probe.
+    # Legacy imports have no revision until the first publisher change.
+    if item.get("update_revision") != update_revision:
+        raise ConflictError("The imported app or publisher changed. Refresh status and check again.")
     given = manifest_url(link) if link is not None else None
     source = given or item["update"]["link"]
     if not source:
@@ -445,7 +473,7 @@ def check(item_id, headset_id, link=None, device_id=None):
     if found["pending"]:
         path = posixpath.join("~", posixpath.dirname(app["root"]), found["pending"])
         notice = f". The backup was interrupted. The previous version is in the hidden folder {path}"
-    shown = {"name": item["name"], "current": found["version"][:64] if current else None,
+    shown = {"name": item["name"], "update_revision": revision, "current": found["version"][:64] if current else None,
              "available": available[:64] if new else None}
     if new and current and new <= current:
         same = "is up to date" if new == current else f"is newer than the publisher's latest release, {shown['available']}"

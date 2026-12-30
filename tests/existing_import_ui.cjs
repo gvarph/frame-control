@@ -489,12 +489,18 @@ test('imported native app: checks on request, updates only what was confirmed, a
 
 async function moonDetails(check, { mobile = false } = {}) {
   const headset = '1234567890abcdef';
-  const item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
+  let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
+    update_revision: '1'.repeat(32),
     launcher: { method: 'steam_shortcut', appid: 3200000302, target: '~/Moon/run.sh' }, launch_supported: true,
     update: { builtin: false, link: 'https://apps.example.org/moon.json' } };
+  const replaceSaved = (revision, link) => {
+    item = { ...item, update_revision: revision, update: { builtin: false, link } };
+  };
   const calls = [], prompts = [];
   const { f, storeUI } = setup(async (_path, body) => {
-    if (!body || body.action === 'refresh') return { items: [item], target: { headset_id: headset } };
+    if (!body || body.action === 'refresh') {
+      return { items: [{ ...item, update: { ...item.update } }], target: { headset_id: headset } };
+    }
     calls.push(body);
     return body.action === 'check-release' ? check() : { message: 'Done' };
   }, message => { prompts.push(message); return true; });
@@ -516,7 +522,7 @@ async function moonDetails(check, { mobile = false } = {}) {
     dataset: { imp, impId: item.id, name: item.name },
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   } });
-  return { open, edit, click, calls, prompts, headset, html: () => f.el('installedDetailBody').innerHTML };
+  return { open, edit, click, calls, prompts, headset, replaceSaved, html: () => f.el('installedDetailBody').innerHTML };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -545,12 +551,38 @@ test('refresh preserves a publisher link edited before the first check', async (
   assert.match(page.html(), /value="https:\/\/apps\.example\.org\/new\.json"/);
 });
 
+test('a second check uses the revision returned when the publisher was saved', async () => {
+  const saved = '2'.repeat(32);
+  const page = await moonDetails(() => ({ message: 'Up to date', update_revision: saved }));
+  page.edit('https://apps.example.org/new.json');
+  await page.click('update');
+  await page.click('update');
+  assert.deepEqual(page.calls.map(b => b.update_revision), ['1'.repeat(32), saved]);
+});
+
+test('refresh after a different window saves a publisher discards the old submitted link', async () => {
+  const page = await moonDetails(() => ({ message: 'Up to date', update_revision: '1'.repeat(32) }));
+  await page.click('update');
+  page.replaceSaved('2'.repeat(32), 'https://apps.example.org/new.json');
+  await page.click('refresh');
+  assert.match(page.html(), /value="https:\/\/apps\.example\.org\/new\.json"/);
+  assert.doesNotMatch(page.html(), /moon\.json/);
+});
+
+test('refresh after a same-ID reimport in another window drops the old draft', async () => {
+  const page = await moonDetails();
+  page.edit('https://apps.example.org/draft.json');
+  page.replaceSaved('3'.repeat(32), '');
+  await page.click('refresh');
+  assert.match(page.html(), /id="importedUpdateLink"[^>]*value=""/);
+});
+
 test('finishing an earlier check preserves the latest edit', async () => {
   const pending = deferred();
   const page = await moonDetails(() => pending.promise);
   const waiting = page.click('update');
   page.edit('');
-  pending.resolve({ token: 'stale', available: '2.0.0' });
+  pending.resolve({ token: 'stale', available: '2.0.0', update_revision: '2'.repeat(32) });
   await waiting;
   assert.equal(page.prompts.length, 0);
   assert.match(page.html(), /id="importedUpdateLink"[^>]*value=""/);

@@ -105,7 +105,8 @@ class ImportedRelease(unittest.TestCase):
         scan = server.imported_action({"action": "scan"})
         self.headset = scan["target"]["headset_id"]
         item = next(c for c in scan["candidates"] if c["name"] == name)
-        server.imported_action({"action": "import", "scan_token": scan["scan_token"], "ids": [item["id"]]})
+        result = server.imported_action({"action": "import", "scan_token": scan["scan_token"], "ids": [item["id"]]})
+        self.revision = result["imported"][0]["update_revision"]
         return item["id"]
 
     def ssh(self, cmd, input=None, timeout=120):
@@ -138,7 +139,10 @@ class ImportedRelease(unittest.TestCase):
         return str(path)
 
     def check(self, **body):
-        return server.imported_action({"action": "check-release", "id": self.item, "headset_id": self.headset, **body})
+        result = server.imported_action({"action": "check-release", "id": self.item, "headset_id": self.headset,
+                                         "update_revision": self.revision, **body})
+        self.revision = result["update_revision"]
+        return result
 
     def apply(self, found):
         return release.apply(release.take(found["token"], self.item, self.headset), device_id=self.device)
@@ -247,6 +251,34 @@ class ImportedRelease(unittest.TestCase):
         (self.folder / "saves/slot1").write_text("mine")
         self.zip = build("1.0.0", {"saves": "defaults"})
         self.refuses("file|folder|conflict", lambda: self.apply(self.check()))
+
+    def test_named_pipe_is_never_silently_omitted(self):
+        pipe = self.folder / "player.fifo"
+        os.mkfifo(pipe)
+        before = snapshot_tree(self.home)
+        try:
+            self.apply(self.check())
+        except (server.Failure, frame_android.FrameError) as error:
+            self.assertRegex(str(error), "pipe|special|unsupported|file")
+            self.assertEqual(snapshot_tree(self.home), before)
+        else:
+            self.assertEqual((self.folder / "VERSION").read_text(), "1.0.0\n")
+        # snapshot_tree only records regular files and links.
+        self.assertTrue(pipe.is_fifo())
+
+    def test_private_saves_directory_keeps_its_mode_with_normal_remote_umask(self):
+        saves = self.folder / "saves"
+        saves.mkdir(mode=0o700)
+        (saves / "slot1").write_text("mine")
+
+        def ssh(cmd, **kwargs):
+            return self.ssh("umask 022 && " + cmd, **kwargs)
+
+        with mock.patch.object(frame_android, "ssh", side_effect=ssh):
+            self.apply(self.check())
+        self.assertEqual((self.folder / "VERSION").read_text(), "1.0.0\n")
+        self.assertEqual((saves / "slot1").read_text(), "mine")
+        self.assertEqual(stat.S_IMODE(saves.stat().st_mode), 0o700)
 
     def test_second_window_cannot_swap_while_first_publishes_backup(self):
         swap = "        exchange(staged, ROOT)\n"
@@ -380,6 +412,57 @@ class ImportedRelease(unittest.TestCase):
             self.manifest = {"file": change}
             self.refuses("can't be used for updates", self.check)
 
+    def moon_player(self, installed, packaged):
+        apps = self.home / "Apps"
+        # Leave just Heroic next to moon so the shared-folder heuristic permits the swap.
+        (apps / "LocalTool").rename(self.root / "LocalTool")
+        self.folder = apps / "moon"
+        self.install(build(installed, {"frameplayerx": None}, top="Apps/moon/", exe="moon.sh"))
+        self.shortcut(self.folder / "moon.sh", "Moon Player", 3200000302)
+        self.item = self.import_app("Moon Player")
+        self.manifest = {"top": {"name": "Moon Player"}, "file": {"exe": "moon/moon.sh"}, "tag": "v2.0.0"}
+        self.zip = build(packaged, {"frameplayerx": None}, top="moon/", exe="moon.sh")
+
+    def test_display_name_different_from_wrapper_never_swaps_the_parent(self):
+        self.moon_player("3.0.0", "2.0.0")
+        apps = self.folder.parent
+        before = snapshot_tree(self.home)
+        inodes = (apps.stat().st_ino, (apps / "Heroic").stat().st_ino)
+        try:
+            found = self.check(link=OTHER)
+        except server.Failure as error:
+            self.assertRegex(str(error), "folder|layout|version|different app")
+        else:
+            if "token" in found:
+                self.apply(found)
+            with self.subTest("checked version"):
+                self.assertEqual(found["current"], "3.0.0")
+                self.assertNotIn("token", found)
+        with self.subTest("exchange boundary"):
+            self.assertEqual((apps.stat().st_ino, (apps / "Heroic").stat().st_ino), inodes)
+            self.assertFalse((self.home / "Apps.frame-control-backup").exists())
+        self.assertEqual(snapshot_tree(self.home), before)
+        self.download.assert_not_called()
+
+    def test_nested_package_version_must_match_the_offer(self):
+        self.moon_player("1.0.0", "0.9.0")
+        self.refuses("folder|layout|version|different app", lambda: self.apply(self.check(link=OTHER)))
+        self.assertFalse((self.home / "Apps.frame-control-backup").exists())
+
+    def test_unmarked_nested_folder_cannot_authorize_parent_exchange(self):
+        self.moon_player("1.0.0", "2.0.0")
+        (self.folder / "VERSION").unlink()
+        self.refuses("folder", lambda: self.check(link=OTHER))
+        self.download.assert_not_called()
+
+    def test_nested_version_only_in_download_is_refused_before_swap(self):
+        self.import_moon("bin/run.sh")
+        self.zip = build("2.0.0", {"frameplayerx": None, "bin/VERSION": "0.9.0"}, top="", exe="bin/run.sh")
+        self.manifest["file"]["exe"] = "bin/run.sh"
+        found = self.check(link=OTHER)
+        self.assertEqual(found["folder"], "~/Moon")
+        self.refuses("different folder", lambda: self.apply(found))
+
     def import_moon(self, exe="run.sh"):
         self.folder = self.home / "Moon"
         self.install(build("1.0.0", {"frameplayerx": None}, top="Moon/", exe=exe))
@@ -436,6 +519,83 @@ class ImportedRelease(unittest.TestCase):
         self.fetched.side_effect = fetch
         self.refuses("changed", lambda: self.check(link=OTHER))
         self.refuses("Paste", self.check)
+
+    def moon_details(self):
+        rows = server.imported_action({"action": "refresh"})["items"]
+        return next(x for x in rows if x["id"] == self.item)
+
+    def check_during_first_probe(self, other_window):
+        displayed = self.moon_details()["update_revision"]
+        probe = frame_existing.probe_frame
+
+        def paused():
+            result = probe()
+            # Complete the other window's request before A reads the saved items.
+            first.side_effect = probe
+            other_window(displayed)
+            return result
+
+        with mock.patch.object(frame_existing, "probe_frame", side_effect=paused) as first:
+            with self.subTest("stale check"):
+                self.refuses("changed|refresh|Refresh", lambda: self.check(link=OTHER, update_revision=displayed))
+            first.assert_called()
+
+    def test_publisher_changed_while_first_probe_was_in_flight(self):
+        self.import_moon()
+        newer = "https://apps.example.org/moon/new.json"
+        checked = {}
+
+        def choose(revision):
+            checked.update(self.check(link=newer, update_revision=revision))
+
+        self.check_during_first_probe(choose)
+        self.assertEqual(self.moon_details()["update"]["link"], newer)
+        self.fetched.assert_called_once_with(newer, False)
+        self.apply(checked)
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+
+    def test_reimport_while_first_probe_was_in_flight(self):
+        self.import_moon()
+
+        def reimport(revision):
+            server.imported_action({"action": "remove", "id": self.item})
+            self.assertEqual(self.import_app("Moon"), self.item)
+            self.assertNotEqual(self.moon_details()["update_revision"], revision)
+
+        self.check_during_first_probe(reimport)
+        self.assertEqual(self.moon_details()["update"]["link"], "")
+        self.fetched.assert_not_called()
+
+    def test_stale_details_cannot_restore_a_previously_submitted_source(self):
+        self.import_moon()
+        self.check(link=OTHER)
+        displayed = self.moon_details()["update_revision"]
+        newer = "https://apps.example.org/moon/new.json"
+        self.check(link=newer, update_revision=displayed)
+        self.fetched.reset_mock()
+        self.refuses("changed|refresh|Refresh", lambda: self.check(link=OTHER, update_revision=displayed))
+        self.fetched.assert_not_called()
+        self.assertEqual(self.moon_details()["update"]["link"], newer)
+
+    def test_omitted_revision_cannot_bypass_a_new_reference(self):
+        self.import_moon()
+        self.refuses("changed", lambda: server.imported_action({
+            "action": "check-release", "id": self.item, "headset_id": self.headset, "link": OTHER}))
+        self.fetched.assert_not_called()
+
+    def test_legacy_import_can_save_its_first_publisher(self):
+        self.import_moon()
+        store = frame_existing._load_store()
+        key = frame_existing.target_key_for(headset_id=self.headset)
+        row = next(x for x in store["targets"][key]["items"] if x["id"] == self.item)
+        del row["update_revision"]
+        frame_existing._save_store(store)
+        self.revision = None
+        found = self.check(link=OTHER)
+        self.assertTrue(found["update_revision"])
+        self.assertEqual(found["update_revision"], self.moon_details()["update_revision"])
+        self.apply(found)
+        self.assertEqual(self.check()["current"], "2.0.0")
 
     def test_source_changed_while_copying(self):
         self.import_moon()
@@ -508,9 +668,16 @@ class ImportedRelease(unittest.TestCase):
         self.refuses("folder|layout|version", lambda: self.check(link=OTHER))
 
     def test_running_launcher_handed_off_to_another_script(self):
+        self.assert_running_handoff_refused("Moon")
+
+    def test_running_script_through_a_directory_alias(self):
+        (self.home / "MoonLink").symlink_to("Moon", target_is_directory=True)
+        self.assert_running_handoff_refused("MoonLink")
+
+    def assert_running_handoff_refused(self, directory):
         self.import_moon()
         launcher = self.folder / "run.sh"
-        launcher.write_text('#!/bin/sh\nexec /bin/sh "$HOME/Moon/main.sh"\n')
+        launcher.write_text(f'#!/bin/sh\nexec /bin/sh "$HOME/{directory}/main.sh"\n')
         (self.folder / "main.sh").write_text("echo ready\nread -r line\n")
         self.zip = build("2.0.0", {"frameplayerx": None, "main.sh": "echo new"}, top="Moon/", exe="run.sh")
         found = self.check(link=OTHER)
@@ -520,21 +687,38 @@ class ImportedRelease(unittest.TestCase):
             self.refuses("is running", lambda: self.apply(found))
 
     def test_zip_without_unix_modes_preserves_executable_helper(self):
+        self.assert_helper_launches("helper")
+
+    def test_zip_without_unix_modes_moves_helper_into_bin(self):
+        self.assert_helper_launches("bin/helper")
+
+    def assert_helper_launches(self, new_path):
         self.import_moon()
         helper = self.folder / "helper"
         helper.write_text("#!/bin/sh\necho old\n")
         helper.chmod(0o755)
-        wrapper = '#!/bin/sh\nexec "$(dirname "$0")/helper"\n'
-        (self.folder / "run.sh").write_text(wrapper)
+
+        def wrapper(path):
+            return f'#!/bin/sh\nexec "$(dirname "$0")/{path}"\n'
+
+        (self.folder / "run.sh").write_text(wrapper("helper"))
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
-            z.writestr("Moon/run.sh", wrapper)
+            z.writestr("Moon/run.sh", wrapper(new_path))
             z.writestr("Moon/VERSION", "2.0.0")
-            z.writestr("Moon/helper", "#!/bin/sh\necho new\n")
+            z.writestr("Moon/" + new_path, "#!/bin/sh\necho new\n")
+            z.writestr("Moon/bin/data", "ordinary data")
+            sample = zipfile.ZipInfo("Moon/example.sh")
+            sample.external_attr = (stat.S_IFREG | 0o600) << 16
+            z.writestr(sample, "#!/bin/sh\necho example\n")
         self.zip = out.getvalue()
         self.apply(self.check(link=OTHER))
-        self.assertTrue(os.access(helper, os.X_OK))
         self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"new\n")
+        self.assertTrue(os.access(self.folder / new_path, os.X_OK))
+        if new_path != "helper":
+            self.assertEqual((self.folder / new_path).stat().st_mode & 0o111, 0o100)
+        for name in ("bin/data", "example.sh"):
+            self.assertEqual((self.folder / name).stat().st_mode & 0o111, 0)
 
     def test_uppercase_scheme_survives_reload_and_apply(self):
         self.import_moon()

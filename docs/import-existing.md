@@ -50,8 +50,9 @@ Control on your computer to update them where they are.
    folder before confirming. The ZIP downloads only after you confirm.
 
 The new version goes in the same folder, so the Steam shortcut, its artwork and
-its settings still work. Files in the folder that the new version doesn't have
-are kept, which includes files you added and any the old version left behind.
+its settings still work. Frame Control keeps regular files and links missing
+from the download and preserves directory permissions. If the folder holds a
+special file such as a named pipe, use the app's own installer.
 The previous version stays next to it in `<folder>.frame-control-backup`.
 The next update replaces only an unchanged backup that Frame Control recognizes.
 If a different folder already uses that name or you edited the backup, move
@@ -72,11 +73,12 @@ This works for an app that:
 Frame Control reads the installed version from a `VERSION` file in the app's
 folder and never offers an older version. For a known version, the publisher
 must provide a comparable version or release tag, and the ZIP's `VERSION`
-must match the offer. An unreadable version or a version found only in a
-parent folder stops the update. Without an installed `VERSION` file it says the
-installed version is unknown, and changes nothing if the download turns out to
-be the same. It follows the publisher's latest release, so FramePlayerX betas
-come from the app's own **Settings › Updates**.
+must match the offer. If the version is unreadable or the launcher path leaves
+the app folder unclear, the update stops. If the folder is clear but has no
+`VERSION` file, Frame Control shows the installed version as unknown and
+changes nothing if the download turns out to be the same. It follows the
+publisher's latest release, so FramePlayerX betas come from the app's own
+**Settings › Updates**.
 
 The update stops, and leaves the installed version in place, if the app is
 running, the download doesn't match its SHA-256, the folder holds mostly other
