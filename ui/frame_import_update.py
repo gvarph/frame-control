@@ -60,17 +60,34 @@ def literal_path(path):
             return HOME + path[len(prefix):]
     return path
 
-def shortcut_arguments(field):
-    words = shlex.shlex(field, posix=True, punctuation_chars=True)
-    words.whitespace_split = True
-    words.commenters = ""
-    for word in words:
-        # Check attached option values as well as positional arguments.
-        value = re.sub(r"^[\w-]+=", "", word)
-        if value != word and "/" not in word:
-            yield word  # '=' is also legal in a filename
-        if value and not re.match(r"^[A-Za-z][\w+.-]*://", value):
-            yield value
+def shortcut_arguments(sc):
+    # Classify whole words first. Only an actual '--' ends option parsing,
+    # never the value of an option such as '--label=--'.
+    positional = False
+    for field in (sc["exe"], sc["launch_options"]):
+        words = shlex.shlex(field, posix=True, punctuation_chars=True)
+        words.whitespace_split = True
+        words.commenters = ""
+        for word in words:
+            if not positional and word == "--":
+                positional = True
+                continue
+            if not word:
+                continue
+            if not positional and re.match(r"^[\w-]+=", word):
+                # The complete token can itself be a file, even when the
+                # option value names a different file. Inspect both if present.
+                value = word.partition("=")[2]
+                if re.match(r"^[A-Za-z][\w+.-]*://", value):
+                    yield word, "option"
+                    continue
+                yield word, "attached"
+                if value:
+                    yield value, "argument"
+            elif re.match(r"^[A-Za-z][\w+.-]*://", word) or (not positional and re.fullmatch(r"--?[\w-]+", word)):
+                yield word, "option"
+            else:
+                yield word, "argument"
 
 def check_shortcut_paths(sc, files):
     # A link can change names or targets without a VDF change. Resolve every
@@ -78,39 +95,34 @@ def check_shortcut_paths(sc, files):
     start = literal_path(_unquote_steam_field(sc["start_dir"]))
     base = None
     try:
-        for field in (sc["exe"], sc["launch_options"]):
-            positional = False
-            for arg in shortcut_arguments(field):
-                if not positional and arg == "--":
-                    positional = True
-                    continue
-                path = literal_path(arg)
-                if not os.path.isabs(path):
-                    if not positional and re.fullmatch(r"--?[\w-]+", arg) and not os.path.isabs(start):
+        for arg, kind in shortcut_arguments(sc):
+            path = literal_path(arg)
+            if not os.path.isabs(path):
+                if not os.path.isabs(start):
+                    if kind == "option":
                         continue
-                    if not os.path.isabs(start):
-                        raise ValueError
-                    # Pin the directory before treating a missing bare word as
-                    # an option. Let the filesystem traverse links and '..'.
-                    if base is None:
-                        base = os.open(start, os.O_RDONLY | os.O_DIRECTORY)
-                if "/" not in arg and arg not in files:
-                    # Ordinary flags and values have no directory entry. A
-                    # dangling symlink does, so its failed stat must block.
-                    try:
-                        os.lstat(path, dir_fd=base)
-                    except FileNotFoundError:
-                        if re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
-                            raise ValueError  # ambiguous embedded command
-                        continue
-                st = os.stat(path, dir_fd=base)
-                if stat.S_ISDIR(st.st_mode) and not os.path.samestat(st, os.stat(folder)):
-                    continue
-                if not stat.S_ISREG(st.st_mode):
                     raise ValueError
-                for name in ("launch.sh", "app.apk"):
-                    if files[name] and [st.st_dev, st.st_ino] == files[name][:2]:
-                        sys.exit("This folder also belongs to another Steam account. Use its original installer.")
+                # Pin the directory before treating a missing bare word as
+                # an option. Let the filesystem traverse links and '..'.
+                if base is None:
+                    base = os.open(start, os.O_RDONLY | os.O_DIRECTORY)
+            if kind != "argument" or ("/" not in arg and arg not in files):
+                # Ordinary options have no directory entry. A dangling
+                # symlink does, so its failed stat must still block.
+                try:
+                    os.lstat(path, dir_fd=base)
+                except FileNotFoundError:
+                    if kind == "argument" and re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
+                        raise ValueError  # ambiguous embedded command
+                    continue
+            st = os.stat(path, dir_fd=base)
+            if stat.S_ISDIR(st.st_mode) and not os.path.samestat(st, os.stat(folder)):
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError
+            for name in ("launch.sh", "app.apk"):
+                if files[name] and [st.st_dev, st.st_ino] == files[name][:2]:
+                    sys.exit("This folder also belongs to another Steam account. Use its original installer.")
         if base is not None and not os.path.samefile(start, base):
             raise ValueError
     except (OSError, ValueError):

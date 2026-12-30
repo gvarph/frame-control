@@ -320,6 +320,95 @@ class ImportedUpdate(unittest.TestCase):
                                                     launch_options=options.format(link=link))]))
         return link
 
+    def test_literal_equals_paths_block_before_lookup(self):
+        root = self.home / 'Library'
+        (root / 'Books').mkdir(parents=True)
+        (root / 'app.apk').symlink_to(self.apk)
+        for linked in (True, False):
+            if not linked:
+                self.hs['acct1_vdf'].unlink()
+                self.import_unlinked()
+            for literal, options, target in (
+                    ('type=Books/Reader.apk', 'waitforexitandrun -- "type=Books/Reader.apk"', 'app.apk'),
+                    ('type=Books/Play.sh', '"type=Books/Play.sh"', 'launch.sh'),
+                    ('type=Books/Play.sh', '-- "./type=Books/Play.sh"', 'launch.sh'),
+                    ('--input=Books/Open', '-- "--input=Books/Open"', 'app.apk'),
+                    ('--input=Books/Open', '--input="Books/Open"', 'app.apk'),
+                    ('type=Books/ Read Me ', '-- "type=Books/ Read Me "', 'app.apk')):
+                (root / literal).parent.mkdir(exist_ok=True)
+                decoy = root / literal.split('=', 1)[1]
+                decoy.write_bytes(b'unrelated')
+                link = self.inactive_argument(literal, self.folder / target, options,
+                                              lepton=target == 'app.apk', games=root)
+                self.assertTrue(link.samefile(self.folder / target))
+                before = snapshot_tree(self.home)
+                with self.subTest(linked=linked, options=options), self.assertRaises(server.Failure):
+                    self.check()
+                self.assertEqual(snapshot_tree(self.home), before)
+                link.unlink()
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_attached_option_still_checks_value_when_literal_also_exists(self):
+        root = self.home / 'Library'
+        (root / '--input=Books').mkdir(parents=True)
+        (root / '--input=Books/Open').write_bytes(b'unrelated')
+        (root / 'Books').mkdir()
+        self.inactive_argument('Books/Open', self.apk, '--label=-- --input="Books/Open"', lepton=True, games=root)
+        with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+            self.check()
+        self.index.assert_not_called()
+
+    def test_unresolved_positional_path_cannot_fall_back_to_option_value(self):
+        root = self.home / "Reader Games'"
+        (root / 'Books').mkdir(parents=True)
+        (root / 'Books/Open').write_bytes(b'unrelated')
+        (root / 'type=Books').mkdir()
+        link = self.inactive_argument('type=Books/Open', self.home / 'missing', '-- "type=Books/Open"',
+                                      lepton=True, games=root)
+        with self.assertRaisesRegex(server.Failure, "Can't verify"):
+            self.check()
+        link.unlink()
+        link.symlink_to(self.apk)
+        with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+            self.check()
+        self.index.assert_not_called()
+
+    def test_after_double_dash_only_the_complete_positional_path_is_used(self):
+        root = self.home / 'Library'
+        (root / 'Books').mkdir(parents=True)
+        (root / 'Books/Reader.apk ').symlink_to(self.apk)
+        (root / 'type=Books').mkdir()
+        (root / 'type=Books/Reader.apk').symlink_to(self.apk)
+        unrelated = self.home / 'other file'
+        unrelated.write_bytes(b'other')
+        (root / 'Books/Open').symlink_to(self.apk)
+        (root / '--input=Books').mkdir()
+        (root / '--input=Books/Open').write_bytes(b'unrelated')
+        options = ('--quiet --mode=flat --width 1280 --url=https://example.invalid/a '
+                   '-- "type=Books/Reader.apk " "--input=Books/Open"')
+        link = self.inactive_argument('type=Books/Reader.apk ', unrelated, options, lepton=True, games=root)
+        self.apply(self.check())
+        self.assertTrue(link.samefile(unrelated))
+        self.assertEqual(unrelated.read_bytes(), b'other')
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertFalse((self.home / 'should-not-run').exists())
+
+    def test_literal_equals_link_rechecked_before_download_and_publication(self):
+        root = self.home / 'Library'
+        (root / 'type=Books').mkdir(parents=True)
+        (root / 'Books').mkdir()
+        (root / 'app.apk').symlink_to(self.apk)
+        unrelated = self.home / 'unrelated'
+        unrelated.write_bytes(b'other')
+        for name, target in (('Reader.apk', 'app.apk'), ('Play.sh', 'launch.sh')):
+            (root / 'Books' / name).write_bytes(b'decoy')
+            literal = f'type=Books/{name}'
+            lepton = target == 'app.apk'
+            options = f'waitforexitandrun -- "{literal}"' if lepton else f'"{literal}"'
+            link = self.inactive_argument(literal, unrelated, options, lepton=lepton, games=root)
+            self.assert_retarget_blocked(link, target, unrelated)
+
     def test_bare_alias_preserves_literal_quotes_in_start_dir(self):
         for linked in (True, False):
             if not linked:
@@ -382,28 +471,33 @@ class ImportedUpdate(unittest.TestCase):
             if not lepton:
                 (games / 'app.apk').symlink_to(self.apk)
 
-            def retarget(stream):
-                link.unlink()
-                link.symlink_to(self.folder / target)
+            self.assert_retarget_blocked(link, target, unrelated)
 
-            plan = self.check()
-            retarget(None)
-            self.download.reset_mock()
-            self.before_publish = mock.Mock()
-            with self.assertRaisesRegex(server.Failure, 'another Steam account'):
-                self.apply(plan)
-            self.download.assert_not_called()
-            self.before_publish.assert_not_called()
+    def assert_retarget_blocked(self, link, target, unrelated):
+        def retarget(stream):
             link.unlink()
-            link.symlink_to(unrelated)
-            self.before_publish = mock.Mock(side_effect=retarget)
-            with self.assertRaisesRegex(server.Failure, 'another Steam account'):
-                self.apply(self.check())
-            self.before_publish.assert_called_once()
-            self.assertTrue(link.samefile(self.folder / target))
-            self.assertEqual(self.apk.read_bytes(), self.old)
-            self.assertFalse(list(self.folder.glob('*.bak')))
-            self.assertFalse(list(self.folder.glob('.update-*')))
+            link.symlink_to(self.folder / target)
+
+        plan = self.check()
+        retarget(None)
+        self.index.reset_mock()
+        self.download.reset_mock()
+        self.before_publish = mock.Mock()
+        with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+            self.apply(plan)
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+        self.before_publish.assert_not_called()
+        link.unlink()
+        link.symlink_to(unrelated)
+        self.before_publish = mock.Mock(side_effect=retarget)
+        with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+            self.apply(self.check())
+        self.before_publish.assert_called_once()
+        self.assertTrue(link.samefile(self.folder / target))
+        self.assertEqual(self.apk.read_bytes(), self.old)
+        self.assertFalse(list(self.folder.glob('*.bak')))
+        self.assertFalse(list(self.folder.glob('.update-*')))
 
     def test_quoted_start_dir_ignores_shared_file_in_different_directory(self):
         games = self.home / 'Games' / "Players'"
