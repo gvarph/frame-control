@@ -3148,12 +3148,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def send_bytes(self, data, ctype, status=200, headers=(), extension=False, framey=False):
+    def _response_headers(self, length, ctype, status=200, headers=(), extension=False, framey=False):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         for name, value in headers:
             self.send_header(name, value)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "no-store")
         # Nobody may frame the UI (clickjacking).
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -3164,10 +3164,52 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+
+    def send_bytes(self, data, ctype, status=200, headers=(), extension=False, framey=False):
+        self._response_headers(len(data), ctype, status, headers, extension, framey)
         try:
             self.end_headers()
             self.wfile.write(data)
         except ConnectionError as e:  # Windows says ConnectionAbortedError, others BrokenPipeError
+            raise ClientGone() from e
+
+    def _send_voice_model(self, name):
+        missing = {"error": "the speech model isn't downloaded"}
+        try:
+            path = frame_voice.model_file(name)
+            if not path:
+                return self.send_json(missing, 404)
+            source = path.open('rb', buffering=0)
+        except FileNotFoundError:
+            return self.send_json(missing, 404)
+
+        started = False
+        try:
+            with source:
+                # Check the open file in case it changed since the readiness check.
+                size = frame_voice.FILES[name][0]
+                if os.fstat(source.fileno()).st_size != size:
+                    return self.send_json(missing, 404)
+                block = memoryview(bytearray(min(size, 256 * 1024)))
+                remaining = size
+                while remaining:
+                    count = source.readinto(block[:remaining])
+                    if not count:
+                        if not started:
+                            return self.send_json(missing, 404)
+                        raise OSError("speech model truncated during transfer")
+                    if not started:
+                        ctype = 'application/json' if path.suffix == '.json' else 'application/octet-stream'
+                        self._response_headers(size, ctype)
+                        started = True
+                        self.end_headers()
+                    self.wfile.write(block[:count])
+                    remaining -= count
+        except (OSError, ValueError) as e:
+            if not started:
+                raise
+            # A second response would be interpreted as part of the model.
+            self.close_connection = True
             raise ClientGone() from e
 
     def send_json(self, obj, status=200):
@@ -3300,11 +3342,7 @@ class Handler(BaseHTTPRequestHandler):
                 name, ctype = VOICE_VENDOR[path]
                 self.send_bytes((HERE / 'vendor' / 'transformers-4.3.2' / name).read_bytes(), ctype)
             elif path.startswith(VOICE_MODEL_PREFIX):
-                found = frame_voice.model_file(path[len(VOICE_MODEL_PREFIX):])
-                if not found:
-                    self.send_json({"error": "the speech model isn't downloaded"}, 404)
-                else:
-                    self.send_bytes(found.read_bytes(), 'application/json' if found.suffix == '.json' else 'application/octet-stream')
+                self._send_voice_model(path[len(VOICE_MODEL_PREFIX):])
             elif path == "/api/voice":
                 self.send_json(frame_voice.state())
             elif path == "/control-center.css":
