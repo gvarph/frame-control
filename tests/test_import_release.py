@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -263,6 +264,21 @@ class ImportedRelease(unittest.TestCase):
             self.apply(found)
         self.assertEqual(self.folder.stat().st_ino, inode)
         self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
+
+    def test_read_only_app_root_stays_restricted_through_update_and_rotation(self):
+        self.import_moon()
+        (self.folder / "run.sh").chmod(0o755)
+        self.folder.chmod(0o500)
+        backup = self.home / "Moon.frame-control-backup"
+        for old, new in (("1.0.0", "2.0.0"), ("2.0.0", "3.0.0")):
+            inode = self.folder.stat().st_ino
+            self.apply(self.moon_release(new))
+            self.assertEqual(backup.stat().st_ino, inode)
+            for folder, version in ((self.folder, new), (backup, old)):
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o500)
+                self.assertEqual(subprocess.check_output([str(folder / "run.sh")], cwd=self.home),
+                                 (version + "\n").encode())
+            self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
 
     def test_failed_swap_never_cleans_a_substituted_stage(self):
         self.import_moon()
@@ -999,16 +1015,56 @@ class ImportedRelease(unittest.TestCase):
     def test_script_started_after_staging_keeps_writing_to_live_save(self):
         self.assert_live_save_after_chdir(after_staging=True)
 
-    def assert_live_save_after_chdir(self, *, after_staging):
+    @unittest.skipUnless(sys.version_info >= (3, 13), "mmap trackfd=False")
+    def test_shared_mapping_keeps_writing_to_live_save_after_fd_close(self):
+        self.assert_live_save_after_chdir(after_staging=False, mapped=True)
+
+    @unittest.skipUnless(sys.version_info >= (3, 13), "mmap trackfd=False")
+    def test_shared_mapping_created_after_staging_blocks_swap(self):
+        self.assert_live_save_after_chdir(after_staging=True, mapped=True)
+
+    @unittest.skipUnless(sys.version_info >= (3, 13), "mmap trackfd=False")
+    def test_read_only_and_private_mappings_allow_update(self):
+        self.import_moon()
+        save = self.folder / "save.txt"
+        save.write_bytes(b"initial\n")
+        sibling = self.home / "Moon-other"
+        sibling.mkdir()
+        other = sibling / "save.txt"
+        other.write_bytes(b"initial\n")
+        with save.open("r+b") as f, other.open("r+b") as g:
+            readonly = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ, trackfd=False)
+            private = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_COPY, trackfd=False)
+            unrelated = mmap.mmap(g.fileno(), 0, access=mmap.ACCESS_WRITE, trackfd=False)
+        with readonly, private, unrelated:
+            self.apply(self.check(link=OTHER))
+            private[:] = b"private\n"
+            unrelated[:] = b"sibling\n"
+            self.assertEqual(readonly[:], b"initial\n")
+        self.assertEqual(save.read_bytes(), b"initial\n")
+        self.assertEqual(other.read_bytes(), b"sibling\n")
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+
+    def assert_live_save_after_chdir(self, *, after_staging, mapped=False):
         self.import_moon()
         launcher = self.folder / "run.sh"
-        launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec /bin/sh ./main.sh\n')
+        command = 'exec "$PYTHON" -B ./main.py' if mapped else "exec /bin/sh ./main.sh"
+        launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n' + command + '\n')
         launcher.chmod(0o755)
         save = self.folder / "save.txt"
         save.write_text("initial\n")
-        (self.folder / "main.sh").write_text(
-            'exec 3>>save.txt\ncd "$HOME" || exit 1\necho ready\nread -r line\necho "$line" >&3\n')
-        self.zip = build("2.0.0", {"frameplayerx": None, "main.sh": "echo new\n"}, top="Moon/", exe="run.sh")
+        if mapped:
+            (self.folder / "main.py").write_text(
+                'import mmap, os\nwith open("save.txt", "r+b") as f:\n'
+                '    data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_WRITE, trackfd=False)\n'
+                'os.chdir(os.environ["HOME"])\nprint("ready", flush=True)\ninput()\n'
+                'data[:] = b"save v2\\n"\ndata.flush()\ndata.close()\n')
+            replacement = {"main.py": "print('new')\n"}
+        else:
+            (self.folder / "main.sh").write_text(
+                'exec 3>>save.txt\ncd "$HOME" || exit 1\necho ready\nread -r line\necho "$line" >&3\n')
+            replacement = {"main.sh": "echo new\n"}
+        self.zip = build("2.0.0", {"frameplayerx": None, **replacement}, top="Moon/", exe="run.sh")
         found = self.check(link=OTHER)
         inode = self.folder.stat().st_ino
         staged, resume = self.root / "staged", self.root / "resume"
@@ -1026,32 +1082,40 @@ class ImportedRelease(unittest.TestCase):
                     while not staged.exists() and not job.done() and time.monotonic() < deadline:
                         time.sleep(0.02)
                     self.assertTrue(staged.exists())
-                with subprocess.Popen([str(launcher)], cwd=self.home, env={"HOME": str(self.home)},
+                with subprocess.Popen([str(launcher)], cwd=self.home, env={"HOME": str(self.home), "PYTHON": sys.executable},
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
                     self.assertEqual(app.stdout.readline(), b"ready\n")
                     proc = Path("/proc") / str(app.pid)
                     self.assertEqual((proc / "cwd").resolve(), self.home)
-                    self.assertEqual((proc / "fd/3").resolve(), save)
+                    if mapped:
+                        self.assertNotIn(save, [fd.resolve() for fd in (proc / "fd").iterdir()])
+                        self.assertTrue(any(b" rw-s " in line and line.endswith(os.fsencode(save))
+                                            for line in (proc / "maps").read_bytes().splitlines()))
+                    else:
+                        self.assertEqual((proc / "fd/3").resolve(), save)
                     resume.touch()
                     with self.subTest("refuse while running"), self.assertRaisesRegex(frame_android.FrameError, "running"):
                         if job:
                             job.result(timeout=30)
                         else:
                             self.apply(found)
-                    with self.subTest("open descriptor still points to the live file"):
-                        self.assertEqual((proc / "fd/3").resolve(), save)
+                    if not mapped:
+                        with self.subTest("open descriptor still points to the live file"):
+                            self.assertEqual((proc / "fd/3").resolve(), save)
                     app.communicate(b"new save\n", timeout=5)
                     self.assertEqual(app.returncode, 0)
             finally:
                 resume.touch()
-        self.assertEqual(save.read_text(), "initial\nnew save\n")
+        expected = "save v2\n" if mapped else "initial\nnew save\n"
+        self.assertEqual(save.read_text(), expected)
         self.assertEqual(staged.exists(), after_staging)
         self.assertEqual(self.folder.stat().st_ino, inode)
         self.assertFalse((self.home / "Moon.frame-control-backup").exists())
         # Once the process closes its files, the same update can safely proceed.
         self.apply(self.check())
         self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
-        self.assertEqual(save.read_text(), "initial\nnew save\n")
+        self.assertEqual(save.read_text(), expected)
+        self.assertEqual((self.home / "Moon.frame-control-backup/save.txt").read_text(), expected)
 
     def assert_running_handoff_refused(self, directory):
         self.import_moon()

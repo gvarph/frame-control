@@ -151,6 +151,7 @@ def has_open_app_file(pid, args):
     return False
 
 def is_running():
+    prefix = os.fsencode(ROOT + "/")
     for pid in filter(str.isdigit, os.listdir("/proc")):
         for name in ("exe", "cwd"):
             try:
@@ -171,6 +172,18 @@ def is_running():
             pass
         if has_open_app_file(pid, args):
             return True
+        # A shared writable mapping can still change a save after close(fd).
+        try:
+            with open("/proc/%s/maps" % pid, "rb") as maps:
+                for line in maps:
+                    if prefix not in line:
+                        continue
+                    fields = line.split(None, 5)  # keep spaces in the mapped file's path
+                    if (len(fields) == 6 and fields[5].startswith(prefix)
+                            and b"w" in fields[1] and fields[1].endswith(b"s")):
+                        return True
+        except OSError:
+            continue  # process exited or its mappings aren't visible
     return False
 
 def read_version(folder):
@@ -434,10 +447,10 @@ def update():
                         and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries)):
             return "same"
         keep_added(entries, folders, before, staged)
-        os.chmod(staged, stat.S_IMODE(os.lstat(ROOT).st_mode))
         previous = identity(ROOT, before)
         record = dict(previous=previous, replace=replace, stage=os.path.basename(staged))
         os.setxattr(staged, MARKER, json.dumps(record).encode())
+        os.chmod(staged, stat.S_IMODE(os.lstat(ROOT).st_mode))
         os.sync()
         require(identity(BACKUP) == replace, COLLISION)
         require(check_app() == stamp)

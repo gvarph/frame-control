@@ -487,7 +487,7 @@ test('imported native app: checks on request, updates only what was confirmed, a
   assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
 });
 
-async function moonDetails(check, { mobile = false, apply, android } = {}) {
+async function moonDetails(check, { mobile = false, apply, android, refresh } = {}) {
   const headset = '1234567890abcdef';
   let item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
     update_revision: '1'.repeat(32),
@@ -496,6 +496,9 @@ async function moonDetails(check, { mobile = false, apply, android } = {}) {
   const replaceSaved = (revision, link) => {
     item = { ...item, update_revision: revision, update: { builtin: false, link } };
   };
+  const sun = { ...item, id: 'imp_bbbbbbbbbbbbbbbb', name: 'Sun',
+    launcher: { ...item.launcher, appid: 3200000303, target: '~/Sun/run.sh' },
+    update: { builtin: false, link: 'https://apps.example.org/sun.json' } };
   const calls = [], prompts = [];
   const { f, storeUI } = setup(async (path, body) => {
     if (path === '/api/android' && android) {
@@ -503,7 +506,10 @@ async function moonDetails(check, { mobile = false, apply, android } = {}) {
         imported_meta: { target: { headset_id: headset } } });
     }
     if (!body || body.action === 'refresh') {
-      return { items: [{ ...item, update: { ...item.update } }], target: { headset_id: headset } };
+      const items = [{ ...item, update: { ...item.update } }];
+      if (refresh) items.push({ ...sun, update: { ...sun.update } });
+      const snapshot = { items, target: { headset_id: headset } };
+      return body && refresh ? refresh(snapshot) : snapshot;
     }
     calls.push(body);
     if (body.action === 'apply-release' && apply) return apply();
@@ -523,8 +529,8 @@ async function moonDetails(check, { mobile = false, apply, android } = {}) {
     const event = { target: field };
     field.oninput?.(event);
   };
-  const click = imp => f.listeners['body-click']({ target: {
-    dataset: { imp, impId: item.id, name: item.name },
+  const click = (imp, target = item) => f.listeners['body-click']({ target: {
+    dataset: { imp, impId: target.id, name: target.name },
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   } });
   const html = () => f.el('installedDetailBody').innerHTML;
@@ -540,7 +546,14 @@ async function moonDetails(check, { mobile = false, apply, android } = {}) {
     const last = calls.at(-1);
     assert.deepEqual([rendered[1], last.action, last.link, last.update_revision], [value, 'check-release', value, revision]);
   };
-  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI };
+  const refreshSunThenOpenMoon = () => {
+    storeUI.openInstalledImported(sun.id);
+    const waiting = click('refresh', sun);
+    f.el('installedDetail').close();
+    storeUI.openInstalledImported(item.id);
+    return waiting;
+  };
+  return { open, edit, click, calls, prompts, headset, replaceSaved, html, checkRedrawn, storeUI, refreshSunThenOpenMoon };
 }
 
 test('native check and apply identify the headset displayed in details', async () => {
@@ -627,6 +640,43 @@ for (const value of ['https://apps.example.org/next.json', '']) {
     await page.checkRedrawn(value, revision);
   });
 }
+
+test('a delayed status refresh cannot switch details back after navigation', async () => {
+  const pending = deferred();
+  const page = await moonDetails(undefined, { refresh: async snapshot => {
+    await pending.promise;
+    snapshot.items[1].status = 'missing';
+    return snapshot;
+  } });
+  const waiting = page.refreshSunThenOpenMoon();
+  pending.resolve();
+  await waiting;
+  assert.equal(page.storeUI.importedApps.find(x => x.name === 'Sun').status, 'missing');
+  assert.match(page.html(), /id="installedTitle">Moon</);
+});
+
+test('a superseded Sun refresh cannot roll back Moon’s saved revision or erase a newer draft', async () => {
+  const pending = deferred(), revision = '2'.repeat(32);
+  const saved = 'https://apps.example.org/saved.json', next = 'https://apps.example.org/next.json';
+  const page = await moonDetails(() => ({ message: 'Up to date', update_revision: revision }), {
+    refresh: async snapshot => { await pending.promise; return snapshot; },
+  });
+  const waiting = page.refreshSunThenOpenMoon();
+  page.edit(saved);
+  await page.click('update');
+  page.replaceSaved(revision, saved);
+  page.edit(next);
+  pending.resolve();
+  await waiting;
+  const selectedId = page.storeUI.installedImportedId;
+  const moon = page.storeUI.importedApps.find(x => x.name === 'Moon');
+  page.storeUI.openInstalledImported(moon.id);
+  await page.open();
+  await page.checkRedrawn(next, revision);
+  assert.equal(selectedId, moon.id);
+  assert.equal(moon.update_revision, revision);
+  assert.equal(moon.update.link, saved);
+});
 
 test('an older Android library response cannot undo a saved publisher and the next edit', async () => {
   const pending = deferred();

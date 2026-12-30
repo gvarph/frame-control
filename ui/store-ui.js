@@ -1572,10 +1572,9 @@
     }
 
     async function refreshImportedApps(openId = null) {
-      const gen = shared.devGen;
+      const gen = shared.devGen, seq = ++importedSeq;
       const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
-      if (!res || gen !== shared.devGen) return;
-      importedSeq++;
+      if (!res || gen !== shared.devGen || seq !== importedSeq) return;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
       importedApps = Array.isArray(res.items) ? res.items : [];
@@ -1587,9 +1586,8 @@
       };
       if (androidLoaded) renderLibrary();
       else renderImportedShortcuts();
-      if ($("installedDetail")?.open && (openId || installedImportedId)) {
-        const targetId = openId || installedImportedId;
-        if (importedApps.some(x => x.id === targetId)) openInstalledImported(targetId);
+      if ($("installedDetail")?.open && installedImportedId && (!openId || installedImportedId === openId)) {
+        if (importedApps.some(x => x.id === installedImportedId)) openInstalledImported(installedImportedId);
         else $("installedDetail").close();
       }
     }
@@ -2159,8 +2157,8 @@
                 importedPending.delete(id);
                 if (androidLoaded) renderLibrary();
                 else renderImportedShortcuts();
-                if ($("installedDetail")?.open && installedImportedId && importedApps.some(x => x.id === installedImportedId)) {
-                  openInstalledImported(installedImportedId);
+                if ($("installedDetail")?.open && installedImportedId === id && importedApps.some(x => x.id === id)) {
+                  openInstalledImported(id);
                 }
               }
             }
