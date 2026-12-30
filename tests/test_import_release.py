@@ -718,6 +718,42 @@ class ImportedRelease(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o755)
         self.assertEqual((self.folder / "unix-example.sh").stat().st_mode & 0o111, 0)
 
+    def test_dos_zip_without_modes_keeps_owner_execute_for_existing_shell_helper(self):
+        self.import_moon()
+        # The shell runs this executable text file without a shebang.
+        launcher = self.folder / "run.sh"
+        launcher.write_text('#!/bin/sh\n"$(dirname "$0")/helper"\n')
+        launcher.chmod(0o755)
+        for name in ("helper", "default-mode", "windows-mode", "unix-example"):
+            (self.folder / name).write_text("echo old\n")
+            (self.folder / name).chmod(0o755)
+        (self.folder / "existing-data").write_text("old data\n")
+        (self.folder / "existing-data").chmod(0o644)
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"old\n")
+
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("Moon/run.sh", launcher.read_bytes())
+            z.writestr("Moon/VERSION", "2.0.0\n")
+            # The DOS archive bit keeps zipfile from substituting its default 0600.
+            for name, system, attrs in (("helper", 0, 0x20), ("default-mode", 0, 0o600 << 16),
+                                        ("windows-mode", 0, (stat.S_IFREG | 0o666) << 16),
+                                        ("data", 0, 0x20), ("existing-data", 0, 0x20),
+                                        ("unix-example", 3, (stat.S_IFREG | 0o600) << 16)):
+                info = zipfile.ZipInfo("Moon/" + name)
+                info.create_system = system
+                info.external_attr = attrs
+                z.writestr(info, "echo new\n")
+        self.zip = out.getvalue()
+        self.apply(self.check(link=OTHER))
+        with self.subTest("updated launcher"):
+            self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"new\n")
+        for name, mode in (("helper", 0o700), ("default-mode", 0o700), ("windows-mode", 0o700),
+                           ("data", 0o600), ("existing-data", 0o600), ("unix-example", 0o600)):
+            with self.subTest(name=name):
+                self.assertEqual(stat.S_IMODE((self.folder / name).stat().st_mode), mode)
+        self.assertEqual(stat.S_IMODE((self.home / "Moon.frame-control-backup/helper").stat().st_mode), 0o755)
+
     def assert_helper_launches(self, new_path, *, interpreted=False, windows=False):
         self.import_moon()
         helper = self.folder / "helper"
