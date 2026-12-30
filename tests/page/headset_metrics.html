@@ -70,8 +70,49 @@ const assert = (ok, msg) => { if (!ok) throw Error(msg); };
   closed.reject(Error('late failure')); await tick();
   assert(grid.textContent.includes('72%') && !grid.textContent.includes('11%') &&
     timers.size === 1 && [...timers.values()][0].delay === 5000, 'late result disturbed recovery');
+
+  const sample = n => ({
+    battery:{percent:72},
+    temperatures:[{label:'CPU',celsius:48},{label:'Board',celsius:30+n}],
+    fans:[{label:'Main',rpm:1200},{label:'Aux',rpm:500+n}]
+  });
+  async function poll(data) {
+    runTimer(5000);
+    pending.shift().resolve(data);
+    await tick();
+  }
+  await poll(sample(0));
+  for (const [index, reading] of [[0, 'Board · 31 °C'], [1, 'Aux · 502 RPM']]) {
+    const summary = grid.querySelectorAll('summary')[index];
+    summary.focus();
+    summary.click();
+    await poll(sample(index+1));
+    const refreshed = grid.querySelectorAll('summary')[index];
+    assert(document.activeElement === refreshed, 'lost focus on sensor group ' + index);
+    assert(refreshed.parentElement.open && refreshed.parentElement.innerText.includes(reading),
+      'expanded readings did not refresh for group ' + index);
+    refreshed.click();
+    assert(!refreshed.parentElement.open, 'cannot collapse refreshed group ' + index);
+  }
+  runTimer(5000);
+  close.focus();
+  pending.shift().resolve(sample(3)); await tick();
+  assert(document.activeElement === close, 'poll stole focus after navigating away');
+  grid.querySelectorAll('summary')[1].focus();
+  await poll({...sample(4), temperatures:[]});
+  assert(document.activeElement === grid.querySelector('summary') &&
+    document.activeElement.parentElement.textContent.includes('Aux · 504 RPM'),
+    'fan lost focus when the temperature group disappeared');
+  await poll({...sample(4), fans:[]});
+  assert(grid.querySelectorAll('summary').length === 1 && !grid.contains(document.activeElement),
+    'missing fan group redirected focus');
+  await poll(sample(5));
+  assert(!grid.contains(document.activeElement), 'returning group stole focus');
+  grid.querySelector('summary').focus();
+  runTimer(5000);
   close.click(); await tick();
-  assert(!timers.size, 'timer survived close');
+  pending.shift().resolve(sample(6)); await tick();
+  assert(!timers.size && document.activeElement === open, 'close did not stop polling and restore focus');
   document.querySelector('#result').textContent = 'PASS';
 })().catch(e => document.querySelector('#result').textContent = 'FAIL: ' + e.message);
 </script></body></html>

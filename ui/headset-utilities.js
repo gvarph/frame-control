@@ -30,51 +30,55 @@
   const number = value => typeof value === 'number' && Number.isFinite(value);
   const display = value => Number.isInteger(value) ? String(value) : value.toFixed(1);
 
-  function card(title, value, details = []) {
-    const box = document.createElement('div');
-    box.className = 'metrics-card';
-    const heading = document.createElement('h3');
-    heading.textContent = title;
-    const primary = document.createElement('div');
-    primary.className = 'metrics-value';
-    primary.textContent = value;
-    box.append(heading, primary);
-    for (const detail of details) {
-      const line = document.createElement('div');
-      line.className = 'metrics-detail';
-      line.textContent = detail;
-      box.append(line);
+  // Keep the cards and their native disclosure controls mounted across polls.
+  const cards = new Map();
+  function card(title, value, label = '') {
+    if (!cards.has(title)) {
+      const box = document.createElement('div');
+      box.className = 'metrics-card';
+      const heading = document.createElement('h3');
+      heading.textContent = title;
+      const primary = document.createElement('div');
+      primary.className = 'metrics-value';
+      const detail = document.createElement('div');
+      detail.className = 'metrics-detail';
+      box.append(heading, primary, detail);
+      cards.set(title, {box, primary, detail});
     }
-    grid.append(box);
+    const {box, primary, detail} = cards.get(title);
+    primary.textContent = value;
+    detail.textContent = label;
+    if (!box.isConnected) grid.append(box);
     return box;
   }
-  const expanded = new Set();
   function render(data) {
     if (!data || typeof data !== 'object' || !data.battery || !Array.isArray(data.temperatures) || !Array.isArray(data.fans)) throw new Error('Invalid readings');
-    grid.replaceChildren();
     const battery = data.battery;
-    card('Battery', number(battery.percent) ? `${display(battery.percent)}%` : 'Unavailable', battery.status ? [battery.status] : []);
+    card('Battery', number(battery.percent) ? `${display(battery.percent)}%` : 'Unavailable', battery.status || '');
     for (const [title, rows, field, unit] of [['Hottest sensor', data.temperatures, 'celsius', '°C'], ['Fan', data.fans, 'rpm', 'RPM']]) {
       const values = rows.filter(row => row && number(row[field]));
       values.sort((a,b) => b[field] - a[field]);
       const top = values[0];
-      const box = card(title, top ? `${display(top[field])} ${unit}` : 'Unavailable', top ? [top.label] : []);
-      if (values.length > 1) {
-        const details = document.createElement('details');
+      const box = card(title, top ? `${display(top[field])} ${unit}` : 'Unavailable', top?.label);
+      let details = box.querySelector('details');
+      if (values.length < 2) {
+        details?.remove();
+        continue;
+      }
+      if (!details) {
+        details = document.createElement('details');
         const summary = document.createElement('summary');
         summary.textContent = 'Other sensors';
-        details.open = expanded.has(title);
-        details.ontoggle = () => {
-          if (details.isConnected) details.open ? expanded.add(title) : expanded.delete(title);
-        };
-        details.append(summary);
-        for (const sensor of values.slice(1)) {
-          const line = document.createElement('div');
-          line.className = 'metrics-detail';
-          line.textContent = `${sensor.label} · ${display(sensor[field])} ${unit}`;
-          details.append(line);
-        }
+        details.append(summary, document.createElement('div'));
         box.append(details);
+      }
+      const rowsBox = details.lastElementChild;
+      rowsBox.replaceChildren();
+      for (const sensor of values.slice(1)) {
+        const line = document.createElement('div');
+        line.className = 'metrics-detail';
+        line.textContent = `${sensor.label} · ${display(sensor[field])} ${unit}`;
+        rowsBox.append(line);
       }
     }
     const ticks = data.cpuTicks;
@@ -87,7 +91,7 @@
     const memory = data.memory;
     const valid = memory && number(memory.usedBytes) && number(memory.totalBytes) && memory.totalBytes > 0 && memory.usedBytes >= 0 && memory.usedBytes <= memory.totalBytes;
     card('Memory in use', valid ? `${Math.round(memory.usedBytes / memory.totalBytes * 100)}%` : 'Unavailable',
-      valid ? [`${(memory.usedBytes / 1073741824).toFixed(1)} of ${(memory.totalBytes / 1073741824).toFixed(1)} GiB`] : []);
+      valid ? `${(memory.usedBytes / 1073741824).toFixed(1)} of ${(memory.totalBytes / 1073741824).toFixed(1)} GiB` : '');
   }
   function stopPolling() {
     clearTimeout(timer);
