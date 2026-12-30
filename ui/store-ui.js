@@ -1683,7 +1683,12 @@
     function metaJobs() {
       const jobs = new Map();
       for (const key of installing) {
-        if (typeof key === "string" && key.startsWith("meta:")) jobs.set(key, queued.has(key));
+        if (typeof key === "string" && key.startsWith("meta:")) jobs.set(key, "running");
+      }
+      // Test again can finish on the same key. The next install poll can
+      // restore the queue badge without restoring the disabled buttons.
+      for (const key of queued) {
+        if (typeof key === "string" && key.startsWith("meta:")) jobs.set(key, jobs.has(key) ? "queued" : "queued-only");
       }
       return jobs;
     }
@@ -1707,7 +1712,7 @@
 
       // Another install can start or leave the queue between this job's polls.
       const jobs = metaJobs(), changed = new Set();
-      for (const [key, waiting] of jobs) if (metaView.jobs.get(key) !== waiting) changed.add(key);
+      for (const [key, state] of jobs) if (metaView.jobs.get(key) !== state) changed.add(key);
       for (const key of metaView.jobs.keys()) if (!jobs.has(key)) changed.add(key);
       if (!changed.size && resultPackage === undefined) return;
 

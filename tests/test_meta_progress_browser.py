@@ -12,7 +12,7 @@ from test_framey_textfield_browser import BROWSER, run_browser
 
 @unittest.skipUnless(sys.platform.startswith('linux') and BROWSER, 'Needs Linux Chrome or Chromium')
 class MetaProgress(unittest.TestCase):
-    def test_progress_and_refresh(self):
+    def run_scenario(self, scenario):
         ui = Path(__file__).resolve().parents[1] / 'ui'
         source = (ui / 'index.html').read_text(encoding='utf-8')
         panel = re.search(r'<section class="panel" id="metaLib">.*?</section>', source, re.S)[0]
@@ -57,6 +57,25 @@ class MetaProgress(unittest.TestCase):
             check(polled === '/api/job?id='+id, 'expected job '+id);
           }
           await app.loadMeta();
+          SCENARIO
+          app.destroy();
+        }
+        const result = document.getElementById('result');
+        exercise().then(() => result.textContent = 'passed', e => result.textContent = e.stack);
+        </script>""".replace('JOB_LOOP', jobs).replace('SCENARIO', scenario)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'fixture.html'
+            path.write_text(page, encoding='utf-8')
+            run = run_browser([BROWSER, '--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking',
+                               '--user-data-dir=' + str(Path(folder) / 'profile'), '--virtual-time-budget=12000',
+                               '--dump-dom', path.as_uri()])
+        self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+        result = re.search(r'<pre id="result">([^<]*)</pre>', run.stdout)
+        self.assertIsNotNone(result, run.stderr[-2000:])
+        self.assertEqual(html.unescape(result.group(1)), 'passed')
+
+    def test_progress_and_refresh(self):
+        self.run_scenario(r"""
           buttons(0)[0].click(); await flush();
           const other = buttons(3)[1]; other.focus();
           await tick(1, {queued:true});
@@ -111,18 +130,31 @@ class MetaProgress(unittest.TestCase):
           buttons(1)[0].click(); await flush();
           await tick(3, {done:true, error:'Job failed'});
           check(notices.some(m=>m.includes('Job failed')) && !buttons(1)[0].disabled && !timers.length, 'error cleanup');
-          app.destroy();
-        }
-        const result = document.getElementById('result');
-        exercise().then(() => result.textContent = 'passed', e => result.textContent = e.stack);
-        </script>""".replace('JOB_LOOP', jobs)
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'fixture.html'
-            path.write_text(page, encoding='utf-8')
-            run = run_browser([BROWSER, '--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking',
-                               '--user-data-dir=' + str(Path(folder) / 'profile'), '--virtual-time-budget=12000',
-                               '--dump-dom', path.as_uri()])
-        self.assertEqual(run.returncode, 0, run.stderr[-2000:])
-        result = re.search(r'<pre id="result">([^<]*)</pre>', run.stdout)
-        self.assertIsNotNone(result, run.stderr[-2000:])
-        self.assertEqual(html.unescape(result.group(1)), 'passed')
+        """)
+
+    def test_queue_badge_after_overlapping_retest(self):
+        for test_row, failed in ((2, False), (2, True), (3, False)):
+            with self.subTest(test_row=test_row, failed=failed):
+                self.run_scenario(r"""
+          inventory = {apps:[apps[2], apps[3]]};
+          await app.loadAndroid();
+          const testRow = TEST_ROW, failed = FAILED;
+          const hasBadge = () => rows[2].textContent.includes('Queued');
+          // Test again is still available before the first Install again poll.
+          buttons(2)[0].click(); await flush();
+          rows[testRow].querySelector('[data-meta-test]').click(); await flush();
+          check(requests[0].app === '3' && requests[1].package === apps[testRow].package, 'job targets');
+          await tick(3, {queued:true});
+          check(busy(2,true), 'initial queued install');
+          await tick('test', failed ? {done:true, error:'Retest failed'} : {done:true, result:{message:'Retested'}});
+          await tick(3, {queued:true});
+          check($('jobsText').textContent === '1 queued' && bar.hidden, 'install still waiting');
+          const waiting = hasBadge();
+          $('metaRefresh').click(); await flush();
+          check(hasBadge(), 'refresh while queued');
+          await tick(3, {stage:'Copy', percent:30});
+          check(!bar.hidden && bar.value === 30 && $('jobsText').textContent === '1 install running', 'copy started');
+          const running = hasBadge();
+          await tick(3, {done:true, result:{message:'Installed'}});
+          check(waiting && !running, 'Queued badge while waiting: '+waiting+', while copying: '+running);
+        """.replace('TEST_ROW', str(test_row)).replace('FAILED', str(failed).lower()))
