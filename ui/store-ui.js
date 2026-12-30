@@ -306,21 +306,79 @@
     const wiNext = () => { if (hooks.wiNext) hooks.wiNext(); };
 
     // ---- Install queue ----
-    let queueTimer = null;
-    async function loadQueue() {
-      clearTimer(queueTimer);
+    let queueTimer = null, queueClosed = false;
+    let queueRead = 0, queueApplied = 0, queueRefresh = 0;
+    let queueJobs = [], queueMarkup = null;
+    const pendingReads = new Map();
+    const removingJobs = new Set();
+
+    function renderQueue(jobs) {
+      queueJobs = jobs;
+      if ($("installQueue")) $("installQueue").hidden = !jobs.length;
+      if ($("queueCount")) $("queueCount").textContent = jobs.length ? `${jobs.length}` : "";
+      const list = $("queueList");
+      if (!list) return;
+      const html = jobs.map(j => `<div class="item"><div class="grow"><div class="t">${esc(j.label)}</div>
+        <div class="s">${esc(j.queued ? j.stage || "Queued" : `${j.stage || "Starting"}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`)}</div></div>
+        ${j.queued ? `<button class="small" data-unqueue="${esc(j.job)}">Remove</button>` : `<span class="tag">Installing</span>`}</div>`).join("");
+      if (html === queueMarkup) return;
+      const active = doc?.activeElement;
+      const focused = active && list.contains(active) ? active.dataset.unqueue : null;
+      list.innerHTML = html;
+      queueMarkup = html;
+      for (const button of list.querySelectorAll("[data-unqueue]")) {
+        button.disabled = removingJobs.has(button.dataset.unqueue);
+        if (button.dataset.unqueue === focused && !button.disabled) button.focus({ preventScroll: true });
+      }
+    }
+
+    function loadQueue() {
+      // Coalesce explicit refreshes at capacity. Earlier empty reads cannot cancel them.
+      queueRefresh = queueRead + 1;
+      return readQueue();
+    }
+
+    function scheduleQueue() {
+      if (queueTimer !== null) return;
+      queueTimer = setTimer(() => {
+        queueTimer = null;
+        return readQueue();
+      }, 2000);
+    }
+
+    async function readQueue() {
+      if (queueClosed) return;
+      scheduleQueue();
+      // The API can't abort a GET. Allow one overlapping poll, then reserve a
+      // third slot for a refresh, a new device, or a poll after the latest reply.
+      if (pendingReads.size >= 3) return;
+      if (pendingReads.size === 2 && pendingReads.get(queueRead) === shared.devGen && queueRefresh <= queueRead) return;
+      const request = ++queueRead, gen = shared.devGen;
+      pendingReads.set(request, gen);
       let jobs;
       try { ({ jobs } = await api("/api/queue")); } catch { jobs = null; }
-      if (jobs) {
-        if ($("installQueue")) $("installQueue").hidden = !jobs.length;
-        if ($("queueCount")) $("queueCount").textContent = jobs.length ? `${jobs.length}` : "";
-        if ($("queueList")) {
-          $("queueList").innerHTML = jobs.map(j => `<div class="item"><div class="grow"><div class="t">${esc(j.label)}</div>
-            <div class="s">${esc(j.queued ? j.stage || "Queued" : `${j.stage || "Starting"}${j.percent != null ? ` · ${Math.round(j.percent)}%` : ""}`)}</div></div>
-            ${j.queued ? `<button class="small" data-unqueue="${esc(j.job)}">Remove</button>` : `<span class="tag">Installing</span>`}</div>`).join("");
-        }
+      pendingReads.delete(request);
+      if (queueClosed) return;
+      if (queueRefresh > queueRead) readQueue();
+      // A slow reply can advance the view until a newer read succeeds.
+      if (request <= queueApplied) return;
+      // Normally wait two seconds from completion, as before. While a read is
+      // outstanding its timer also allows recovery from a stalled connection.
+      if (request === queueRead) {
+        clearTimer(queueTimer);
+        queueTimer = null;
       }
-      if (!jobs || jobs.length) queueTimer = setTimer(loadQueue, 2000);
+      if (gen !== shared.devGen || !jobs) {
+        queueRefresh = Math.max(queueRefresh, request);
+        scheduleQueue();
+        return;
+      }
+      queueApplied = request;
+      renderQueue(jobs);
+      if (!jobs.length && request >= queueRefresh) {
+        clearTimer(queueTimer);
+        queueTimer = null;
+      } else scheduleQueue();
     }
 
     // ---- Flatpak install ----
@@ -1722,11 +1780,29 @@
       if ($("queueList")) {
         $("queueList").addEventListener("click", async e => {
           const b = e.target.closest("[data-unqueue]");
-          if (!b) return;
+          if (!b || b.disabled || queueClosed) return;
+          const job = b.dataset.unqueue, gen = shared.devGen;
+          if (removingJobs.has(job)) return;
+          removingJobs.add(job);
           b.disabled = true;
-          try { const d = await api("/api/queue", { action: "remove", job: b.dataset.unqueue }); toast(d.message); }
-          catch (err) { toast(err.message, true); }
-          loadQueue();
+          try {
+            const d = await api("/api/queue", { action: "remove", job });
+            if (queueClosed || gen !== shared.devGen) return;
+            queueApplied = queueRead; // Discard every snapshot taken before the removal.
+            renderQueue(queueJobs.filter(j => j.job !== job));
+            toast(d.message);
+          } catch (err) {
+            if (!queueClosed && gen === shared.devGen && !err.stale) toast(err.message, true);
+          } finally {
+            removingJobs.delete(job);
+            if (!queueClosed) {
+              // A poll may have replaced the original button while Remove was pending.
+              for (const button of $("queueList").querySelectorAll("[data-unqueue]")) {
+                if (button.dataset.unqueue === job) button.disabled = false;
+              }
+              loadQueue();
+            }
+          }
         });
       }
       if ($("fpInstall")) $("fpInstall").onclick = () => { const id = $("fpId").value.trim(); if (id) { installFlatpak(id); $("fpId").value = ""; } };
@@ -2229,6 +2305,7 @@
     }
 
     function destroy() {
+      queueClosed = true;
       clearTimer(queueTimer); queueTimer = null;
       clearTimer(gm.poll); gm.poll = null;
       clearTimer(gmTimer); gmTimer = null;
