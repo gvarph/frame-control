@@ -9,6 +9,10 @@
   app's folder, and leaves the previous version next to it as a backup. Close
   the app first. Tested with a simulated headset.
 
+- **Install queue** keeps keyboard focus on the same **Remove** button as
+  progress updates. You can retry a failed removal, and a delayed refresh
+  can no longer bring back a job you removed.
+
 - **Copy to Downloads** waits if it can't reach the headset. It tries less
   often while the headset is away and resumes when it reconnects. For a
   saved headset, the app checks the SSH key before sending the file and
