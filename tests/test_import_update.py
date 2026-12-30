@@ -222,6 +222,85 @@ class ImportedUpdate(unittest.TestCase):
                 self.check()
         self.index.assert_not_called()
 
+    def inactive_launcher(self, alias, name, *, relative=False):
+        other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
+        other.parent.mkdir(parents=True, exist_ok=True)
+        path = alias / self.package / name
+        start = alias if relative else self.home
+        arg = path.relative_to(start) if relative else path
+        other.write_bytes(build_shortcuts_vdf([dict(appid=3200000119, name='Game', exe='"/bin/bash"',
+                                                    start_dir=f'"{start}"', launch_options=f'"{arg}"')]))
+
+    def test_inactive_account_alias_blocks_linked_and_unlinked_apks_before_lookup(self):
+        alias = self.home / 'Games' / 'Android'
+        alias.parent.mkdir()
+        alias.symlink_to(self.folder.parent, target_is_directory=True)
+        for linked in (True, False):
+            if not linked:
+                self.hs['acct1_vdf'].unlink()
+                self.import_unlinked()
+            for name in ('launch.sh', 'app.apk'):
+                self.inactive_launcher(alias, name)
+                self.assertTrue((alias / self.package / name).samefile(self.folder / name))
+                before = snapshot_tree(self.home)
+                with self.subTest(linked=linked, name=name), self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                    self.check()
+                self.assertEqual(snapshot_tree(self.home), before)
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_alias_retargeted_at_publish_with_unchanged_shortcut(self):
+        alias = self.home / 'Game Library'
+        unrelated = self.home / 'Elsewhere' / self.package
+        unrelated.mkdir(parents=True)
+
+        def retarget(stream):
+            alias.unlink()
+            alias.symlink_to(self.folder.parent, target_is_directory=True)
+
+        self.before_publish = retarget
+        for name in ('launch.sh', 'app.apk'):
+            (unrelated / name).write_bytes(b'unrelated')
+            alias.symlink_to(unrelated.parent, target_is_directory=True)
+            self.inactive_launcher(alias, name, relative=name == 'app.apk')
+            plan = self.check()
+            with self.subTest(name=name), self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                self.apply(plan)
+            self.assertTrue((alias / self.package / name).samefile(self.folder / name))
+            self.assertEqual(self.apk.read_bytes(), self.old)
+            self.assertFalse(list(self.folder.glob('*.bak')))
+            self.assertFalse(list(self.folder.glob('.update-*')))
+            alias.unlink()
+
+    def test_unresolved_alias_blocks_but_unrelated_literal_can_update(self):
+        alias = self.home / 'Other Games'
+        unrelated = self.home / 'Elsewhere' / self.package
+        alias.symlink_to(unrelated.parent, target_is_directory=True)
+        self.inactive_launcher(alias, 'launch.sh')
+        with self.assertRaises(server.Failure):
+            self.check()
+        self.index.assert_not_called()
+        unrelated.mkdir(parents=True)
+        launcher = unrelated / 'launch.sh'
+        launcher.write_text('touch "$HOME/should-not-run"')
+        self.apply(self.check())
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertEqual(launcher.read_text(), 'touch "$HOME/should-not-run"')
+        self.assertFalse((self.home / 'should-not-run').exists())
+
+    def test_ambiguous_embedded_launcher_is_not_executed(self):
+        alias = self.home / 'Games'
+        alias.symlink_to(self.folder.parent, target_is_directory=True)
+        other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
+        other.parent.mkdir(parents=True)
+        options = f"""-c 'touch "$HOME/should-not-run"; bash "{alias / self.package}/launch.sh" --option'"""
+        other.write_bytes(build_shortcuts_vdf([dict(appid=3200000119, name='Game', exe='"/bin/bash"',
+                                                    start_dir=f'"{self.home}"', launch_options=options)]))
+        with self.assertRaisesRegex(server.Failure, "Can't verify"):
+            self.check()
+        self.index.assert_not_called()
+        self.assertFalse((self.home / 'should-not-run').exists())
+
     def test_disable_while_hashing_blocks_index(self):
         remote = frame_import_update._remote
 

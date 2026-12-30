@@ -27,7 +27,7 @@ def clear_plans():
         _plans.clear()
 
 
-# No paths or commands from the shortcut, the index or the client. Pin the directory
+# Shortcut paths are only inspected for ownership. Pin the package directory
 # before staging, then check the live Steam state and the original bytes at publish.
 _REMOTE = existing.REMOTE_IDENTITY + r'''
 import fcntl, stat, sys, tempfile
@@ -54,6 +54,46 @@ def state():
     require([p for p in os.listdir() if p.lower().endswith(".apk")] == ["app.apk"])
     return {p: stamp(p) if os.path.lexists(p) else None for p in ("app.apk", "launch.sh", "instance.id")}
 
+def literal_path(path):
+    for prefix in ("~", "$HOME", "${HOME}"):
+        if path == prefix or path.startswith(prefix + "/"):
+            return HOME + path[len(prefix):]
+    return path
+
+def check_shortcut_paths(sc, files):
+    # Only the headset can resolve directory links, which can change without
+    # changing shortcuts.vdf. Inspect literal arguments, never run the command.
+    for field in (sc["exe"], sc["launch_options"]):
+        if "launch.sh" not in field and "app.apk" not in field:
+            continue
+        try:
+            words = shlex.shlex(field, posix=True, punctuation_chars=True)
+            words.whitespace_split = True
+            words.commenters = ""
+            for word in words:
+                arg = re.sub(r"^[\w-]+=", "", word)
+                if os.path.basename(arg) not in ("launch.sh", "app.apk"):
+                    # A path embedded in a shell expression is not a verified
+                    # unrelated file. Do not interpret the expression to find out.
+                    if re.search(r"""(?:^|[/\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
+                        raise ValueError
+                    continue
+                path = literal_path(arg)
+                if not os.path.isabs(path):
+                    start = literal_path(sc["start_dir"].strip().strip("\"'"))
+                    if not os.path.isabs(start):
+                        raise ValueError
+                    path = os.path.join(start, path)
+                # Let the filesystem traverse symlinks and '..' in order.
+                st = os.stat(path)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError
+                for name in ("launch.sh", "app.apk"):
+                    if files[name] and [st.st_dev, st.st_ino] == files[name][:2]:
+                        sys.exit("This folder also belongs to another Steam account. Use its original installer.")
+        except (OSError, ValueError):
+            sys.exit("Can't verify another Steam account's launcher. Use the app's original installer.")
+
 def verify():
     before = state()
     sha = digest("app.apk")
@@ -65,6 +105,10 @@ def verify():
     if errors:
         sys.exit("Can't verify all Steam shortcuts. Use the app's original installer.")
     require(hashlib.sha256(json.dumps([cef, accounts, shortcuts], sort_keys=True).encode()).hexdigest() == steam)
+    for account, rows in shortcuts.items():
+        if account != cef["active_account"]:
+            for sc in rows:
+                check_shortcut_paths(sc, before)
     require(before == state())
     return [before, sha]
 
