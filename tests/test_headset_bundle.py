@@ -259,6 +259,58 @@ assert not os.path.exists(shim_dir), shim_dir
                 self.assertNotEqual(run.returncode, 0)
                 self.assertIn('Incomplete headset bundle', run.stderr)
 
+    def test_fresh_install_drops_old_shortcut_consent_before_start_but_update_keeps_it(self):
+        # An older companion removes the unit, bundle and receipt, leaving
+        # the browser profile and the newer shortcut preference behind.
+        base = self.work / '.local/share/frame-control/headset'
+        flag = base / 'bar-shortcut.enabled'
+        profile = base / 'profile' / 'Preferences'
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(b'keep')
+        flag.touch()
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w:gz') as archive:
+            for name, data in [('ui/server.py', secrets.token_bytes(2048)),
+                               ('ui/frame_headset_runtime.py', b'# fixture'),
+                               (WRAPPER, b'#!/bin/sh\nexit 99\n')]:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o755 if name == WRAPPER else 0o644
+                archive.addfile(info, io.BytesIO(data))
+        payload = raw.getvalue()
+        digest = hashlib.sha256(payload).hexdigest()
+        starts = []
+
+        def fake_run(args, **kwargs):
+            if args[:3] == ['systemctl', '--user', 'start']:
+                starts.append(flag.is_file())
+                (base / 'state.json').write_bytes(b'{}')
+            elif args[:3] == ['systemctl', '--user', 'stop']:
+                (base / 'state.json').unlink(missing_ok=True)
+            elif args[:2] != ['systemctl', '--user']:
+                self.assertEqual(args[1:], ['--showdashboard', 'valve.steam.desktopgame.2001947813'])
+            return subprocess.CompletedProcess(args, 0, '', '')
+
+        # Redirect the upload into this test's private home. Run the actual
+        # install, ownership and restart logic with no external processes.
+        script = frame_headset.APPLY.replace("'/tmp/frame-control-headset-'", "str(home/'frame-control-headset-')")
+        self.assertNotEqual(script, frame_headset.APPLY)
+        for action in ('install', 'update', 'close', 'open', 'remove'):
+            token = secrets.token_hex(12)
+            if action in ('install', 'update'):
+                (self.work / ('frame-control-headset-' + token)).write_bytes(payload)
+            with patch.object(Path, 'home', return_value=self.work), patch('platform.machine', return_value='aarch64'), \
+                    patch.object(sys, 'argv', ['-', action, token, digest]), patch.object(subprocess, 'run', fake_run), \
+                    patch('sys.stdout', new=io.StringIO()):
+                exec(script, {})
+            if action == 'install':
+                self.assertEqual(starts, [False], 'shortcut enabled at fresh service start')
+                self.assertFalse(flag.exists(), 'fresh install inherited an earlier opt-in')
+                flag.touch()  # The user explicitly opts in again.
+        self.assertEqual(starts, [False, True, True])
+        self.assertFalse(flag.exists(), 'remove left the shortcut enabled')
+        self.assertEqual(profile.read_bytes(), b'keep')
+
     def test_install_refuses_missing_wrapper_before_upload(self):
         calls = []
 

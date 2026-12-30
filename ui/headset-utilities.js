@@ -25,7 +25,7 @@
   const panel = root.querySelector('#headsetMetrics');
   const status = root.querySelector('#headsetMetricsStatus');
   const grid = root.querySelector('#headsetMetricsGrid');
-  let timer = null, request = null, generation = 0, previous = null;
+  let timer = null, request = null, previous = null;
   const active = () => !panel.hidden && !document.hidden;
   const number = value => typeof value === 'number' && Number.isFinite(value);
   const display = value => Number.isInteger(value) ? String(value) : value.toFixed(1);
@@ -89,30 +89,44 @@
     card('Memory in use', valid ? `${Math.round(memory.usedBytes / memory.totalBytes * 100)}%` : 'Unavailable',
       valid ? [`${(memory.usedBytes / 1073741824).toFixed(1)} of ${(memory.totalBytes / 1073741824).toFixed(1)} GiB`] : []);
   }
-  function cancelTimer() { clearTimeout(timer); timer = null; }
-  function schedule() { cancelTimer(); if (active() && !request) timer = setTimeout(refresh, 5000); }
-  function refresh() {
+  function stopPolling() {
+    clearTimeout(timer);
+    request?.abort();
+    request = null;
+    previous = null;
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (active()) timer = setTimeout(refresh, 5000);
+  }
+  async function refresh() {
     if (!active() || request) return;
-    const version = generation;
+    const controller = new AbortController();
+    request = controller;
     status.textContent = 'Updating readings…';
-    const timeout = setTimeout(() => {
-      if (active() && version === generation) status.textContent = 'Readings are taking too long. Waiting for the Frame…';
+    timer = setTimeout(() => {
+      if (request !== controller) return;
+      stopPolling();
+      grid.replaceChildren();
+      status.textContent = 'Readings are taking too long. Retrying…';
+      schedule();
     }, 8000);
-    request = Promise.resolve().then(() => api('/api/headset/metrics'));
-    request.then(data => {
-      if (!active() || version !== generation) return;
+    try {
+      const data = await api('/api/headset/metrics', undefined, controller.signal);
+      if (!active() || request !== controller) return;
       render(data);
       status.textContent = `Read-only · Updated ${new Date().toLocaleTimeString()}`;
-    }).catch(() => {
-      if (!active() || version !== generation) return;
+    } catch {
+      if (!active() || request !== controller) return;
       grid.replaceChildren();
       previous = null;
       status.textContent = 'Metrics could not be loaded. Retrying…';
-    }).finally(() => {
-      clearTimeout(timeout);
-      request = null;
-      if (active() && version !== generation) refresh(); else schedule();
-    });
+    } finally {
+      if (request === controller) {
+        request = null;
+        schedule();
+      }
+    }
   }
   open.addEventListener('click', () => {
     if (!panel.hidden) { close.click(); return; }
@@ -121,23 +135,16 @@
     panel.scrollIntoView({block: 'start'});
     close.focus({preventScroll: true});
     open.setAttribute('aria-expanded', 'true');
-    previous = null;
-    generation++;
-    status.textContent = 'Loading readings…';
     refresh();
   });
   close.addEventListener('click', () => {
     panel.hidden = true;
     open.setAttribute('aria-expanded', 'false');
-    previous = null;
-    generation++;
-    cancelTimer();
+    stopPolling();
     open.focus();
   });
   document.addEventListener('visibilitychange', () => {
-    previous = null;
-    generation++;
-    cancelTimer();
-    if (active()) { status.textContent = 'Loading readings…'; refresh(); }
+    stopPolling();
+    if (active()) refresh();
   });
 })();

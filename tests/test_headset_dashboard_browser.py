@@ -27,13 +27,16 @@ class DashboardBrowser(unittest.TestCase):
         self.assertIsNotNone(result, run.stderr[-2000:])
         self.assertEqual(html.unescape(result.group(1)), 'PASS')
 
-    def test_metrics_refresh_error_and_pause(self):
-        fixture = (ROOT / 'tests/page/headset_metrics.html').read_text()
-        script = (ROOT / 'ui/headset-utilities.js').read_text()
-        self.check_page(fixture.replace('__METRICS_SCRIPT__', script))
-
-    def test_shortcut_favourites_panel_reopen_and_store(self):
-        document = (ROOT / 'ui/headset.html').read_text().split('refresh();refreshGames();')[0]
+    def dashboard(self):
+        document = (ROOT / 'ui/headset.html').read_text(encoding='utf-8').split('refresh();refreshGames();')[0]
         document = document.replace('<head>', """<head><meta http-equiv="Content-Security-Policy"
             content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">""")
-        self.check_page(document + '</script>' + (ROOT / 'tests/page/headset_plugins.html').read_text())
+        return document + '</script>'
+
+    def test_metrics_refresh_error_and_pause(self):
+        fixture = (ROOT / 'tests/page/headset_metrics.html').read_text(encoding='utf-8')
+        script = (ROOT / 'ui/headset-utilities.js').read_text(encoding='utf-8')
+        self.check_page(self.dashboard() + fixture.replace('__METRICS_SCRIPT__', script))
+
+    def test_shortcut_favourites_panel_reopen_and_store(self):
+        self.check_page(self.dashboard() + (ROOT / 'tests/page/headset_plugins.html').read_text(encoding='utf-8'))

@@ -205,6 +205,9 @@ try:
         if action == 'update':
             systemd('stop','frame-control-headset.service')
             bundle.rename(old)
+        else:
+            # Older companions removed the panel but left this preference behind.
+            (base/'bar-shortcut.enabled').unlink(missing_ok=True)
         try:
             stage.rename(bundle)
             unit.write_text('[Unit]\nDescription=Frame Control headset panel\nAfter=gamescope-session.target steamvr.service\n'
