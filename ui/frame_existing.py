@@ -387,7 +387,8 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
+# Shared with the final Steam identity check in frame_import_release.
+REMOTE_STEAM_PROBE = r'''
 import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
@@ -772,6 +773,8 @@ def _cef_probe():
         return {"running": False}
 
 
+'''
+REMOTE_PROBE_BODY = REMOTE_STEAM_PROBE + r'''
 def _list_apk_entries(folder):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):

@@ -430,10 +430,13 @@ test('imported native app: checks on request, updates only what was confirmed, a
     launcher: { method: 'steam_shortcut', appid: 3200000301, target: '~/frameplayerx/frameplayerx.sh' }, launch_supported: true };
   const calls = [], prompts = [];
   let accept = false;
+  const headset_id = '1234567890abcdef';
   const found = { token: 'plan', current: '1.0.0', available: 'v1.1.0', folder: '~/frameplayerx', host: 'github.com',
+    publisher_name: 'FramePlayerX', source: 'https://example.org/fpx.json', file: 'player.zip',
     size: 81209110, backup: '~/frameplayerx.frame-control-backup', message: 'FramePlayerX v1.1.0 is available' };
   let check = async () => found;
   const { f, storeUI } = setup(async (path, body) => {
+    if (!body) return { items: [{ ...base, update: null }], target: { headset_id } };
     calls.push(body);
     return body.action === 'check-release' ? check() : { message: 'Updated' };
   }, message => { prompts.push(message); return accept; });
@@ -443,7 +446,7 @@ test('imported native app: checks on request, updates only what was confirmed, a
     closest(sel) { return sel === '[data-imp]' ? this : null; },
   } });
 
-  storeUI.importedApps = [{ ...base, update: null }];
+  await storeUI.loadImported();
   storeUI.openInstalledImported(base.id);
   assert.doesNotMatch(body(), /data-imp="update"/);
 
@@ -454,10 +457,11 @@ test('imported native app: checks on request, updates only what was confirmed, a
   assert.equal(calls.length, 0);
   await click();
   assert.deepEqual(calls.map(b => b.action), ['check-release']);
+  assert.equal('link' in calls[0], false);
   for (const part of [/1\.0\.0/, /v1\.1\.0/, /github\.com \(81 MB\)/, /~\/frameplayerx\n/, /frame-control-backup/]) assert.match(prompts[0], part);
   accept = true;
   await click();
-  assert.deepEqual(calls.at(-1), { action: 'apply-release', id: base.id, token: 'plan' });
+  assert.deepEqual(calls.at(-1), { action: 'apply-release', id: base.id, headset_id, token: 'plan' });
 
   check = async () => ({ message: 'FramePlayerX 1.1.0 is up to date' });
   await click();
@@ -481,4 +485,88 @@ test('imported native app: checks on request, updates only what was confirmed, a
   await waiting;
   assert.equal(prompts.length, 2);
   assert.equal(calls.filter(b => b.action === 'apply-release').length, 1);
+});
+
+async function moonDetails(check, { mobile = false } = {}) {
+  const headset = '1234567890abcdef';
+  const item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Moon', kind: 'shortcut', category: 'shortcut', status: 'ready',
+    launcher: { method: 'steam_shortcut', appid: 3200000302, target: '~/Moon/run.sh' }, launch_supported: true,
+    update: { builtin: false, link: 'https://apps.example.org/moon.json' } };
+  const calls = [], prompts = [];
+  const { f, storeUI } = setup(async (_path, body) => {
+    if (!body || body.action === 'refresh') return { items: [item], target: { headset_id: headset } };
+    calls.push(body);
+    return body.action === 'check-release' ? check() : { message: 'Done' };
+  }, message => { prompts.push(message); return true; });
+  f.context.document.body.classList = f.el('body').classList;
+  f.context.document.body.classList.toggle('mobile', mobile);
+  const open = async () => {
+    await storeUI.loadImported();
+    storeUI.openInstalledImported(item.id);
+  };
+  await open();
+  const field = f.el('importedUpdateLink');
+  field.value = item.update.link;
+  const edit = value => {
+    field.value = value;
+    const event = { target: field };
+    field.oninput?.(event);
+  };
+  const click = imp => f.listeners['body-click']({ target: {
+    dataset: { imp, impId: item.id, name: item.name },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  } });
+  return { open, edit, click, calls, prompts, headset, html: () => f.el('installedDetailBody').innerHTML };
+}
+
+test('native check and apply identify the headset displayed in details', async () => {
+  const page = await moonDetails(() => ({ token: 'plan', current: '1.0.0', available: '2.0.0',
+    folder: '~/Moon', backup: '~/Moon.frame-control-backup', host: 'github.com' }));
+  await page.click('update');
+  assert.deepEqual(page.calls.map(b => [b.action, b.headset_id]),
+    [['check-release', page.headset], ['apply-release', page.headset]]);
+});
+
+test('native confirmation identifies the checked publisher link and archive', async () => {
+  const page = await moonDetails(() => ({ token: 'plan', current: '1.0.0', available: '2.0.0', publisher_name: 'Moon',
+    folder: '~/Moon', backup: '~/Moon.frame-control-backup', host: 'github.com',
+    source: 'https://apps.example.org/moon.json', file: 'moon-aarch64.zip' }));
+  await page.click('update');
+  assert.match(page.prompts[0], /Moon/);
+  assert.ok(page.prompts[0].includes(page.headset));
+  assert.match(page.prompts[0], /apps\.example\.org\/moon\.json/);
+  assert.match(page.prompts[0], /moon-aarch64\.zip/);
+});
+
+test('refresh preserves a publisher link edited before the first check', async () => {
+  const page = await moonDetails();
+  page.edit('https://apps.example.org/new.json');
+  await page.click('refresh');
+  assert.match(page.html(), /value="https:\/\/apps\.example\.org\/new\.json"/);
+});
+
+test('finishing an earlier check preserves the latest edit', async () => {
+  const pending = deferred();
+  const page = await moonDetails(() => pending.promise);
+  const waiting = page.click('update');
+  page.edit('');
+  pending.resolve({ token: 'stale', available: '2.0.0' });
+  await waiting;
+  assert.equal(page.prompts.length, 0);
+  assert.match(page.html(), /id="importedUpdateLink"[^>]*value=""/);
+});
+
+test('a removed reference leaves no publisher draft behind on reimport', async () => {
+  const page = await moonDetails(() => ({ message: 'Up to date' }));
+  page.edit('https://apps.example.org/draft.json');
+  await page.click('update');
+  await page.click('remove');
+  await page.open();
+  assert.match(page.html(), /value="https:\/\/apps\.example\.org\/moon\.json"/);
+});
+
+test('phone details do not offer a desktop-only native update', async () => {
+  const page = await moonDetails(undefined, { mobile: true });
+  assert.match(page.html(), /data-imp="refresh"/);
+  assert.doesNotMatch(page.html(), /importedUpdateLink|data-imp="update"/);
 });

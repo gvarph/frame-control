@@ -1096,6 +1096,8 @@
     const androidPending = new Set();
     const importedPending = new Set();
     const importedLinks = new Map();  // typed update links, kept when the details are drawn again
+    let detailHeadset = null;
+    const linkKey = (headset, id) => `${headset}:${id}`;
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1172,6 +1174,9 @@
       const item = importedApps.find(x => x.id === id);
       if (!item) return;
       installedImportedId = id;
+      detailHeadset = importedMeta.target?.headset_id;
+      const draft = linkKey(detailHeadset, id);
+      const canUpdate = item.update && detailHeadset && !doc.body.classList?.contains("mobile");
       installedPackage = null;
       const name = item.name || item.id;
       const pending = importedPending.has(id);
@@ -1202,26 +1207,36 @@
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
-          ${item.update ? `<h3>Updates</h3>
-          ${item.update.builtin ? "" : `<label>Publisher's install link <input type="text" id="importedUpdateLink" value="${esc(importedLinks.get(id) ?? item.update.link)}" placeholder="frame-control://install?manifest=…" autocomplete="off" spellcheck="false"></label>`}
+          ${canUpdate ? `<h3>Updates</h3>
+          ${item.update.builtin ? "" : `<label>Publisher's install link <input type="text" id="importedUpdateLink" value="${esc(importedLinks.get(draft) ?? item.update.link)}" placeholder="frame-control://install?manifest=…" autocomplete="off" spellcheck="false"></label>`}
           <p class="hint">${item.update.builtin ? "Checks the publisher's latest release." : "Copy the address of the publisher's Install with Frame Control button."} Nothing is downloaded until you confirm.</p>
           <div class="detail-actions"><button type="button" data-imp="update" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Check for updates"}</button></div>` : ""}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
+        if (canUpdate && !item.update.builtin) {
+          $("importedUpdateLink").oninput = e => importedLinks.set(draft, e.target.value);
+        }
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
     async function updateImportedApp(id, name, generation) {
+      const headset_id = detailHeadset;
+      if (!headset_id || headset_id !== importedMeta.target?.headset_id) return;
+      const draft = linkKey(headset_id, id);
       const field = importedApps.find(x => x.id === id)?.update?.builtin ? null : $("importedUpdateLink");
-      const link = field?.value.trim() || "";
-      if (field) importedLinks.set(id, link);
-      const found = await act(`Check ${name} for updates`, () => api("/api/imported", { action: "check-release", id, link }));
-      if (!found?.token || generation !== shared.devGen) return;
+      const request = { action: "check-release", id, headset_id };
+      if (field) {
+        request.link = field.value.trim();
+        importedLinks.set(draft, request.link);
+      }
+      const found = await act(`Check ${name} for updates`, () => api("/api/imported", request));
+      if (!found?.token || generation !== shared.devGen || headset_id !== importedMeta.target?.headset_id
+          || (field && importedLinks.get(draft)?.trim() !== request.link)) return;
       const size = found.size ? ` (${Math.max(1, Math.round(found.size / 1e6))} MB)` : "";
-      if (!confirmFn(`Update ${name}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nDownload from: ${found.host}${size}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files you added to the folder are kept. The previous version is kept in ${found.backup}, replacing any older backup there.`)) return;
-      await runJob(`Update ${name}`, `import-update:${id}`, () => api("/api/imported", { action: "apply-release", id, token: found.token }));
+      if (!confirmFn(`Update ${name} on Frame ${headset_id}?\n\nInstalled version: ${found.current || "unknown"}\nNew version: ${found.available || "unknown"}\nPublisher's app: ${found.publisher_name}\nInstall link: ${found.source}\nDownload from: ${found.host}${size}\nFile: ${found.file}\nFolder on the Frame: ${found.folder}\n\nClose the app first. Files missing from the download are kept. The previous version goes in ${found.backup}, replacing the last unchanged backup.`)) return;
+      await runJob(`Update ${name}`, `import-update:${id}`, () => api("/api/imported", { action: "apply-release", id, headset_id, token: found.token }));
     }
 
     function renderImportedShortcuts(titles) {
@@ -1469,6 +1484,7 @@
         importedSeq++;
         importedApps = Array.isArray(res.items) ? res.items : importedApps;
         if (res.target) importedMeta.target = res.target;
+        for (const id of ids) importedLinks.delete(linkKey(importedMeta.target?.headset_id, id));
         const dirty = getTabDirty();
         if (dirty) dirty.imported = false;
         closeExistingImport();
@@ -2031,6 +2047,7 @@
                 if (res && actionGeneration === shared.devGen) {
                   importedSeq++;
                   importedApps = importedApps.filter(x => x.id !== id);
+                  importedLinks.delete(linkKey(importedMeta.target?.headset_id, id));
                   if (installedImportedId === id) { installedImportedId = null; $("installedDetail")?.close(); }
                   if (androidLoaded) renderLibrary();
                   else renderImportedShortcuts();

@@ -1471,6 +1471,7 @@ def android(body):
 # ---- Universal reference import for externally sideloaded apps --------------
 
 server_ssh.register_route_hook(frame_existing.clear_scans)
+server_ssh.register_route_hook(frame_import_release.clear_plans)
 
 
 def _active_device_id():
@@ -1521,9 +1522,9 @@ def imported_action(body):
     dev_id = _active_device_id()
     try:
         if action == "check-release":
-            return frame_import_release.check(body["id"], body.get("link"), device_id=dev_id)
+            return frame_import_release.check(body["id"], body.get("headset_id"), body.get("link"), device_id=dev_id)
         if action == "apply-release":
-            plan = frame_import_release.take(body.get("token"), body["id"])
+            plan = frame_import_release.take(body.get("token"), body["id"], body.get("headset_id"))
             return start_job("Update imported app", lambda report: frame_import_release.apply(
                 plan, device_id=_active_device_id(), report=report), progress=True)
         if action == "scan":
