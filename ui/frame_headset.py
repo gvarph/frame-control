@@ -205,10 +205,12 @@ try:
         if action == 'update':
             systemd('stop','frame-control-headset.service')
             bundle.rename(old)
-        else:
-            # Older companions removed the panel but left this preference behind.
-            (base/'bar-shortcut.enabled').unlink(missing_ok=True)
         try:
+            # Older companions leave the flag behind even after reinstalling.
+            # Only a panel with the shortcut module could have opted in.
+            previous_shortcut = old / 'ui/frame_headset_shortcut.py'
+            if action == 'install' or previous_shortcut.is_symlink() or not previous_shortcut.is_file():
+                (base/'bar-shortcut.enabled').unlink(missing_ok=True)
             stage.rename(bundle)
             unit.write_text('[Unit]\nDescription=Frame Control headset panel\nAfter=gamescope-session.target steamvr.service\n'
               '[Service]\nType=simple\nExecStart=/usr/bin/python3 -I -u '+str(bundle/'ui/frame_headset_runtime.py')+'\n'

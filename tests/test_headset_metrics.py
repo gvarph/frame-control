@@ -1,7 +1,7 @@
 """Fixture-only tests for headset metrics; no device access."""
 import sandbox  # noqa: F401
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 import tempfile
 import unittest
@@ -29,7 +29,8 @@ class HeadsetMetrics(unittest.TestCase):
         # Windows disallows colons in directory names. Only translate at the
         # fixture boundary so the probe still sees Linux IIO paths and globs.
         def local_path(path):
-            return self.root / str(path).lstrip('/').replace('iio:device', 'iio-device')
+            relative = str(path).replace('\\', '/').lstrip('/')
+            return self.root / relative.replace('iio:device', 'iio-device')
 
         for path, content in files.items():
             node = local_path(path)
@@ -61,6 +62,17 @@ class HeadsetMetrics(unittest.TestCase):
         self.assertEqual(result['fans'], [{'label': 'frame_fan', 'rpm': 0}])
         self.assertEqual(result['memory'], {'usedBytes': 6291456, 'totalBytes': 8388608})
         json.dumps(result, allow_nan=False)
+
+    def test_windows_fan_parent_paths_preserve_label_and_driver_fallback(self):
+        self.fixture({'/sys/class/hwmon/hwmon3/name': 'frame_fan',
+                      '/sys/class/hwmon/hwmon3/fan1_input': '0',
+                      '/sys/class/hwmon/hwmon3/fan2_input': '1200',
+                      '/sys/class/hwmon/hwmon3/fan2_label': 'Auxiliary'})
+        self.patch(metrics.frame_status, 'battery', return_value=None)
+        # Exercise the backslash parent plus slash suffix even on Linux.
+        with mock.patch.object(metrics, 'Path', PureWindowsPath):
+            self.assertEqual(metrics.snapshot()['fans'], [{'label': 'frame_fan', 'rpm': 0},
+                                                          {'label': 'Auxiliary', 'rpm': 1200}])
 
     def test_unavailable_and_invalid_readings(self):
         self.fixture({'/sys/class/thermal/thermal_zone1/temp': '999999999',
