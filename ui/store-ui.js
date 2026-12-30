@@ -2257,6 +2257,9 @@
           if (test && !confirmFn(`Install and test ${app.title}?\n\nFrame Control starts it in the headset (twice if it has game data to add), `
             + "watches it for about 30 seconds and records whether it ran.")) return;
           b.disabled = true;
+          // Only the clicked button changed. Reconcile this row on the next
+          // poll even if the start fails before any poll sees the job.
+          metaView?.jobs.set("meta:" + app.id, "starting");
           const r = await runJob(`${test ? "Install and test" : "Install"} ${app.title} from Meta`, "meta:" + app.id,
             () => api("/api/meta", { action: "install", app: app.id, test, allowDowngrade: $("metaOlder").checked }),
             j => {

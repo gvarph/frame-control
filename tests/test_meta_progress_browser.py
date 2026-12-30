@@ -35,11 +35,14 @@ class MetaProgress(unittest.TestCase):
             id, title:'Example '+i, package:'org.example.app'+(i === 1 ? 0 : i)
           }));
           let reply, polled, inventory, release, inventoryReads = 0;
+          let failStart = false, recoverLibrary;
           async function api(url, body) {
             if (url === '/api/meta' && !body) return {connected:true};
+            if (url === '/api/meta?library=1' && recoverLibrary) return recoverLibrary();
             if (url.startsWith('/api/meta?library=1')) return {connected:true, apps:structuredClone(apps)};
             if (url === '/api/meta') {
               requests.push(body);
+              if (failStart) { failStart = false; throw Error('Start failed'); }
               return {job:body.app || 'test', queued:body.action === 'install'};
             }
             if (url === '/api/queue') return {jobs:[]};
@@ -131,6 +134,29 @@ class MetaProgress(unittest.TestCase):
           await tick(3, {done:true, error:'Job failed'});
           check(notices.some(m=>m.includes('Job failed')) && !buttons(1)[0].disabled && !timers.length, 'error cleanup');
         """)
+
+    def test_failed_start_during_another_install(self):
+        for action in (0, 1):
+            with self.subTest(action=action):
+                self.run_scenario(r"""
+          inventory = {apps:[]};
+          buttons(2)[0].click(); await flush();
+          await tick(3, {stage:'Copy', percent:10});
+          const action = ACTION;
+          failStart = true;
+          recoverLibrary = () => new Promise((resolve, reject) => { release = reject; });
+          buttons(3)[action].click(); await flush();
+          check(release && buttons(3)[action].disabled && notices.some(m=>m.includes('Start failed')), 'pending recovery');
+          await tick(3, {stage:'Copy', percent:20});
+          check(busy(2,false) && bar.value === 20 && [...buttons(3)].every(b=>!b.disabled), 'retry while recovering');
+          buttons(3)[action].click(); await flush();
+          check(requests.length === 3 && requests[2].app === '4' && requests[2].test === !!action, 'retry target');
+          release(Error('Library unavailable')); await flush();
+          check(busy(3,true) && busy(2,false), 'retry survives failed recovery');
+          await tick(3, {done:true, result:{message:'First installed'}});
+          await tick(4, {done:true, result:{message:'Retry installed'}});
+          check(!timers.length && rows[3].textContent.includes('Retry installed'), 'retry completion');
+        """.replace('ACTION', str(action)))
 
     def test_queue_badge_after_overlapping_retest(self):
         for test_row, failed in ((2, False), (2, True), (3, False)):
