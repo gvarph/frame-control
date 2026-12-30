@@ -1094,7 +1094,7 @@
     let androidInFlight = null, importedInFlight = null;
     let latestTitleIds = new Set();
     const androidPending = new Set();
-    const importedPending = new Set();
+    const importedPending = new Map();
     const updateNotices = new Map();
     let importedView = 0;
     const libState = { filter: "all", q: "" };
@@ -1224,19 +1224,21 @@
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
     }
 
-    async function checkImportedUpdate(id) {
+    async function checkImportedUpdate(id, operation) {
       const gen = shared.devGen, headset_id = importedMeta.target?.headset_id;
       const item = importedApps.find(x => x.id === id);
       const view = importedView, scope = updateScope(item);
       const liveItem = () => importedApps.find(x => x.id === id);
-      const sameTarget = () => scope === updateScope(liveItem());
+      const owns = () => importedPending.get(id) === operation;
+      const sameTarget = () => owns() && scope === updateScope(liveItem());
       const current = () => sameTarget() && view === importedView && $("installedDetail")?.open && installedImportedId === id;
       if (!item?.can_check_update || !headset_id || !current()) return;
       function show(text) {
-        if (gen !== shared.devGen) return;
+        if (!owns() || gen !== shared.devGen) return;
         updateNotices.set(id, { scope, text });
         if (current()) openInstalledImported(id);
       }
+      let applying = false;
       show("Checking F-Droid…");
       try {
         const plan = await api("/api/imported", { action: "check-update", id, headset_id });
@@ -1249,12 +1251,21 @@
         const prompt = `Update ${plan.package} from F-Droid?\n\nVersion code ${plan.current} → ${plan.available}${plan.version ? " (" + plan.version + ")" : ""}\n\nDownload the APK from F-Droid and replace app.apk in ${item.location || item.android_folder}? The previous APK stays there as a backup. Your launcher and saves stay in place.`;
         if ((!deps.confirm && typeof confirm !== "function") || !confirmFn(prompt)) return show("Update cancelled.");
         if (!current()) return show("Check again to review the update.");
+        applying = true;
         show("Downloading and verifying the update…");
         const result = await api("/api/imported", { action: "apply-update", id, headset_id, token: plan.token });
         show(result.message);
-        if (sameTarget() && installedImportedId === id) await refreshImportedApps(null, scope);
+        if (sameTarget()) await refreshImportedApps(id, scope);
       } catch (e) {
         if (!e.stale) show(e.message);
+      } finally {
+        // A route change retires the reply even when it is the same headset.
+        // A device switch clears the operation, so it cannot write a notice.
+        if (owns() && gen !== shared.devGen) {
+          updateNotices.set(id, { scope: updateScope(item, { headset_id }), text: applying
+            ? "Connection changed. Refresh status to check the installed version before trying again."
+            : "Connection changed. Check again for updates." });
+        }
       }
     }
 
@@ -1523,7 +1534,7 @@
       const res = await act("Refresh imported apps", () => api("/api/imported", { action: "refresh" }));
       if (!res || gen !== shared.devGen) return;
       if (update && (seq !== importedSeq || !res.target || !Array.isArray(res.items)
-          || !res.items.some(item => item.id === installedImportedId && updateScope(item, res.target) === update))) return;
+          || !res.items.some(item => item.id === openId && updateScope(item, res.target) === update))) return;
       importedSeq++;
       const dirty = getTabDirty();
       if (dirty) dirty.imported = false;
@@ -1536,7 +1547,7 @@
       };
       if (androidLoaded) renderLibrary();
       else renderImportedShortcuts();
-      if ($("installedDetail")?.open && (openId || installedImportedId)) {
+      if (!update && $("installedDetail")?.open && (openId || installedImportedId)) {
         const targetId = openId || installedImportedId;
         if (importedApps.some(x => x.id === targetId)) openInstalledImported(targetId);
         else $("installedDetail").close();
@@ -2056,13 +2067,14 @@
             if (action === "remove") {
               if (!confirmFn(`Remove ${name} from Frame Control?\n\nOnly the reference in Frame Control is removed. The app, its original launcher, and its saves stay on the Frame.`)) return;
             }
-            importedPending.add(id);
+            const operation = {};
+            importedPending.set(id, operation);
             impBtn.disabled = true;
             const originalLabel = impBtn.textContent;
             if (action === "launch") { impBtn.textContent = "Wait…"; impBtn.ariaBusy = "true"; }
             try {
               if (action === "check-update") {
-                await checkImportedUpdate(id);
+                await checkImportedUpdate(id, operation);
               } else if (action === "refresh") {
                 updateNotices.delete(id);
                 await refreshImportedApps(id);
@@ -2086,14 +2098,14 @@
                 }
               }
             } finally {
-              impBtn.disabled = false;
-              if (action === "launch") { impBtn.textContent = originalLabel; impBtn.ariaBusy = "false"; }
-              if (actionGeneration === shared.devGen) {
+              if (importedPending.get(id) === operation) {
                 importedPending.delete(id);
+                impBtn.disabled = false;
+                if (action === "launch") { impBtn.textContent = originalLabel; impBtn.ariaBusy = "false"; }
                 if (androidLoaded) renderLibrary();
                 else renderImportedShortcuts();
-                if ($("installedDetail")?.open && installedImportedId && importedApps.some(x => x.id === installedImportedId)) {
-                  openInstalledImported(installedImportedId);
+                if ($("installedDetail")?.open && installedImportedId === id && importedApps.some(x => x.id === id)) {
+                  openInstalledImported(id);
                 }
               }
             }

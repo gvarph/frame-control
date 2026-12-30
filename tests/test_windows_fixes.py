@@ -292,10 +292,11 @@ class WindowsArgvBudget(unittest.TestCase):
             return hashlib.sha256(bytes([n])).hexdigest()
 
         target = dict(package="com.a" + "".join(digest(i) for i in range(4))[:250],
-                      headset=digest(4)[:16], steam=digest(5), instance="4294967295")
+                      headset=digest(4)[:16], steam=digest(5), instance="4294967295", shortcut_id=3200000102)
         stamps = {name: [66305, 178963582934563, 4294967296, 1798635123123456789 + i,
                          1798635123987654321 + i, 33261] for i, name in enumerate(("app.apk", "launch.sh", "instance.id"))}
-        plan = dict(file=[stamps, digest(6)], sha256=digest(7), backup="app.apk.2147483647-89abcdef.bak")
+        starts = [[66305, 178963582934563]] * 2  # live and saved shortcut directories
+        plan = dict(file=[stamps, digest(6), starts], sha256=digest(7), backup="app.apk.2147483647-89abcdef.bak")
         with mock.patch.object(android, "ssh", side_effect=["[]", "updated"]) as send, \
                 mock.patch.object(updates.os, "fstat", return_value=mock.Mock(st_size=4 * 1024**3)):
             updates._remote(target)

@@ -46,6 +46,7 @@ class ImportedUpdate(unittest.TestCase):
         apps = fdroid._reduce(raw, {'id': 'fdroid', 'url': 'https://example.invalid/'})
         self.records = apps[self.package]['versions']
         self.account = '111111'
+        self.live_shortcuts = []
         self.device = 'unit-a'
         self.before_publish = lambda stream: None
         self.addCleanup(frame_import_update.clear_plans)
@@ -88,7 +89,7 @@ class ImportedUpdate(unittest.TestCase):
                 self.before_publish(kwargs['stdin'])
         else:
             script = self.synthetic(kwargs.pop('input'))
-        cef = dict(running=True, active_account=self.account, running_appids=[], shortcuts=[])
+        cef = dict(running=True, active_account=self.account, running_appids=[], shortcuts=self.live_shortcuts)
         env = dict(os.environ, HOME=str(self.home), TEST_CEF=json.dumps(cef),
                    PATH=str(self.hs['bin']) + os.pathsep + os.environ['PATH'])
         return subprocess.run([sys.executable, '-I', '-c', script], env=env, **kwargs)
@@ -710,6 +711,73 @@ class ImportedUpdate(unittest.TestCase):
             self.apply(self.check())
         self.assertEqual(self.apk.read_bytes(), b'replaced outside the app')
         self.assertFalse(list(self.folder.glob('*.bak')))
+
+    def active_alias(self, *, live=False, fixed_exe=False):
+        alias = self.home / 'Current'
+        alias.symlink_to(self.folder, target_is_directory=True)
+        copy = self.home / 'Playback'
+        copy.mkdir()
+        for name in ('app.apk', 'launch.sh'):
+            self.assertTrue((alias / name).samefile(self.folder / name))
+            (copy / name).write_bytes((self.folder / name).read_bytes())
+        row = dict(appid=3200000102, name='External VR Game', vr=True,
+                   exe=f'"{self.folder if fixed_exe else alias}/launch.sh"',
+                   start_dir=f'"{self.folder if live else alias}"')
+        if live:
+            self.live_shortcuts = [row]
+        else:
+            self.hs['acct1_vdf'].write_bytes(build_shortcuts_vdf([row]))
+
+        def retarget(stream):
+            alias.unlink()
+            alias.symlink_to(copy, target_is_directory=True)
+
+        return retarget
+
+    def test_active_alias_must_still_resolve_to_launcher_at_publication(self):
+        self.before_publish = self.active_alias()
+        vdf = self.hs['acct1_vdf'].read_bytes()
+        before = snapshot_tree(self.folder)
+        plan = self.check()
+        with self.assertRaises(server.Failure):
+            self.apply(plan)
+        self.assertTrue((self.home / 'Current').samefile(self.home / 'Playback'))
+        self.assertEqual(self.hs['acct1_vdf'].read_bytes(), vdf)
+        self.assertEqual(snapshot_tree(self.folder), before)
+        self.assertEqual((self.home / 'Playback/app.apk').read_bytes(), self.old)
+
+    def test_changed_active_alias_blocks_before_download(self):
+        retarget = self.active_alias()
+        plan = self.check()
+        retarget(None)
+        with self.assertRaises(server.Failure):
+            self.apply(plan)
+        self.download.assert_not_called()
+
+    def test_live_shortcut_retarget_blocks_even_if_saved_launcher_still_matches(self):
+        self.before_publish = self.active_alias(live=True)
+        before = snapshot_tree(self.folder)
+        with self.assertRaises(server.Failure):
+            self.apply(self.check())
+        self.assertTrue((self.home / 'Current').samefile(self.home / 'Playback'))
+        self.assertEqual(snapshot_tree(self.folder), before)
+
+    def test_active_working_directory_alone_cannot_change_during_transfer(self):
+        self.before_publish = self.active_alias(fixed_exe=True)
+        before = snapshot_tree(self.folder)
+        with self.assertRaises(server.Failure):
+            self.apply(self.check())
+        self.assertTrue((self.home / 'Current').samefile(self.home / 'Playback'))
+        self.assertEqual(snapshot_tree(self.folder), before)
+
+    def test_stable_active_alias_keeps_shortcut_and_refreshes_version(self):
+        self.active_alias()
+        vdf = self.hs['acct1_vdf'].read_bytes()
+        self.apply(self.check())
+        item, = server.imported_action({'action': 'refresh'})['items']
+        self.assertEqual((item['status'], item['version_code']), ('ready', 211))
+        self.assertEqual(self.hs['acct1_vdf'].read_bytes(), vdf)
+        self.assertEqual((self.home / 'Current/app.apk').read_bytes(), self.new.read_bytes())
 
     def test_wrong_manifest_or_download_hash_leaves_original(self):
         self.new.write_bytes(self.old)

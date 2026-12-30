@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { workspaceFixture, StoreUI } = require('./workspace_fixture.cjs');
+const { workspaceFixture, StoreUI, html, ConnectionUI } = require('./workspace_fixture.cjs');
+const wizard = require('../ui/setup-wizard.js');
 
 const deferred = () => {
   let resolve, reject;
@@ -667,3 +668,146 @@ for (const stage of ['check-update', 'apply-update']) {
     assert.equal(run.calls.filter(b => b.action === 'apply-update').length, stage === 'check-update' ? 0 : 1);
   });
 }
+
+function importedClick(f, id, imp = 'check-update') {
+  return f.listeners['body-click']({ target: {
+    dataset: { imp, impId: id },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+}
+
+const reader = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Reader', package: 'org.example.reader', version_code: 210,
+  can_check_update: true, launch_supported: true, status: 'ready' };
+const readerOffer = { current: 210, available: 211, package: reader.package, token: 'reader-plan' };
+
+for (const when of ['apply', 'refresh', 'apply with a managed app open']) {
+  test(`changing Details during ${when} keeps the original app's version and backup together`, async () => {
+    const other = { ...reader, id: 'imp_bbbbbbbbbbbbbbbb', name: 'Other', package: 'org.example.other' };
+    const target = { headset_id: 'aaaaaaaaaaaaaaaa' };
+    const apply = deferred(), refresh = deferred(), started = deferred();
+    const { f, storeUI } = setup(async (path, body) => {
+      if (path === '/api/android') return { apps: [{ package: 'org.example.managed', label: 'Managed' }],
+        imported: [{ ...reader }, other], imported_meta: { target } };
+      if (body.action === 'check-update') return readerOffer;
+      if (body.action === 'apply-update') { if (when !== 'refresh') started.resolve(); return apply.promise; }
+      if (body.action === 'refresh') { started.resolve(); return refresh.promise; }
+      assert.fail(body.action);
+    });
+    await storeUI.loadAndroid();
+    storeUI.openInstalledImported(reader.id);
+    const done = importedClick(f, reader.id);
+    if (when === 'refresh') apply.resolve({ message: 'Updated. Backup old.bak.' });
+    await started.promise;
+    const dialog = f.el('installedDetail'), details = f.el('installedDetailBody');
+    dialog.close();
+    if (when.includes('managed')) storeUI.openInstalledApp('org.example.managed');
+    else storeUI.openInstalledImported(other.id);
+    const displayed = details.innerHTML;
+    apply.resolve({ message: 'Updated. Backup old.bak.' });
+    refresh.resolve({ items: [{ ...reader, version_code: 211 }, { ...other, name: 'Changed elsewhere' }], target });
+    await done;
+    assert.equal(dialog.open, true);
+    assert.equal(details.innerHTML, displayed);
+    dialog.close();
+    storeUI.openInstalledImported(reader.id);
+    assert.match(details.innerHTML, /old\.bak/);
+    assert.match(details.innerHTML, /code 211/);
+  });
+}
+
+async function routeUpdate(t, action) {
+  const started = deferred(), pending = deferred(), next = deferred(), calls = [], prompts = [];
+  const { f, storeUI } = setup(null, message => { prompts.push(message); return true; });
+  const c = f.context;
+  let device = { id: 'unit-a', alias: 'unit-a', name: 'First' }, status, version = 210;
+  const response = data => ({ ok: true, json: async () => data });
+  c.fetch = async (path, opts) => {
+    if (path === '/api/devices') return response({ devices: [], networks: [], kinds: {} });
+    if (path === '/api/status') return status ? status.promise : response({ hostname: 'unit', games: [], flatpaks: [] });
+    const target = { headset_id: device.id === 'unit-a' ? 'aaaaaaaaaaaaaaaa' : 'bbbbbbbbbbbbbbbb' };
+    const items = [{ ...reader, version_code: version }];
+    if (path === '/api/android') return response({ apps: [], imported: items, imported_meta: { target } });
+    assert.equal(path, '/api/imported');
+    const body = JSON.parse(opts.body);
+    calls.push([opts.headers['X-Frame-Device'], body.action]);
+    if (device.id === 'unit-b') return next.promise;
+    if (body.action === action) { started.resolve(); return pending.promise; }
+    if (body.action === 'check-update') return response(readerOffer);
+    if (body.action === 'refresh') return response({ items, target });
+    assert.fail(body.action);
+  };
+  // The page marks both successful replies and transport errors stale on a route change.
+  f.run('const UI_KEY="test";' + html.slice(html.indexOf('const HEADSET_FREE ='), html.indexOf('// What a panel shows')));
+  const ui = ConnectionUI.mount({ document: c.document, window: c.window, location: c.location,
+    $: f.el, esc: c.esc, api: c.api, shared: f.shared, startPolling: false, bind: false,
+    hooks: { clearStoreOnSwitch: () => storeUI.clearOnSwitch() } });
+  t.after(() => ui.destroy());
+  const event = (phase, attempt, route) => ui.onConnection({ device, phase, attempt, route_generation: route,
+    now: 0, devices_rev: 1, status_id: phase === 'connected' ? 'status-' + attempt : null, via: { host: '192.0.2.10' } });
+  event('connected', 1, 1);
+  await ui.refresh();
+  await storeUI.loadAndroid();
+  storeUI.openInstalledImported(reader.id);
+  const done = importedClick(f, reader.id);
+  await started.promise;
+  const gen = f.shared.devGen;
+  f.el('installedDetail').close();
+  return { f, storeUI, pending, done, next, calls, prompts, response,
+    async reconnect(mode) {
+      if (mode === 'switch') device = { id: 'unit-b', name: 'Second' };
+      if (mode === 'setup') {
+        c.window.frameSetupWizard = wizard.mount({ document: { getElementById: f.el }, api: c.api });
+        await ui.openSetupWizard('unit-a', { autoDiscover: false });
+        status = deferred();
+        const reading = ui.refresh();
+        event('connecting', 2, 1);
+        c.window.frameSetupWizard.close();
+        status.resolve(response({ hostname: 'old' }));
+        status = null;
+        await reading;
+      }
+      event('connected', 2, mode === 'setup' ? 1 : 2);
+      await ui.refresh();
+      assert.ok(f.shared.devGen > gen);
+      version = mode !== 'switch' && action === 'apply-update' ? 211 : 210;
+      await storeUI.loadAndroid();
+      storeUI.openInstalledImported(reader.id);
+    },
+  };
+}
+
+for (const mode of ['setup', 'route']) {
+  for (const action of ['check-update', 'apply-update']) {
+    test(`same-headset ${mode} change during ${action} releases controls and allows recovery`, async t => {
+      const run = await routeUpdate(t, action);
+      await run.reconnect(mode);
+      if (action === 'apply-update' && mode === 'setup') run.pending.reject(new Error('Transport lost'));
+      else run.pending.resolve(run.response(action === 'check-update' ? readerOffer : { message: 'Old success' }));
+      await run.done;
+      assert.equal(run.storeUI.importedPending.size, 0);
+      assert.equal(run.prompts.length, action === 'check-update' ? 0 : 1);
+      const body = run.f.el('installedDetailBody').innerHTML;
+      assert.doesNotMatch(body, /disabled|Old success|Checking F-Droid|Downloading and verifying/);
+      assert.match(body, action === 'apply-update' ? /role="status">[^<]*refresh status/i : /role="status">[^<]*check again/i);
+      if (action === 'apply-update') assert.match(body, /code 211/);
+      await importedClick(run.f, reader.id, 'refresh');
+      assert.deepEqual(run.calls.at(-1), ['unit-a', 'refresh']);
+    });
+  }
+}
+
+test('late Apply cannot unlock a newer operation for the same ID after a device switch', async t => {
+  const run = await routeUpdate(t, 'apply-update');
+  await run.reconnect('switch');
+  const newer = importedClick(run.f, reader.id);
+  assert.deepEqual(run.calls.at(-1), ['unit-b', 'check-update']);
+  run.pending.resolve(run.response({ message: 'Old success' }));
+  await run.done;
+  assert.equal(run.storeUI.importedPending.has(reader.id), true);
+  assert.match(run.f.el('installedDetailBody').innerHTML, /Checking F-Droid/);
+  run.next.resolve(run.response({ message: 'No newer version here.' }));
+  await newer;
+  assert.equal(run.storeUI.importedPending.size, 0);
+  assert.match(run.f.el('installedDetailBody').innerHTML, /No newer version here/);
+  assert.doesNotMatch(run.f.el('installedDetailBody').innerHTML, /Old success|before trying again/);
+});

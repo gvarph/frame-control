@@ -139,6 +139,30 @@ def check_shortcut_paths(sc, files):
         if base is not None:
             os.close(base)
 
+def linked_launcher(cef, shortcuts):
+    if shortcut_id is None:
+        return []
+    # Shortcut text can stay identical while a parent link changes. Check
+    # both Steam's live view and its saved shortcut when they supply an Exe.
+    starts = []
+    for rows in (cef["shortcuts"], shortcuts.get(cef["active_account"], [])):
+        for sc in rows:
+            if str(sc.get("appid")) != str(shortcut_id) or not sc.get("exe"):
+                continue
+            exe = literal_path(_unquote_steam_field(sc["exe"]))
+            start = literal_path(_unquote_steam_field(sc.get("start_dir")))
+            if start:
+                require(os.path.isabs(start))
+                st = os.stat(start)
+                require(stat.S_ISDIR(st.st_mode))
+                starts.append([st.st_dev, st.st_ino])
+            else:
+                starts.append(None)
+            path = os.path.join(start, exe)
+            require(os.path.isabs(path) and os.path.samefile(path, "launch.sh"))
+    require(starts)
+    return starts
+
 def verify():
     before = state()
     sha = digest("app.apk")
@@ -154,8 +178,9 @@ def verify():
         if account != cef["active_account"]:
             for sc in rows:
                 check_shortcut_paths(sc, before)
+    starts = linked_launcher(cef, shortcuts)
     require(before == state())
-    return [before, sha]
+    return [before, sha, starts]
 
 def apply():
     if shutil.disk_usage(".").free < required:
@@ -263,6 +288,7 @@ def _live(item_id, headset, device):
             raise ConflictError("This folder also belongs to another Steam account. Use its original installer.")
     steam = [probe['cef'], probe['steam_accounts'], probe['vdf_shortcuts']]
     return dict(package=package, headset=headset, instance=item.get('compat_id'),
+                shortcut_id=item['launcher'].get('appid'),
                 steam=hashlib.sha256(json.dumps(steam, sort_keys=True).encode()).hexdigest()), code
 
 
