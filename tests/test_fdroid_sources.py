@@ -523,6 +523,14 @@ class Repositories(unittest.TestCase):
         old = cache.stat().st_mtime - fdroid.MAX_AGE - 1
         fdroid.os.utime(str(cache), (old, old))
 
+    def test_update_check_never_uses_expired_index_after_failed_refresh(self):
+        source = self.add()
+        self.expire(source)
+        self.corrupt = 'index-v2.json'
+        with self.assertRaisesRegex(SourceError, 'SHA-256'):
+            fdroid.update_versions(source, 'org.example.app')
+        self.assertNotIn(source['id'], fdroid._refreshing)
+
     def test_expired_index_served_stale_while_refreshing(self):
         source = self.add()
         self.expire(source)

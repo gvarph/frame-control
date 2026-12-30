@@ -1,0 +1,223 @@
+"""Explicit in-place updates of imported, single-APK Lepton folders."""
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import threading
+import time
+
+from apk_sources import fdroid, search
+import frame_android
+import frame_existing as existing
+from frame_existing import ConflictError
+
+_plans = {}
+_lock = threading.Lock()
+CHANGED = "The headset, account or app changed. Refresh status and check again."
+UNVERIFIED = "Can't verify this APK and its signing certificate in F-Droid. Use its original installer."
+
+
+def clear_plans():
+    with _lock:
+        _plans.clear()
+
+
+# No paths or commands from the shortcut, the index or the client. Pin the directory
+# before staging, then check the live Steam state and the original bytes at publish.
+_REMOTE = existing.REMOTE_IDENTITY + r'''
+import fcntl, stat, sys, tempfile
+
+def require(ok):
+    if not ok:
+        sys.exit("The app or headset changed, or the app is running. Close it and check again.")
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+def stamp(path):
+    s = os.lstat(path)
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == os.getuid())
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_mode]
+
+def state():
+    require(_headset_id() == headset and os.getcwd() == folder and os.path.realpath(folder) == folder)
+    require(not any(os.path.lexists(p) for p in ("meta.json", "update-recovery.json", ".frame-update-backup")))
+    require([p for p in os.listdir() if p.lower().endswith(".apk")] == ["app.apk"])
+    return {p: stamp(p) if os.path.lexists(p) else None for p in ("app.apk", "launch.sh", "instance.id")}
+
+def verify():
+    before = state()
+    sha = digest("app.apk")
+    if instance:
+        running = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=5)
+        require(not running.returncode and "lepton-steamlaunch-" + instance not in running.stdout.split())
+    cef = _cef_probe()
+    accounts, shortcuts, errors = _read_vdf_accounts()
+    require(not errors and hashlib.sha256(json.dumps([cef, accounts, shortcuts], sort_keys=True).encode()).hexdigest() == steam)
+    require(before == state())
+    return [before, sha]
+
+def apply():
+    if shutil.disk_usage(".").free < required:
+        sys.exit("Free up space on the headset, then check again.")
+    with tempfile.NamedTemporaryFile(dir=".", prefix=".update-", delete=False) as staged:
+        path = os.path.basename(staged.name)
+        try:
+            shutil.copyfileobj(sys.stdin.buffer, staged, 1024 * 1024)
+            staged.flush()
+            os.fsync(staged.fileno())
+            os.fchmod(staged.fileno(), expected[0]["app.apk"][-1] & 0o666)
+            uploaded = stamp(path)
+            require(os.path.samefile(path, staged.fileno()) and digest(path) == replacement)
+            require(verify() == expected and stamp(path) == uploaded)
+            # Never overwrite an existing backup. The original stays live until rename.
+            os.link("app.apk", backup, follow_symlinks=False)
+            try:
+                os.replace(path, "app.apk")
+            except OSError:
+                if os.path.samefile(backup, "app.apk"):
+                    os.unlink(backup)
+                raise
+        finally:
+            if os.path.lexists(path) and os.path.samefile(path, staged.fileno()):
+                os.unlink(path)
+
+def run():
+    require(PKG_RE.fullmatch(package) and _headset_id() == headset)
+    os.chdir(folder)
+    lock = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if replacement:
+        require(state() == expected[0])
+        apply()
+        print("updated")
+    else:
+        print(json.dumps(verify()))
+
+folder = os.path.join(ANDROID_DIR, package)
+try:
+    run()
+except (OSError, subprocess.TimeoutExpired):
+    sys.exit("Can't read or update the APK. Check free space and refresh status.")
+'''
+
+
+def _remote(target, plan=None, stream=None):
+    params = dict(target, expected=plan and plan['file'], replacement=plan and plan['sha256'],
+                  backup=plan and plan['backup'])
+    if stream is not None:
+        params['required'] = frame_android.headset_space_required(os.fstat(stream.fileno()).st_size)
+    script = ''.join(f'{key} = {value!r}\n' for key, value in params.items()) + _REMOTE
+    cmd = 'python3 -I -c ' + shlex.quote(script)
+    if stream is None:
+        return json.loads(frame_android.ssh(cmd, timeout=120))
+    try:
+        if frame_android.ssh(cmd, timeout=600, stdin=stream).strip() == 'updated':
+            return
+    except frame_android.FrameError as exc:
+        raise ConflictError(f"{exc} Refresh status before trying again.") from exc
+    raise ConflictError("Couldn't confirm the update. Refresh status before trying again.")
+
+
+def _live(item_id, headset, device):
+    probe = existing.probe_frame()
+    if not existing._valid_headset_id(headset) or probe.get('headset_id') != headset:
+        raise ConflictError(CHANGED)
+    saved = existing.saved_items_for(headset, device)
+    item = next((x for x in existing.reconcile_items(saved, probe) if x['id'] == item_id), None)
+    if not item or item['kind'] not in ('android_shortcut', 'android_unlinked'):
+        raise ConflictError("Use the app's original installer to check for updates.")
+    package, code = item.get('package'), item.get('version_code')
+    report = existing.analyze_probe(probe)
+    candidate = next((c for c in report['candidates'] if c['id'] == item_id), None)
+    if not item.get('can_check_update') or not existing._candidate_identity_matches(item, candidate):
+        raise ConflictError(CHANGED)
+    if report['steam_account_state'] != 'active' or probe.get('vdf_errors'):
+        raise ConflictError("Open Steam on the headset to confirm the active account and check again.")
+    # An unlinked folder on this account can still belong to another Steam account.
+    folder = f"{probe['home']}/Applications/Android/{package}"
+    for account, shortcuts in probe['vdf_shortcuts'].items():
+        if account != report['steam_account'] and any(existing._shortcut_in_dir(
+                sc, existing._shortcut_check_lookup(probe['shortcut_checks'], sc), folder,
+                home=probe['home'], home_aliases=probe['home_aliases']) for sc in shortcuts):
+            raise ConflictError("This folder also belongs to another Steam account. Use its original installer.")
+    steam = [probe['cef'], probe['steam_accounts'], probe['vdf_shortcuts']]
+    return dict(package=package, headset=headset, instance=item.get('compat_id'),
+                steam=hashlib.sha256(json.dumps(steam, sort_keys=True).encode()).hexdigest()), code
+
+
+def _source():
+    module, source = search.resolve('fdroid')
+    if module is not fdroid or not source.get('builtin') or not source.get('enabled'):
+        raise ConflictError("Enable F-Droid in Sources to check for updates.")
+    return source
+
+
+def _select(source, package, code, sha):
+    versions = fdroid.update_versions(source, package)
+    if not versions or any(type(v.get('version_code')) is not int for v in versions):
+        raise ConflictError(UNVERIFIED)
+    latest = max(v['version_code'] for v in versions)
+    current = [v for v in versions if v['version_code'] == code and v.get('sha256') == sha]
+    choices = [v for v in versions if v['version_code'] == latest]
+    if (len(current) != 1 or len(choices) != 1 or not isinstance(current[0].get('signer'), str)
+            or not re.fullmatch('[a-f0-9]{64}', current[0]['signer'])
+            or current[0]['signer'] != choices[0].get('signer')
+            or not isinstance(choices[0].get('sha256'), str)
+            or not re.fullmatch('[a-f0-9]{64}', choices[0]['sha256'])):
+        raise ConflictError(UNVERIFIED)
+    return choices[0]
+
+
+def check(item_id, headset, device):
+    target, code = _live(item_id, headset, device)
+    source = _source()
+    state = _remote(target)
+    version = _select(source, target['package'], code, state[1])
+    latest = version['version_code']
+    if latest <= code:
+        return {'message': f'No newer compatible version on F-Droid (installed code {code}).'}
+    token = secrets.token_urlsafe(24)
+    with _lock:
+        if len(_plans) >= 16:
+            _plans.pop(next(iter(_plans)))
+        _plans[token] = dict(created=time.monotonic(), device=device, id=item_id, target=target, file=state,
+                             current=code, available=latest, sha256=version['sha256'],
+                             backup=f'app.apk.{code}-{secrets.token_hex(4)}.bak')
+    return dict(token=token, package=target['package'], current=code, available=latest,
+                version=existing._clean_text(version.get('version'), 64), message='F-Droid has a newer version.')
+
+
+def apply(item_id, headset, device, token):
+    with _lock:
+        plan = _plans.pop(token, None) if isinstance(token, str) else None
+    if (not plan or plan['id'] != item_id or plan['device'] != device or plan['target']['headset'] != headset
+            or time.monotonic() - plan['created'] > existing.SCAN_TTL):
+        raise ConflictError("This update check expired. Check again.")
+    target, code = _live(item_id, headset, device)
+    if target != plan['target'] or code != plan['current'] or _remote(target) != plan['file']:
+        raise ConflictError(CHANGED)
+    source = _source()
+    version = _select(source, target['package'], code, plan['file'][1])
+    if version['version_code'] != plan['available'] or version['sha256'] != plan['sha256']:
+        raise ConflictError(CHANGED)
+    fetched = fdroid.download(source, target['package'], plan['available'])
+    if not fetched.get('verified') or fetched.get('sha256') != plan['sha256']:
+        raise ConflictError(UNVERIFIED)
+    info = frame_android.apk_info(fetched['apk'])
+    if info['package'] != target['package'] or info.get('version_code') != plan['available']:
+        raise ConflictError(UNVERIFIED)
+    frame_android.check_installable(info)
+    with frame_android._install_lock, existing._store_lock:
+        _source()  # It may have been disabled during the download.
+        if _live(item_id, headset, device) != (target, code):
+            raise ConflictError(CHANGED)
+        with open(fetched['apk'], 'rb') as stream:
+            _remote(target, plan, stream)
+    return {'message': f"Updated app.apk. The previous file is saved as {plan['backup']}."}

@@ -1095,6 +1095,7 @@
     let latestTitleIds = new Set();
     const androidPending = new Set();
     const importedPending = new Set();
+    let updateNotice = null;
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1189,23 +1190,57 @@
       if (item.package) facts.push(["Package", item.package]);
       if (item.flatpak_id) facts.push(["Flatpak ID", item.flatpak_id]);
       if (item.devkit_id) facts.push(["Devkit ID", item.devkit_id]);
-      if (item.version) facts.push(["Version", item.version]);
+      if (item.version || item.version_code) facts.push(["Version", [item.version, item.version_code && `code ${item.version_code}`].filter(Boolean).join(" · ")]);
       if (item.steam_account) facts.push(["Steam account", `#${item.steam_account}`]);
       if (item.location) facts.push(["Location on Frame", item.location]);
-      const notes = [item.status_detail, ...(item.notes || [])].filter(Boolean);
+      const canCheck = item.can_check_update && importedMeta.target?.headset_id;
+      const notes = [item.status_detail, ...(canCheck ? [] : item.notes || [])].filter(Boolean);
+      const notice = updateNotice?.id === id ? updateNotice.text : "";
       if ($("installedDetailBody")) {
-        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference · original files unchanged</span><h2 id="installedTitle">${esc(name)}</h2>
+        $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference</span><h2 id="installedTitle">${esc(name)}</h2>
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
           <div class="row">
             ${canOpen ? `<button class="play" data-imp="launch" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? 'disabled aria-busy="true"' : ""}>${pending ? "Wait…" : "Open"}</button>` : ""}
             <button type="button" class="small" data-imp="refresh" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Refresh status</button>
           </div>
           ${notes.map(n => `<p class="hint">${esc(n)}</p>`).join("")}
+          ${canCheck ? `<h3>APK updates</h3>
+            <button type="button" data-imp="check-update" data-imp-id="${esc(id)}" ${pending ? "disabled" : ""}>Check F-Droid for updates</button>
+            <p class="hint" role="status">${esc(notice || "Fetches the signed F-Droid index if needed. Only downloading an update tells F-Droid which app you chose.")}</p>` : ""}
           <h3>Reference details</h3><dl class="facts">${facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
           <h3>Reference management</h3><div class="detail-actions"><button type="button" class="danger" data-imp="remove" data-imp-id="${esc(id)}" data-name="${esc(name)}" ${pending ? "disabled" : ""}>Remove reference…</button></div>
           <p class="hint">Removing this reference deletes only the entry in Frame Control. The app, its original launcher, and its saves stay untouched on the Frame.</p>`;
       }
       if ($("installedDetail") && !$("installedDetail").open) $("installedDetail").showModal();
+    }
+
+    async function checkImportedUpdate(id) {
+      const gen = shared.devGen, headset_id = importedMeta.target?.headset_id;
+      const item = importedApps.find(x => x.id === id);
+      const current = () => gen === shared.devGen && headset_id === importedMeta.target?.headset_id
+        && $("installedDetail")?.open && installedImportedId === id;
+      if (!item || !headset_id || !current()) return;
+      function show(text) {
+        updateNotice = { id, text };
+        openInstalledImported(id);
+      }
+      show("Checking F-Droid…");
+      try {
+        const plan = await api("/api/imported", { action: "check-update", id, headset_id });
+        if (!current()) return;
+        if (!plan.token) return show(plan.message);
+        if (plan.package !== item.package || plan.current !== item.version_code) return show("The app changed. Refresh status and check again.");
+        const prompt = `Update ${plan.package} from F-Droid?\n\nVersion code ${plan.current} → ${plan.available}${plan.version ? " (" + plan.version + ")" : ""}\n\nDownload the APK from F-Droid and replace app.apk in ${item.location || item.android_folder}? The previous APK stays there as a backup. Your launcher and saves stay in place.`;
+        if ((!deps.confirm && typeof confirm !== "function") || !confirmFn(prompt)) return show("Update cancelled.");
+        if (!current()) return;
+        show("Downloading and verifying the update…");
+        const result = await api("/api/imported", { action: "apply-update", id, headset_id, token: plan.token });
+        if (gen !== shared.devGen) return;
+        updateNotice = { id, text: result.message };
+        await refreshImportedApps();
+      } catch (e) {
+        if (current() && !e.stale) show(e.message);
+      }
     }
 
     function renderImportedShortcuts(titles) {
@@ -1710,6 +1745,7 @@
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
+      updateNotice = null;
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
@@ -2008,7 +2044,10 @@
             const originalLabel = impBtn.textContent;
             if (action === "launch") { impBtn.textContent = "Wait…"; impBtn.ariaBusy = "true"; }
             try {
-              if (action === "refresh") {
+              if (action === "check-update") {
+                await checkImportedUpdate(id);
+              } else if (action === "refresh") {
+                updateNotice = null;
                 await refreshImportedApps(id);
               } else if (action === "remove") {
                 const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);

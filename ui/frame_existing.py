@@ -381,7 +381,7 @@ REMOTE_HEADSET_ID_SCRIPT = (
     'print(json.dumps({"headset_id": hid}))\n'
 )
 
-REMOTE_PROBE_BODY = r'''
+REMOTE_IDENTITY = r'''
 import base64, glob, hashlib, json, os, posixpath, re, shlex, shutil, socket, struct, subprocess, urllib.request, zlib
 
 RAW_HOME = os.path.normpath(os.path.expanduser("~"))
@@ -766,6 +766,9 @@ def _cef_probe():
         return {"running": False}
 
 
+'''
+
+REMOTE_PROBE_BODY = REMOTE_IDENTITY + r'''
 def _list_apk_entries(folder):
     """Return sorted paths of all .apk files/symlinks directly inside folder (no filename short-circuit)."""
     if not folder or not os.path.isdir(folder) or os.path.islink(folder) or not _inside_home(folder):
@@ -793,6 +796,7 @@ def _apk_meta(apk_path):
             "package": info.get("package"),
             "label": info.get("label"),
             "version": info.get("version"),
+            "version_code": info.get("version_code"),
             "vr": bool(info.get("vr")),
         }
     except Exception:
@@ -852,6 +856,7 @@ def _scan_android_dirs():
             "is_symlink": is_link,
             "escapes_home": escapes,
             "apk_count": len(apk_candidates),
+            "standard_apk": apk_candidates == [os.path.join(full, "app.apk")],
             "apk": apk_info,
             "instance": inst,
             "has_launch_sh": (not escapes) and os.path.isfile(os.path.join(full, "launch.sh")),
@@ -3412,6 +3417,18 @@ def reconcile_items(saved_items, probe):
                 status_label = "Missing on Frame"
                 status_detail = "Original app is no longer detected on this Frame. Refresh or remove this reference."
 
+        if item.get("kind") in ("android_shortcut", "android_unlinked") and status in ("ready", "reference_only"):
+            folder = unmanaged_by_folder.get(item.get("android_folder")) or {}
+            apk = folder.get("apk") or {}
+            if apk.get("package") and apk["package"] == item.get("package"):
+                item["version"] = _clean_text(apk.get("version"), 64)
+                code = item["version_code"] = apk.get("version_code")
+                item["can_check_update"] = bool(
+                    folder.get("standard_apk") and not folder.get("has_invalid_meta")
+                    and folder.get("folder") == item["package"] and not running
+                    and (method == "none" or launcher.get("target") == f"~/Applications/Android/{item['package']}/launch.sh")
+                    and type(code) is int and code > 0
+                )
         item.update(
             imported=True,
             running=running,

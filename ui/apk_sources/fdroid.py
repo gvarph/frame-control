@@ -500,7 +500,14 @@ def _reduce(path, source):
                 for v in compatible[pkg]:
                     original = files.get(v['name']) or {}
                     file_meta = original.get('file') if isinstance(original.get('file'), dict) else {}
-                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added'))))
+                    # Only bind a signer to the exact file covered by the signed v2 index.
+                    manifest = original.get('manifest')
+                    signer = manifest.get('signer') if isinstance(manifest, dict) else None
+                    hashes = signer.get('sha256') if isinstance(signer, dict) else None
+                    single = (hashes[0] if isinstance(hashes, list) and len(hashes) == 1
+                              and isinstance(hashes[0], str) and file_meta.get('sha256') == v.get('sha256') else None)
+                    versions.append(dict(v, size=file_meta.get('size'), updated=_date(original.get('added')),
+                                         signer=single))
                 versions.sort(key=lambda v: (v['version_code'], v['abis'] == ['arm64-v8a']), reverse=True)
                 latest = versions[0]
                 images = _images(meta, source['url'])
@@ -625,7 +632,7 @@ def _source_lock(source_id):
         return _load_locks.setdefault(source_id, threading.Lock())
 
 
-def _load(source, force=False, auth=None):
+def _load(source, force=False, auth=None, *, allow_stale=True):
     """auth: a login to use instead of the saved one (while adding, before anything is saved)."""
     if not isinstance(source.get('id'), str) or not re.fullmatch(r'[a-z0-9-]+', source['id']):
         raise SourceError('invalid source id')
@@ -633,7 +640,7 @@ def _load(source, force=False, auth=None):
     auth = auth or _login(source)
     cache = frame_host.cache_dir('apk-sources', source['id'] + '.json')
     found = None if force else _cached(source, cache)
-    if found:
+    if found and (allow_stale or not found[2]):
         if found[2]:  # expired: serve it now, marked stale, and refresh without blocking anyone
             _stale.add(source['id'])
             _refresh_later(source)
@@ -794,6 +801,18 @@ def details(source, entry_id):
     if not isinstance(entry_id, str) or entry_id not in apps:
         raise SourceError('app has no Lepton-compatible version in this repository')
     return apps[entry_id]
+
+
+def update_versions(source, entry_id):
+    """Wait for a fresh signed index. Older caches lack the signer for each build."""
+    if not source.get('enabled'):
+        raise SourceError('repository is disabled')
+    apps, _ = _load(source, allow_stale=False)
+    versions = apps.get(entry_id, {}).get('versions', [])
+    if versions and 'signer' not in versions[0]:
+        apps, _ = _load(source, force=True)
+        versions = apps.get(entry_id, {}).get('versions', [])
+    return versions
 
 
 def download(source, entry_id, version_code=None):

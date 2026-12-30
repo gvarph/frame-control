@@ -424,3 +424,45 @@ test('simultaneous A+B account saves render distinct account labels, guard Open,
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_1111111111111111'), false);
   assert.equal(storeUI.importedApps.some(x => x.id === 'imp_2222222222222222'), true);
 });
+
+test('imported app checks F-Droid only on request and applies only the confirmed plan on the same headset', async () => {
+  const item = { id: 'imp_aaaaaaaaaaaaaaaa', kind: 'android_shortcut', package: 'org.example.reader',
+    android_folder: 'org.example.reader', name: 'Reader', version_code: 7, can_check_update: true, status: 'ready', category: 'android' };
+  const calls = [], prompts = [];
+  const target = { headset_id: 'aaaaaaaaaaaaaaaa' };
+  let accept = false, check = () => ({ current: 7, available: 9, package: item.package, token: 'plan' });
+  const { f, storeUI } = setup(async (path, body) => {
+    if (!body || body.action === 'refresh') return { items: [item], target };
+    calls.push(body);
+    if (body.action === 'check-update') return check();
+    if (body.action === 'apply-update') return { message: 'Updated app.apk' };
+    assert.fail(body.action);
+  }, message => { prompts.push(message); return accept; });
+  await storeUI.loadImported();
+  storeUI.openInstalledImported(item.id);
+  assert.match(f.el('installedDetailBody').innerHTML, /Check F-Droid/);
+  assert.equal(calls.length, 0);
+  const click = () => f.listeners['body-click']({ target: {
+    dataset: { imp: 'check-update', impId: item.id, name: item.name },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  await click();
+  assert.deepEqual(calls.map(b => b.action), ['check-update']);
+  assert.match(prompts[0], /org.example.reader/);
+  assert.match(prompts[0], /7.*9/);
+  assert.match(prompts[0], /app.apk/);
+  accept = true;
+  await click();
+  assert.deepEqual(calls.at(-1), { action: 'apply-update', id: item.id, ...target, token: 'plan' });
+  check = () => ({ message: 'No newer compatible version.' });
+  await click();
+  assert.match(f.el('installedDetailBody').innerHTML, /No newer compatible version/);
+  const pending = deferred();
+  check = () => pending.promise;
+  const waiting = click();
+  f.shared.devGen++;
+  pending.resolve({ current: 7, available: 10, package: item.package, token: 'stale' });
+  await waiting;
+  assert.equal(prompts.length, 2);
+  assert.equal(calls.filter(b => b.action === 'apply-update').length, 1);
+});
