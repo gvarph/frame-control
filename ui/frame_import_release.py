@@ -320,6 +320,40 @@ def identity(path, files=None):
     return [st.st_dev, st.st_ino, stat.S_IMODE(st.st_mode),
             hashlib.sha256(repr(sorted(inventory.items())).encode()).hexdigest()]
 
+leftovers = []
+
+def remove_directory(name, device, inode, parent=None):
+    """Only adjust disposable directories. Never chmod files or follow symlinks."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino, st.st_uid) != (device, inode, os.getuid()):
+            raise OSError("Unexpected directory")
+        if st.st_mode & 0o700 != 0o700:
+            os.fchmod(fd, 0o700)
+        for child in os.listdir(fd):
+            entry = os.stat(child, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(entry.st_mode):
+                remove_directory(child, device, entry.st_ino, fd)
+            else:
+                os.unlink(child, dir_fd=fd)
+        if not os.path.samestat(st, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+            raise OSError("Directory changed during cleanup")
+        os.rmdir(name, dir_fd=parent)
+    finally:
+        os.close(fd)
+
+def discard(path, expected, *, backup=False):
+    try:
+        if backup:
+            require(identity(path) == expected, COLLISION)
+        remove_directory(path, expected[0], expected[1])
+    except (OSError, RuntimeError, SystemExit):
+        leftovers.append("~/" + os.path.relpath(path, HOME))
+
+def cleanup_notice():
+    return "".join(" Couldn't remove the leftover folder " + path + "." for path in leftovers)
+
 def publish_backup(path, previous, replace):
     require(identity(path) == previous and identity(BACKUP) == replace, COLLISION)
     if replace is None:
@@ -327,8 +361,7 @@ def publish_backup(path, previous, replace):
     else:
         exchange(path, BACKUP)
         # Only delete the unchanged backup we just moved out of the way.
-        if identity(path) == replace:
-            shutil.rmtree(path, ignore_errors=True)
+        discard(path, replace, backup=True)
 
 def backup_record():
     # The marker travels with the new install at the instant of exchange.
@@ -373,7 +406,7 @@ def check_version(staged, before):
 
 def update():
     archive_path = os.path.join(HOME, archive)
-    staged, staging_inode = None, None
+    staging_id = None
     lock = os.open(PARENT, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -391,11 +424,13 @@ def update():
             require(shutil.disk_usage(PARENT).free > size + size // 20 + (256 << 20),
                     "Not enough free space on the Frame. Free some up, then check again.")
             staged = tempfile.mkdtemp(prefix=PREFIX, dir=PARENT)
-            staging_inode = os.lstat(staged).st_ino
+            st = os.lstat(staged)
+            staging_id = (st.st_dev, st.st_ino)
             unpack(z, entries, folders, staged, before)
         check_version(staged, before)
         if (all(p in before and stat.S_ISDIR(before[p][0]) for p in folders)
                 and all(p in before and stat.S_ISREG(before[p][0])
+                        and (before[p][0] & stat.S_IXUSR) == (os.lstat(os.path.join(staged, p)).st_mode & stat.S_IXUSR)
                         and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries)):
             return "same"
         keep_added(entries, folders, before, staged)
@@ -408,6 +443,7 @@ def update():
         require(check_app() == stamp)
         require(not is_running(), "The app is running. Close it, then check again.")
         exchange(staged, ROOT)
+        staging_id = None  # staged now holds the user's previous install
         # The new version is in place. Trouble with the backup mustn't look like a failed update.
         try:
             publish_backup(staged, previous, replace)
@@ -415,22 +451,26 @@ def update():
             return "backup-pending"
         return "updated"
     finally:
-        if staged and os.path.lexists(staged) and os.lstat(staged).st_ino == staging_inode:
-            shutil.rmtree(staged, ignore_errors=True)
+        if staging_id is not None:
+            discard(staged, staging_id)
         os.close(lock)
 
 try:
     if archive:
-        print(json.dumps({"result": update()}))
+        result = update()
+        print(json.dumps({"result": result, "notice": cleanup_notice()}))
     else:
         checked = check_app()
         record, pending = backup_record()
         previous = record["stage"] if record and identity(pending) == record["previous"] else None
         print(json.dumps({"stamp": checked, "version": checked["version"], "pending": previous}))
+except SystemExit as e:
+    sys.exit(str(e) + cleanup_notice())
 except BlockingIOError:
-    sys.exit("This app is already being updated.")
+    sys.exit("This app is already being updated." + cleanup_notice())
 except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as e:
-    sys.exit("Couldn't finish: " + (getattr(e, "strerror", None) or type(e).__name__) + ". Refresh status before you try again.")
+    sys.exit("Couldn't finish: " + (getattr(e, "strerror", None) or type(e).__name__)
+             + ". Refresh status before you try again." + cleanup_notice())
 '''
 BACKUP_SUFFIX = ".frame-control-backup"
 
@@ -579,15 +619,16 @@ def apply(plan, device_id=None, report=lambda stage, percent=None: None):
             frame_android._copy(path, archive)
             report("Installing")
             with existing.publishing_update(plan["id"], plan["revision"], app["headset"], device_id):
-                result = _remote(app, archive, release["sha256"], plan["stamp"], timeout=1800)["result"]
+                response = _remote(app, archive, release["sha256"], plan["stamp"], timeout=1800)
         finally:
             try:
                 frame_android.ssh("rm -f ~/" + shlex.quote(archive), timeout=30)
             except FrameError:
                 pass  # the result above matters more than a leftover in ~/.cache
+    result, notice = response["result"], response.get("notice", "")
     if result == "same":
-        return {"message": f"{name} already has this version. Nothing changed."}
+        return {"message": f"{name} already has this version. Nothing changed." + notice}
     kept = (f"The previous version is in {posixpath.basename(app['root'])}{BACKUP_SUFFIX}, next to it."
             if result == "updated" else "The previous version is in a hidden folder next to the app. "
             "Frame Control will try to finish the backup during the next update.")
-    return {"message": f"Updated {name}{' to ' + plan['available'] if plan['available'] else ''}. {kept}"}
+    return {"message": f"Updated {name}{' to ' + plan['available'] if plan['available'] else ''}. {kept}" + notice}

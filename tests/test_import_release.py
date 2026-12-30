@@ -206,6 +206,122 @@ class ImportedRelease(unittest.TestCase):
         self.apply(self.check())
         self.assertEqual(snapshot_tree(sibling), before)
 
+    def moon_release(self, version):
+        self.manifest["tag"] = "v" + version
+        self.zip = build(version, {"frameplayerx": None}, top="Moon/", exe="run.sh")
+        return self.check(link=OTHER)
+
+    def test_rotation_does_not_strand_read_only_libraries(self):
+        self.import_moon()
+        (self.folder / "run.sh").chmod(0o755)
+        outside = self.home / ".Moon.frame-update-recovered"
+        outside.mkdir()
+        (outside / "mine").write_text("unrelated")
+        (self.folder / "lib/link").symlink_to(outside, target_is_directory=True)
+        outside.chmod(0o500)
+        (self.folder / "lib").chmod(0o500)
+        backup = self.home / "Moon.frame-control-backup"
+        previous = "1.0.0"
+        for version in ("2.0.0", "3.0.0", "4.0.0"):
+            inode = self.folder.stat().st_ino
+            self.assertIn("Updated Moon", self.apply(self.moon_release(version))["message"])
+            self.assertEqual(backup.stat().st_ino, inode)
+            for folder, expected in ((self.folder, version), (backup, previous)):
+                self.assertEqual((folder / "lib/libavcodec.so").read_text(), "codec " + expected)
+                self.assertEqual(stat.S_IMODE((folder / "lib").stat().st_mode), 0o500)
+                self.assertEqual(os.readlink(folder / "lib/link"), str(outside))
+            self.assertEqual((outside / "mine").read_text(), "unrelated")
+            self.assertEqual(stat.S_IMODE(outside.stat().st_mode), 0o500)
+            with self.subTest(version=version):
+                self.assertEqual(list(self.home.glob(".Moon.frame-update-*")), [outside])
+            previous = version
+
+    def test_failed_swaps_remove_only_the_read_only_stage(self):
+        self.import_moon()
+        (self.folder / "lib").chmod(0o500)
+        inode = self.folder.stat().st_ino
+        before = snapshot_tree(self.folder)
+        swap = "        exchange(staged, ROOT)\n"
+        self.assertIn(swap, release._REMOTE)
+        failed = release._REMOTE.replace(swap, "        raise OSError(28, 'No space left on device')\n")
+        for attempt in range(2):
+            with mock.patch.object(release, "_REMOTE", failed), self.assertRaisesRegex(frame_android.FrameError, "No space"):
+                self.apply(self.moon_release("2.0.0"))
+            self.assertEqual(self.folder.stat().st_ino, inode)
+            self.assertEqual(snapshot_tree(self.folder), before)
+            self.assertEqual(stat.S_IMODE((self.folder / "lib").stat().st_mode), 0o500)
+            with self.subTest(attempt=attempt):
+                self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
+
+    def test_failed_swap_removes_stage_with_read_only_root(self):
+        self.import_moon()
+        inode = self.folder.stat().st_ino
+        found = self.moon_release("2.0.0")
+        swap = "        exchange(staged, ROOT)\n"
+        failed = release._REMOTE.replace(swap, "        os.chmod(staged, 0o500)\n        raise OSError(28, 'No space')\n")
+        with mock.patch.object(release, "_REMOTE", failed), self.assertRaisesRegex(frame_android.FrameError, "No space"):
+            self.apply(found)
+        self.assertEqual(self.folder.stat().st_ino, inode)
+        self.assertFalse(list(self.home.glob(".Moon.frame-update-*")))
+
+    def test_failed_swap_never_cleans_a_substituted_stage(self):
+        self.import_moon()
+        swap = "        exchange(staged, ROOT)\n"
+        replacement = ('        os.rename(staged, ROOT + ".moved")\n'
+                       '        os.mkdir(staged)\n'
+                       '        with open(os.path.join(staged, "mine"), "w") as f: f.write("keep")\n'
+                       '        os.chmod(staged, 0o500)\n'
+                       '        raise OSError(28, "No space")\n')
+        with mock.patch.object(release, "_REMOTE", release._REMOTE.replace(swap, replacement)):
+            with self.assertRaisesRegex(frame_android.FrameError, "No space") as error:
+                self.apply(self.moon_release("2.0.0"))
+        unknown, = self.home.glob(".Moon.frame-update-*")
+        self.assertIn(unknown.name, str(error.exception))
+        self.assertEqual((unknown / "mine").read_text(), "keep")
+        self.assertEqual(stat.S_IMODE(unknown.stat().st_mode), 0o500)
+
+    def test_superseded_backup_changed_during_rotation_is_not_discarded(self):
+        self.import_moon()
+        (self.folder / "lib").chmod(0o500)
+        self.apply(self.moon_release("2.0.0"))
+        swap = "        exchange(path, BACKUP)\n"
+        change = '        with open(os.path.join(path, "mine"), "w") as f: f.write("keep")\n'
+        changed = release._REMOTE.replace(swap, swap + change)
+        with mock.patch.object(release, "_REMOTE", changed):
+            message = self.apply(self.moon_release("3.0.0"))["message"]
+        old, = self.home.glob(".Moon.frame-update-*")
+        self.assertIn("Updated Moon", message)
+        self.assertIn(old.name, message)
+        self.assertEqual((old / "mine").read_text(), "keep")
+        self.assertEqual(stat.S_IMODE((old / "lib").stat().st_mode), 0o500)
+        self.assertEqual((self.home / "Moon.frame-control-backup/VERSION").read_text(), "2.0.0\n")
+
+    def test_cleanup_error_reports_leftover_without_masking_outcome(self):
+        self.import_moon()
+        self.apply(self.moon_release("2.0.0"))
+        sync = "        os.sync()\n"
+        swap = "        exchange(staged, ROOT)\n"
+        self.assertIn(sync, release._REMOTE)
+        self.assertIn(swap, release._REMOTE)
+        blocked = release._REMOTE.replace(sync, "        def denied(*a, **kw): raise PermissionError(13, 'Denied')\n"
+                                                "        os.unlink = denied\n")
+        failed = blocked.replace(swap, "        raise OSError(28, 'No space left on device')\n")
+        with mock.patch.object(release, "_REMOTE", failed):
+            with self.assertRaisesRegex(frame_android.FrameError, "No space") as error:
+                self.apply(self.moon_release("3.0.0"))
+        stage, = self.home.glob(".Moon.frame-update-*")
+        with self.subTest("failed before swap"):
+            self.assertIn(stage.name, str(error.exception))
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+        with mock.patch.object(release, "_REMOTE", blocked):
+            message = self.apply(self.moon_release("3.0.0"))["message"]
+        old, = set(self.home.glob(".Moon.frame-update-*")) - {stage}
+        self.assertIn("Updated Moon", message)
+        self.assertIn("Moon.frame-control-backup", message)
+        self.assertEqual((self.folder / "VERSION").read_text(), "3.0.0\n")
+        self.assertEqual((self.home / "Moon.frame-control-backup/VERSION").read_text(), "2.0.0\n")
+        self.assertIn(old.name, message)
+
     def test_backup_name_alone_does_not_authorize_replacement(self):
         sibling = self.home / "frameplayerx.frame-control-backup"
         sibling.mkdir()
@@ -213,6 +329,7 @@ class ImportedRelease(unittest.TestCase):
         self.refuses("backup|folder", lambda: self.apply(self.check()))
 
     def test_interrupted_exchange_keeps_previous_install_through_failed_retry(self):
+        (self.folder / "lib").chmod(0o500)
         previous = snapshot_tree(self.folder)
         swap = "        exchange(staged, ROOT)\n"
         self.assertIn(swap, release._REMOTE)
@@ -220,12 +337,19 @@ class ImportedRelease(unittest.TestCase):
         with mock.patch.object(release, "_REMOTE", crash), self.assertRaises(frame_android.FrameError):
             self.apply(self.check())
         self.assertEqual((self.folder / "VERSION").read_text(), "1.0.0\n")
+        pending, = self.home.glob(".frameplayerx.frame-update-*")
+        inode = pending.stat().st_ino
+        self.assertEqual(stat.S_IMODE((pending / "lib").stat().st_mode), 0o500)
 
         self.zip, self.manifest = build("1.1.0"), {"tag": "v1.1.0"}
         failed = release._REMOTE.replace(swap, "        raise OSError(28, 'No space left on device')\n")
         with mock.patch.object(release, "_REMOTE", failed), self.assertRaises((server.Failure, frame_android.FrameError)):
             self.apply(self.check())
-        self.assertEqual(snapshot_tree(self.home / "frameplayerx.frame-control-backup"), previous)
+        backup = self.home / "frameplayerx.frame-control-backup"
+        self.assertEqual(snapshot_tree(backup), previous)
+        self.assertEqual(backup.stat().st_ino, inode)
+        self.assertEqual(stat.S_IMODE((backup / "lib").stat().st_mode), 0o500)
+        self.assertFalse(list(self.home.glob(".frameplayerx.frame-update-*")))
 
     def test_lost_response_after_publication_explains_how_to_check_the_result(self):
         found = self.check()
@@ -404,12 +528,42 @@ class ImportedRelease(unittest.TestCase):
 
     def test_unknown_installed_version_says_so_and_same_files_change_nothing(self):
         (self.folder / "VERSION").unlink()
+        # extractall() doesn't restore the executable bits supplied by build().
+        for name in ("frameplayerx.sh", "frameplayerx"):
+            (self.folder / name).chmod(0o755)
         self.assertIsNone(self.check()["current"])
         self.zip = build("1.0.0-beta.4", {"VERSION": None})
         found = self.check()
         before = snapshot_tree(self.home)
         self.assertIn("Nothing changed", self.apply(found)["message"])
         self.assertEqual(before, snapshot_tree(self.home))
+
+    def test_unversioned_update_repairs_only_helper_execute_permission(self):
+        self.import_moon()
+        (self.folder / "VERSION").unlink()
+        launcher, helper = self.folder / "run.sh", self.folder / "helper"
+        launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")"\n'
+                            'if test -x ./helper; then exec ./helper; fi\necho "export unavailable"\n')
+        launcher.chmod(0o755)
+        helper.write_text("#!/bin/sh\necho 'export ready'\n")
+        helper.chmod(0o644)
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"export unavailable\n")
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            for path in (launcher, helper):
+                info = zipfile.ZipInfo("Moon/" + path.name)
+                info.external_attr = (stat.S_IFREG | 0o755) << 16
+                z.writestr(info, path.read_bytes())
+        self.zip = out.getvalue()
+        before = snapshot_tree(self.folder)
+        result = self.apply(self.check(link=OTHER))
+        self.assertEqual(snapshot_tree(self.folder), before)
+        self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"export ready\n")
+        self.assertIn("Updated Moon", result["message"])
+        self.assertEqual(stat.S_IMODE((self.home / "Moon.frame-control-backup/helper").stat().st_mode), 0o644)
+        inode = self.folder.stat().st_ino
+        self.assertIn("Nothing changed", self.apply(self.check())["message"])
+        self.assertEqual(self.folder.stat().st_ino, inode)
 
     def test_pasted_link_is_checked_then_remembered(self):
         moved = self.home / "Apps/moon"
@@ -597,6 +751,7 @@ class ImportedRelease(unittest.TestCase):
     def test_identical_files_need_update_only_when_explicit_directory_is_missing(self):
         self.import_moon()
         (self.folder / "VERSION").unlink()
+        (self.folder / "run.sh").chmod(0o755)
         data = build("1.0.0", {"frameplayerx": None, "VERSION": None}, top="Moon/", exe="run.sh")
         self.zip = with_directories(data, "Moon/output/empty")
         before = snapshot_tree(self.folder)
