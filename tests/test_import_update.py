@@ -320,6 +320,69 @@ class ImportedUpdate(unittest.TestCase):
                                                     launch_options=options.format(link=link))]))
         return link
 
+    def test_quoted_home_names_are_also_literal_shortcut_paths(self):
+        decoy = self.home / 'Downloads/Reader.apk'
+        decoy.parent.mkdir(exist_ok=True)
+        decoy.write_bytes(self.old)
+        for linked in (True, False):
+            root = self.home / ('Linked' if linked else 'Unlinked')
+            root.mkdir()
+            (root / 'app.apk').symlink_to(self.apk)
+            if not linked:
+                self.hs['acct1_vdf'].unlink()
+                self.import_unlinked()
+            for name, options in (
+                    ('~', '"~"'),
+                    ('~', '"./~"'),
+                    ('~/Downloads/Reader.apk', 'waitforexitandrun -- "~/Downloads/Reader.apk"'),
+                    ('~/Downloads/Reader.apk', '--input="~/Downloads/Reader.apk"'),
+                    ('$HOME/Downloads/Reader.apk', "waitforexitandrun -- '$HOME/Downloads/Reader.apk'"),
+                    ('${HOME}/Downloads/Reader.apk', "waitforexitandrun -- '${{HOME}}/Downloads/Reader.apk'")):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                lepton = name != '~'
+                target = self.apk if lepton else self.folder / 'launch.sh'
+                link = self.inactive_argument(name, target, options, lepton=lepton, games=root)
+                self.assertTrue(link.samefile(target))
+                self.assertTrue((root / 'app.apk').samefile(self.apk))
+                before = snapshot_tree(self.home)
+                with self.subTest(linked=linked, options=options), self.assertRaises(server.Failure):
+                    self.check()
+                self.assertEqual(snapshot_tree(self.home), before)
+                link.unlink()
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_quoted_home_path_rechecked_before_download_and_publication(self):
+        root = self.home / "Reader Games'"
+        (root / '~').mkdir(parents=True)
+        decoy = self.home / 'Reader.apk'
+        decoy.write_bytes(self.old)
+        unrelated = self.home / 'unrelated'
+        unrelated.write_bytes(b'other')
+        link = self.inactive_argument('~/Reader.apk', unrelated, 'waitforexitandrun -- "~/Reader.apk"',
+                                      lepton=True, games=root)
+        self.assert_retarget_blocked(link, 'app.apk', unrelated)
+        self.assertEqual(decoy.read_bytes(), self.old)
+
+    def test_home_expansion_still_checks_the_expanded_target(self):
+        root = self.home / 'Library'
+        (root / '~').mkdir(parents=True)
+        (self.home / 'Reader.apk').symlink_to(self.apk)
+        unrelated = self.home / 'unrelated'
+        unrelated.write_bytes(b'other')
+        self.inactive_argument('~/Reader.apk', unrelated, 'waitforexitandrun -- ~/Reader.apk',
+                               lepton=True, games=root)
+        with self.assertRaises(server.Failure):
+            self.check()
+        self.index.assert_not_called()
+        (self.home / 'Reader.apk').unlink()
+        (self.home / 'Reader.apk').write_bytes(b'unrelated')
+        (root / '~/Reader.apk').unlink()  # an ordinary home path has no literal counterpart
+        self.apply(self.check())
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertEqual(unrelated.read_bytes(), b'other')
+        self.assertFalse((self.home / 'should-not-run').exists())
+
     def test_literal_equals_paths_block_before_lookup(self):
         root = self.home / 'Library'
         (root / 'Books').mkdir(parents=True)

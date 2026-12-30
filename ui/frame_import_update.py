@@ -89,14 +89,22 @@ def shortcut_arguments(sc):
             else:
                 yield word, "argument"
 
+def shortcut_paths(sc):
+    for arg, kind in shortcut_arguments(sc):
+        expanded = literal_path(arg)
+        # Tokenization has removed the quotes. A home prefix may instead
+        # name a literal entry in StartDir, even a file named just "~".
+        if expanded != arg:
+            yield arg, "literal"
+        yield expanded, kind
+
 def check_shortcut_paths(sc, files):
     # A link can change names or targets without a VDF change. Resolve every
     # literal file on the headset, including bare names relative to StartDir.
     start = literal_path(_unquote_steam_field(sc["start_dir"]))
     base = None
     try:
-        for arg, kind in shortcut_arguments(sc):
-            path = literal_path(arg)
+        for path, kind in shortcut_paths(sc):
             if not os.path.isabs(path):
                 if not os.path.isabs(start):
                     if kind == "option":
@@ -106,13 +114,13 @@ def check_shortcut_paths(sc, files):
                 # an option. Let the filesystem traverse links and '..'.
                 if base is None:
                     base = os.open(start, os.O_RDONLY | os.O_DIRECTORY)
-            if kind != "argument" or ("/" not in arg and arg not in files):
-                # Ordinary options have no directory entry. A dangling
-                # symlink does, so its failed stat must still block.
+            if kind != "argument" or ("/" not in path and path not in files):
+                # A possible literal or option need not exist. A dangling
+                # symlink has an entry, so its failed stat must still block.
                 try:
                     os.lstat(path, dir_fd=base)
                 except FileNotFoundError:
-                    if kind == "argument" and re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
+                    if kind == "argument" and re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", path):
                         raise ValueError  # ambiguous embedded command
                     continue
             st = os.stat(path, dir_fd=base)

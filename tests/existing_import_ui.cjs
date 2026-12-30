@@ -514,3 +514,156 @@ test('closing Details keeps terminal results without reopening or prompting from
   assert.doesNotMatch(body.innerHTML, /Downloading and verifying/);
   assert.equal(prompts, 1);
 });
+
+async function interruptImportedUpdate(stage) {
+  const item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Reader', package: 'org.example.reader',
+    version_code: 210, can_check_update: true, status: 'ready' };
+  const original = { headset_id: 'aaaaaaaaaaaaaaaa' };
+  const offer = { current: 210, available: 211, package: item.package, token: 'offer' };
+  const pending = deferred(), started = deferred(), calls = [], prompts = [];
+  let target = original;
+  const refreshes = [];
+  const { f, storeUI } = setup(async (path, body) => {
+    if (path === '/api/android') {
+      if (target) return { apps: [], imported: [{ ...item }], imported_meta: { target } };
+      return { apps: [], imported: [], imported_error: 'timeout',
+        imported_meta: { target: null, steam_account: null, steam_account_state: 'none', steam_running: null } };
+    }
+    assert.equal(path, '/api/imported');
+    if (body.action === 'refresh') {
+      refreshes.push(target);
+      if (!target) throw new Error('Discovery still unavailable');
+      return { items: [{ ...item }], target };
+    }
+    calls.push(body);
+    if (body.action === stage) { started.resolve(); return pending.promise; }
+    if (body.action === 'check-update') return offer;
+    assert.fail(body.action);
+  }, message => { prompts.push(message); return true; });
+  const dialog = f.el('installedDetail'), details = f.el('installedDetailBody');
+  await storeUI.loadAndroid();
+  storeUI.openInstalledImported(item.id);
+  const done = f.listeners['body-click']({ target: {
+    dataset: { imp: 'check-update', impId: item.id },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  await started.promise;
+  assert.equal(storeUI.importedPending.has(item.id), true);
+  const generation = f.shared.devGen;
+  dialog.close();
+  target = null;
+  await storeUI.loadAndroid();
+  assert.equal(f.shared.devGen, generation);
+  assert.equal(storeUI.importedApps.length, 0);
+  async function reopen(headset = original, version = 210) {
+    target = headset;
+    item.version_code = version;
+    await storeUI.loadAndroid();
+    storeUI.openInstalledImported(item.id);
+    assert.equal(dialog.open, true);
+    assert.equal(storeUI.importedPending.size, 0);
+    const status = details.innerHTML.match(/role="status">([^<]*)</)?.[1];
+    assert.ok(status, 'update status should be visible after recovery');
+    assert.doesNotMatch(status, /Checking F-Droid|Downloading and verifying/);
+    return status;
+  }
+  return { f, storeUI, pending, done, dialog, offer, calls, prompts, refreshes, reopen,
+    async replaceItem() {
+      target = original;
+      item.package = 'org.example.other';
+      item.imported_at = 1234;
+      await storeUI.loadAndroid();
+      storeUI.openInstalledImported(item.id);
+    },
+  };
+}
+
+for (const outcome of ['current', 'offer', 'updated', 'failed']) {
+  test(`same-headset discovery timeout during an imported update retains the ${outcome} result`, async () => {
+    const applying = outcome === 'updated' || outcome === 'failed';
+    const run = await interruptImportedUpdate(applying ? 'apply-update' : 'check-update');
+    if (outcome === 'failed') run.pending.reject(new Error('Connection lost. Refresh status before trying again.'));
+    else if (outcome === 'updated') run.pending.resolve({ message: 'Updated app.apk. Backup saved as old.bak.' });
+    else if (outcome === 'current') run.pending.resolve({ message: 'No newer compatible version.' });
+    else run.pending.resolve(run.offer);
+    await run.done;
+    assert.equal(run.dialog.open, false);
+    assert.equal(run.refreshes.length, 0);
+    assert.equal(run.prompts.length, applying ? 1 : 0);
+    assert.deepEqual(run.calls.map(b => b.action), applying ? ['check-update', 'apply-update'] : ['check-update']);
+    // A second failed listing must not consume the result before the original headset returns.
+    await run.storeUI.loadAndroid();
+    const status = await run.reopen(undefined, outcome === 'updated' ? 211 : 210);
+    if (outcome === 'failed') assert.match(status, /Connection lost.*Refresh status/);
+    if (outcome === 'updated') assert.match(status, /Updated app\.apk.*old\.bak/);
+    if (outcome === 'current') assert.match(status, /No newer compatible version/);
+    if (outcome === 'offer') assert.match(status, /check again/i);
+    assert.equal(run.prompts.length, applying ? 1 : 0);
+  });
+}
+
+test('an older post-update refresh cannot replace a newly discovered reference', async () => {
+  const target = { headset_id: 'aaaaaaaaaaaaaaaa' };
+  const item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Reader', package: 'org.example.reader',
+    version_code: 210, can_check_update: true, status: 'ready' };
+  const started = deferred(), refresh = deferred();
+  let listed = item;
+  const { f, storeUI } = setup(async (path, body) => {
+    if (path === '/api/android') return { apps: [], imported: [listed], imported_meta: { target } };
+    if (body.action === 'check-update') return { current: 210, available: 211, package: item.package, token: 'plan' };
+    if (body.action === 'apply-update') return { message: 'Saved previous APK as old.bak.' };
+    if (body.action === 'refresh') { started.resolve(); return refresh.promise; }
+    assert.fail(body.action);
+  });
+  await storeUI.loadAndroid();
+  storeUI.openInstalledImported(item.id);
+  const done = f.listeners['body-click']({ target: {
+    dataset: { imp: 'check-update', impId: item.id },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  await started.promise;
+  listed = { ...item, name: 'Replacement', package: 'org.example.other', imported_at: 1234 };
+  await storeUI.loadAndroid();
+  refresh.resolve({ items: [{ ...item, version_code: 211 }], target });
+  await done;
+  assert.equal(storeUI.importedApps[0].package, listed.package);
+  assert.match(f.el('installedDetailBody').innerHTML, /Replacement/);
+  assert.doesNotMatch(f.el('installedDetailBody').innerHTML, /old\.bak/);
+});
+
+test('a recovered listing with a different headset ID cannot inherit the previous update notice', async () => {
+  const run = await interruptImportedUpdate('apply-update');
+  run.pending.reject(new Error('Original headset lost. Refresh status before trying again.'));
+  await run.done;
+  const status = await run.reopen({ headset_id: 'bbbbbbbbbbbbbbbb' });
+  assert.doesNotMatch(status, /Original headset lost|Refresh status before trying again/);
+  assert.equal(run.prompts.length, 1);
+});
+
+for (const stage of ['check-update', 'apply-update']) {
+  test(`a new reference reusing the ID during ${stage} gets no old prompt, notice or refresh`, async () => {
+    const run = await interruptImportedUpdate(stage);
+    await run.replaceItem();
+    run.pending.resolve(stage === 'check-update' ? run.offer : { message: 'Updated previous app.' });
+    await run.done;
+    assert.doesNotMatch(await run.reopen(), /Updated previous app|update is available/i);
+    assert.equal(run.refreshes.length, 0);
+    assert.equal(run.prompts.length, stage === 'check-update' ? 0 : 1);
+    assert.equal(run.calls.filter(b => b.action === 'apply-update').length, stage === 'check-update' ? 0 : 1);
+  });
+
+  test(`switching headsets during interrupted ${stage} drops old consent and notices for the same app ID`, async () => {
+    const run = await interruptImportedUpdate(stage);
+    run.f.shared.devGen++;
+    run.storeUI.clearOnSwitch();
+    const other = { headset_id: 'bbbbbbbbbbbbbbbb' };
+    const initial = await run.reopen(other);
+    if (stage === 'check-update') run.pending.resolve(run.offer);
+    else run.pending.reject(new Error('Old headset lost. Refresh status before trying again.'));
+    await run.done;
+    assert.equal(await run.reopen(other), initial);
+    assert.equal(run.refreshes.length, 0);
+    assert.equal(run.prompts.length, stage === 'check-update' ? 0 : 1);
+    assert.equal(run.calls.filter(b => b.action === 'apply-update').length, stage === 'check-update' ? 0 : 1);
+  });
+}
