@@ -799,6 +799,15 @@ def _cef_probe():
         return {"running": False}
 
 
+def _unquote_steam_field(raw_val):
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        return ""
+    trimmed = raw_val.strip()
+    if len(trimmed) >= 2 and trimmed[0] in ('"', "'") and trimmed[-1] == trimmed[0] and trimmed[0] not in trimmed[1:-1]:
+        return trimmed[1:-1]
+    return raw_val
+
+
 '''
 
 REMOTE_PROBE_BODY = REMOTE_IDENTITY + r'''
@@ -1182,15 +1191,6 @@ def _parse_exec_token(raw_exec, start_dir=""):
             continue
         return tok
     return ""
-
-
-def _unquote_steam_field(raw_val):
-    if not isinstance(raw_val, str) or not raw_val.strip():
-        return ""
-    trimmed = raw_val.strip()
-    if len(trimmed) >= 2 and trimmed[0] in ('"', "'") and trimmed[-1] == trimmed[0] and trimmed[0] not in trimmed[1:-1]:
-        return trimmed[1:-1]
-    return raw_val
 
 
 def _normalize_shortcut_exe(raw_exe):

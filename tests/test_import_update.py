@@ -301,21 +301,147 @@ class ImportedUpdate(unittest.TestCase):
         self.index.assert_not_called()
         self.assertFalse((self.home / 'should-not-run').exists())
 
-    def inactive_argument(self, name, target, options, *, lepton=False):
-        games = self.home / 'Games'
-        games.mkdir(exist_ok=True)
+    def inactive_argument(self, name, target, options, *, lepton=False, games=None, start_dir=None):
+        # Keep the executable independent of special characters in a custom StartDir.
+        executable_dir = self.home if games is not None else self.home / 'Games'
+        games = games or self.home / 'Games'
+        games.mkdir(parents=True, exist_ok=True)
         link = games / name
         link.symlink_to(target)
         exe = '/bin/bash'
         if lepton:
-            exe = games / 'lepton'
+            exe = executable_dir / 'lepton'
             exe.write_text('#!/bin/sh\ntouch "$HOME/should-not-run"')
             exe.chmod(0o755)
         other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
         other.parent.mkdir(parents=True, exist_ok=True)
         other.write_bytes(build_shortcuts_vdf([dict(appid=3200000119, name='Game', exe=f'"{exe}"',
-                                                    start_dir=f'"{games}"', launch_options=options.format(link=link))]))
+                                                    start_dir=f'"{games}"' if start_dir is None else start_dir,
+                                                    launch_options=options.format(link=link))]))
         return link
+
+    def test_bare_alias_preserves_literal_quotes_in_start_dir(self):
+        for linked in (True, False):
+            if not linked:
+                self.hs['acct1_vdf'].unlink()
+                self.import_unlinked()
+            for dirname, quote, name, target in (
+                    ("'Reader'", '"', 'Reader.apk', 'app.apk'),
+                    ("Players'", '"', 'Play.sh', 'launch.sh'),
+                    ('Books"', "'", 'Open', 'app.apk'),
+                    ("Readers'", '', 'Play', 'launch.sh')):
+                games = self.home / 'Games' / dirname
+                # A lossy parser can still find a valid but unrelated directory.
+                decoy = games.with_name(dirname[:-1])
+                decoy.mkdir(parents=True, exist_ok=True)
+                (decoy / name).write_bytes(b'other')
+                lepton = target == 'app.apk'
+                options = f'waitforexitandrun -- "{name}"' if lepton else f'"{name}"'
+                link = self.inactive_argument(name, self.folder / target, options, lepton=lepton,
+                                              games=games, start_dir=f'{quote}{games}{quote}')
+                if not lepton:
+                    (games / 'app.apk').symlink_to(self.apk)
+                self.assertTrue(link.samefile(self.folder / target))
+                before = snapshot_tree(self.home)
+                with self.subTest(linked=linked, dirname=dirname):
+                    with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                        self.check()
+                self.assertEqual(snapshot_tree(self.home), before)
+                link.unlink()
+                if not lepton:
+                    (games / 'app.apk').unlink()
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_bare_alias_requires_a_verifiable_start_dir(self):
+        games = self.home / 'Games'
+        games.mkdir()
+        (games / 'broken').symlink_to(games / 'missing', target_is_directory=True)
+        (games / 'file').write_bytes(b'not a directory')
+        decoy = self.home / 'Other'
+        decoy.mkdir()
+        (decoy / 'Open').write_bytes(b'other')
+        for start in ('', 'Other', f'"{decoy}', f'"{decoy}\'', f'"{games}/missing"',
+                      f'"{games}/broken"', f'"{games}/file"'):
+            link = self.inactive_argument('Open', self.apk, 'waitforexitandrun -- "Open"',
+                                          lepton=True, start_dir=start)
+            with self.subTest(start=start), self.assertRaises(server.Failure):
+                self.check()
+            link.unlink()
+        self.index.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_quoted_start_dir_rechecked_before_download_and_publication(self):
+        unrelated = self.home / 'unrelated'
+        unrelated.write_bytes(b'other')
+        for name, target in (('Reader.apk', 'app.apk'), ('Play.sh', 'launch.sh')):
+            games = self.home / 'Games' / "Players'"
+            lepton = target == 'app.apk'
+            options = f'waitforexitandrun -- "{name}"' if lepton else f'"{name}"'
+            link = self.inactive_argument(name, unrelated, options, lepton=lepton, games=games)
+            if not lepton:
+                (games / 'app.apk').symlink_to(self.apk)
+
+            def retarget(stream):
+                link.unlink()
+                link.symlink_to(self.folder / target)
+
+            plan = self.check()
+            retarget(None)
+            self.download.reset_mock()
+            self.before_publish = mock.Mock()
+            with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                self.apply(plan)
+            self.download.assert_not_called()
+            self.before_publish.assert_not_called()
+            link.unlink()
+            link.symlink_to(unrelated)
+            self.before_publish = mock.Mock(side_effect=retarget)
+            with self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                self.apply(self.check())
+            self.before_publish.assert_called_once()
+            self.assertTrue(link.samefile(self.folder / target))
+            self.assertEqual(self.apk.read_bytes(), self.old)
+            self.assertFalse(list(self.folder.glob('*.bak')))
+            self.assertFalse(list(self.folder.glob('.update-*')))
+
+    def test_quoted_start_dir_ignores_shared_file_in_different_directory(self):
+        games = self.home / 'Games' / "Players'"
+        decoy = games.with_name('Players')
+        decoy.mkdir(parents=True)
+        (decoy / 'Reader.apk').symlink_to(self.apk)
+        unrelated = self.home / 'other file'
+        unrelated.write_bytes(b'other')
+        link = self.inactive_argument('Reader.apk', unrelated, '--quiet waitforexitandrun -- "Reader.apk"',
+                                      lepton=True, games=games)
+        self.apply(self.check())
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertTrue(link.samefile(unrelated))
+        self.assertEqual(unrelated.read_bytes(), b'other')
+        self.assertFalse((self.home / 'should-not-run').exists())
+
+    def test_absolute_argument_and_flags_need_no_start_dir(self):
+        unrelated = self.home / 'other file'
+        unrelated.write_bytes(b'other')
+        self.inactive_argument('Other', unrelated, '--quiet -v --url=https://example.invalid/ -- "{link}"',
+                               lepton=True, start_dir='')
+        self.apply(self.check())
+        self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+        self.assertEqual(unrelated.read_bytes(), b'other')
+
+    def test_start_dir_disappearing_at_publication_blocks_replacement(self):
+        games = self.home / "Players'"
+        unrelated = self.home / 'other file'
+        unrelated.write_bytes(b'other')
+        self.inactive_argument('Open', unrelated, '"Open"', games=games)
+        plan = self.check()
+        self.before_publish = lambda stream: games.rename(self.home / 'moved')
+        with self.assertRaisesRegex(server.Failure, "Can't verify"):
+            self.apply(plan)
+        self.assertTrue((self.home / 'moved' / 'Open').samefile(unrelated))
+        self.assertEqual(self.apk.read_bytes(), self.old)
+        self.assertFalse(list(self.folder.glob('*.bak')))
+        self.assertFalse(list(self.folder.glob('.update-*')))
 
     def test_renamed_file_links_block_linked_and_unlinked_before_lookup(self):
         for linked in (True, False):

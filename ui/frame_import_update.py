@@ -75,37 +75,49 @@ def shortcut_arguments(field):
 def check_shortcut_paths(sc, files):
     # A link can change names or targets without a VDF change. Resolve every
     # literal file on the headset, including bare names relative to StartDir.
-    start = literal_path(sc["start_dir"].strip().strip("\"'"))
-    # The verifier has changed directory into the package. Never resolve
-    # another account's arguments against that working directory.
-    base = os.path.join(HOME, start)
+    start = literal_path(_unquote_steam_field(sc["start_dir"]))
+    base = None
     try:
         for field in (sc["exe"], sc["launch_options"]):
+            positional = False
             for arg in shortcut_arguments(field):
+                if not positional and arg == "--":
+                    positional = True
+                    continue
                 path = literal_path(arg)
                 if not os.path.isabs(path):
-                    if not os.path.isabs(start) and ("/" in path or path in files):
+                    if not positional and re.fullmatch(r"--?[\w-]+", arg) and not os.path.isabs(start):
+                        continue
+                    if not os.path.isabs(start):
                         raise ValueError
-                    path = os.path.join(base, path)
+                    # Pin the directory before treating a missing bare word as
+                    # an option. Let the filesystem traverse links and '..'.
+                    if base is None:
+                        base = os.open(start, os.O_RDONLY | os.O_DIRECTORY)
                 if "/" not in arg and arg not in files:
                     # Ordinary flags and values have no directory entry. A
                     # dangling symlink does, so its failed stat must block.
                     try:
-                        os.lstat(path)
+                        os.lstat(path, dir_fd=base)
                     except FileNotFoundError:
                         if re.search(r"""(?:^|[\s"'=])(?:launch\.sh|app\.apk)(?:$|[\s"';&|()<>])""", arg):
                             raise ValueError  # ambiguous embedded command
                         continue
-                st = os.stat(path)  # traverse links and '..' in filesystem order
-                if stat.S_ISDIR(st.st_mode) and not os.path.samefile(path, folder):
+                st = os.stat(path, dir_fd=base)
+                if stat.S_ISDIR(st.st_mode) and not os.path.samestat(st, os.stat(folder)):
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError
                 for name in ("launch.sh", "app.apk"):
                     if files[name] and [st.st_dev, st.st_ino] == files[name][:2]:
                         sys.exit("This folder also belongs to another Steam account. Use its original installer.")
+        if base is not None and not os.path.samefile(start, base):
+            raise ValueError
     except (OSError, ValueError):
         sys.exit("Can't verify another Steam account's launcher. Use the app's original installer.")
+    finally:
+        if base is not None:
+            os.close(base)
 
 def verify():
     before = state()
