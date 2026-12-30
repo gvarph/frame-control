@@ -123,6 +123,33 @@ def check_app():
             parent = os.path.dirname(parent)
     return dict(version=version, launcher=digest(launcher), shortcut=check_shortcut(), install=identity(ROOT))
 
+def has_open_app_file(pid, args):
+    # A script may have changed cwd after the interpreter opened it.
+    # A writable handle would follow the old install into the backup.
+    proc = "/proc/" + pid
+    try:
+        fds = os.listdir(proc + "/fd")
+    except OSError:
+        return False  # inaccessible process or one that has already exited
+    for fd in fds:
+        try:
+            path = os.readlink(proc + "/fd/" + fd)
+        except OSError:
+            continue
+        if not path.startswith(ROOT + "/"):
+            continue
+        name = os.fsencode(os.path.basename(path))
+        if any(os.path.basename(arg) == name for arg in args):
+            return True
+        try:
+            with open(proc + "/fdinfo/" + fd) as info:
+                flags = next(line for line in info if line.startswith("flags:"))
+            if int(flags.split()[1], 8) & os.O_ACCMODE:
+                return True
+        except (OSError, StopIteration, ValueError, IndexError):
+            return True  # known app file, can't establish that it's read-only
+    return False
+
 def is_running():
     for pid in filter(str.isdigit, os.listdir("/proc")):
         for name in ("exe", "cwd"):
@@ -132,6 +159,7 @@ def is_running():
                 continue
             if (path + "/").startswith(ROOT + "/"):
                 return True
+        args = []
         try:
             with open("/proc/%s/cmdline" % pid, "rb") as f:
                 args = f.read(65536).split(b"\0")
@@ -140,7 +168,9 @@ def is_running():
                    for arg in args if arg):
                 return True
         except OSError:
-            continue
+            pass
+        if has_open_app_file(pid, args):
+            return True
     return False
 
 def read_version(folder):
@@ -180,8 +210,8 @@ def installed_files(folder_root):
     return found
 
 def package(z):
-    """{relative path: entry} for the files, without the ZIP's single top folder."""
-    entries, total = {}, 0
+    """Files and required directories relative to the confirmed app folder."""
+    entries, folders, total = {}, set(), 0
     infos = z.infolist()
     require(len(infos) <= max_entries, "The download has too many files.")
     for info in infos:
@@ -189,30 +219,39 @@ def package(z):
         path = posixpath.normpath(name)
         require(not name.startswith("/") and "\\" not in name and path.split("/")[0] != ".."
                 and kind in (0, stat.S_IFREG, stat.S_IFDIR), "The download has a link or an unsafe path in it.")
-        if info.is_dir() or path == ".":
+        if path == ".":
+            continue
+        if info.is_dir() or kind == stat.S_IFDIR:
+            require(not info.file_size, "The download has a folder with file contents.")
+            folders.add(path)
             continue
         require(path not in entries, "The download has the same file twice.")
         entries[path] = info
         total += info.file_size
     require(total <= max_unpacked, "The download is too large when unpacked.")
-    tops = {p.split("/")[0] for p in entries}
+    tops = {p.split("/")[0] for p in entries.keys() | folders}
     layout = "The download is laid out differently from the installed app. Use the app's own installer."
     if wrapper or exe not in entries:
         require(len(tops) == 1 and all("/" in p for p in entries), layout)
         top = next(iter(tops))
         require(top == wrapper if wrapper else top.casefold() == os.path.basename(ROOT).casefold(), layout)
         entries = {p.split("/", 1)[1]: i for p, i in entries.items()}
-    for path in entries:
-        parts = path.split("/")
-        require(not any("/".join(parts[:n]) in entries for n in range(1, len(parts))),
-                "The download has a file and a folder with the same name.")
+        folders = {p.split("/", 1)[1] for p in folders if p != top}
+    # Include parents of explicit empty directories as well as file parents.
+    for path in entries.keys() | folders:
+        parent = posixpath.dirname(path)
+        while parent and parent not in folders:
+            folders.add(parent)
+            parent = posixpath.dirname(parent)
+    require(folders.isdisjoint(entries), "The download has a file and a folder with the same name.")
     require(exe in entries, layout)
-    return entries, total
+    return entries, folders, total
 
-def unpack(z, entries, dest, before):
+def unpack(z, entries, folders, dest, before):
+    for folder in sorted(folders):
+        os.mkdir(os.path.join(dest, folder), 0o700)
     for path, info in entries.items():
         target = os.path.join(dest, path)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
         with z.open(info) as src, open(target, "xb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
         # DOS ZIPs can store Windows' default 0666 in the Unix mode field.
@@ -236,9 +275,8 @@ def unpack(z, entries, dest, before):
             mode |= execute_bits
         os.chmod(target, mode)
 
-def keep_added(entries, before, dest):
+def keep_added(entries, folders, before, dest):
     """Copy what the new version doesn't have, so saves or settings in the folder aren't lost."""
-    folders = {"/".join(p.split("/")[:n]) for p in entries for n in range(1, p.count("/") + 1)}
     for path, (mode, *_rest) in before.items():
         if path in entries or path in folders:
             require(stat.S_ISDIR(mode) if path in folders else stat.S_ISREG(mode),
@@ -344,8 +382,8 @@ def update():
         replace = recover()
         require(digest(archive_path) == sha256, "The download was damaged on the way to the headset. Try again.")
         with zipfile.ZipFile(archive_path) as z:
-            entries, size = package(z)
-            now, new = set(os.listdir(ROOT)), {p.split("/")[0] for p in entries}
+            entries, folders, size = package(z)
+            now, new = set(os.listdir(ROOT)), {p.split("/")[0] for p in entries.keys() | folders}
             require(len(now - new) <= len(now & new),
                     "The app's folder holds other files too. Use the app's own installer.")
             before = installed_files(ROOT)
@@ -354,12 +392,13 @@ def update():
                     "Not enough free space on the Frame. Free some up, then check again.")
             staged = tempfile.mkdtemp(prefix=PREFIX, dir=PARENT)
             staging_inode = os.lstat(staged).st_ino
-            unpack(z, entries, staged, before)
+            unpack(z, entries, folders, staged, before)
         check_version(staged, before)
-        if all(p in before and stat.S_ISREG(before[p][0])
-               and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries):
+        if (all(p in before and stat.S_ISDIR(before[p][0]) for p in folders)
+                and all(p in before and stat.S_ISREG(before[p][0])
+                        and filecmp.cmp(os.path.join(ROOT, p), os.path.join(staged, p), shallow=False) for p in entries)):
             return "same"
-        keep_added(entries, before, staged)
+        keep_added(entries, folders, before, staged)
         os.chmod(staged, stat.S_IMODE(os.lstat(ROOT).st_mode))
         previous = identity(ROOT, before)
         record = dict(previous=previous, replace=replace, stage=os.path.basename(staged))

@@ -42,6 +42,17 @@ def build(version, extra=(), top="frameplayerx/", exe="frameplayerx.sh"):
     return out.getvalue()
 
 
+def with_directories(data, *paths):
+    """Append explicit ZIP directories, including on Python versions before ZipFile.mkdir."""
+    out = io.BytesIO(data)
+    with zipfile.ZipFile(out, "a") as z:
+        for path in paths:
+            entry = zipfile.ZipInfo(path + "/")
+            entry.external_attr = ((stat.S_IFDIR | 0o755) << 16) | 0x10
+            z.writestr(entry, b"")
+    return out.getvalue()
+
+
 class Versions(unittest.TestCase):
     def test_order(self):
         order = ["1.0.0-beta.2", "v1.0.0-beta.10", "1.0.0-rc", "v1.0.0", "1.0.1", "1.1", "1.10.0"]
@@ -484,6 +495,118 @@ class ImportedRelease(unittest.TestCase):
         self.zip = build("2.0.0", {"frameplayerx": None}, top="Moon/", exe=exe)
         self.manifest = {"top": {"name": "Moon"}, "file": {"exe": "Moon/" + exe}, "tag": "v2.0.0"}
 
+    def moon_with_output_directory(self):
+        self.import_moon()
+        old = self.folder / "run.sh"
+        old.chmod(0o755)
+        self.assertEqual(subprocess.check_output([str(old)], cwd=self.home), b"1.0.0\n")
+        script = '#!/bin/sh\nset -e\ncd "$(dirname "$0")"\necho started >output/result\necho 2.0.0\n'
+        data = build("2.0.0", {"frameplayerx": None, "lib/libavcodec.so": None, "run.sh": script},
+                     top="Moon/", exe="run.sh")
+        self.zip = with_directories(data, "Moon", "Moon/output")
+
+    def test_update_keeps_explicit_empty_directory_required_by_launcher(self):
+        self.moon_with_output_directory()
+        clean = self.root / "clean"
+        with zipfile.ZipFile(io.BytesIO(self.zip)) as z:
+            z.extractall(clean)
+        (clean / "Moon/run.sh").chmod(0o755)
+        self.assertEqual(subprocess.check_output([str(clean / "Moon/run.sh")], cwd=clean), b"2.0.0\n")
+        self.assertEqual((clean / "Moon/output/result").read_text(), "started\n")
+
+        self.apply(self.check(link=OTHER))
+        backup = self.home / "Moon.frame-control-backup"
+        self.assertEqual(subprocess.check_output([str(backup / "run.sh")], cwd=self.home), b"1.0.0\n")
+        with self.subTest("empty before first launch"):
+            self.assertEqual(list((self.folder / "output").iterdir()), [])
+        self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"2.0.0\n")
+        self.assertEqual((self.folder / "output/result").read_text(), "started\n")
+
+    def test_explicit_empty_directory_conflicting_with_user_file_stops_update(self):
+        self.moon_with_output_directory()
+        output = self.folder / "output"
+        output.write_text("mine")
+        inode = self.folder.stat().st_ino
+        with self.subTest("refuse the conflict"):
+            self.refuses("file|folder|conflict", lambda: self.apply(self.check(link=OTHER)))
+        self.assertEqual(output.read_text(), "mine")
+        self.assertEqual(self.folder.stat().st_ino, inode)
+        self.assertFalse((self.home / "Moon.frame-control-backup").exists())
+
+    def test_explicit_directory_keeps_existing_private_mode_and_files(self):
+        self.moon_with_output_directory()
+        output = self.folder / "output"
+        output.mkdir(mode=0o700)
+        (output / "saved").write_text("mine")
+        self.apply(self.check(link=OTHER))
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        self.assertEqual((output / "saved").read_text(), "mine")
+
+    def test_reapply_after_rollback_preserves_restricted_directory(self):
+        self.moon_with_output_directory()
+        private = self.folder / "lib"
+        private.chmod(0o500)
+        backup = self.home / "Moon.frame-control-backup"
+        for attempt in range(2):
+            if attempt:
+                self.folder.rename(self.home / "rolled-aside")
+                backup.rename(self.folder)
+            self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"1.0.0\n")
+            self.apply(self.check(link=OTHER))
+            self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o500)
+            self.assertEqual(stat.S_IMODE((backup / "lib").stat().st_mode), 0o500)
+            self.assertEqual((private / "libavcodec.so").read_text(), "codec 1.0.0")
+            self.assertEqual(subprocess.check_output([str(self.folder / "run.sh")], cwd=self.home), b"2.0.0\n")
+
+    def test_unreadable_directory_is_not_replaced_by_empty_directory(self):
+        self.moon_with_output_directory()
+        output = self.folder / "output"
+        output.mkdir()
+        (output / "saved").write_text("mine")
+        inode = output.stat().st_ino
+        output.chmod(0o000)
+        try:
+            if os.access(output, os.R_OK):
+                self.skipTest("requires a user without read access")
+            with self.assertRaises(server.Failure):
+                self.check(link=OTHER)
+            self.download.assert_not_called()
+            self.assertEqual(output.stat().st_ino, inode)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0)
+        finally:
+            output.chmod(0o700)
+        self.assertEqual((output / "saved").read_text(), "mine")
+
+    def test_explicit_directory_cannot_have_a_file_as_its_parent(self):
+        self.import_moon()
+        self.zip = with_directories(self.zip, "Moon/run.sh/empty")
+        self.refuses("file|folder|conflict", lambda: self.apply(self.check(link=OTHER)))
+
+    def test_unwrapped_empty_directory_cannot_follow_an_installed_link(self):
+        self.import_moon("bin/run.sh")
+        outside = self.home / "other"
+        outside.mkdir()
+        (self.folder / "output").symlink_to(outside, target_is_directory=True)
+        self.manifest["file"]["exe"] = "bin/run.sh"
+        data = build("2.0.0", {"frameplayerx": None}, top="", exe="bin/run.sh")
+        self.zip = with_directories(data, "bin", "output/empty")
+        self.refuses("file|folder|link", lambda: self.apply(self.check(link=OTHER)))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_identical_files_need_update_only_when_explicit_directory_is_missing(self):
+        self.import_moon()
+        (self.folder / "VERSION").unlink()
+        data = build("1.0.0", {"frameplayerx": None, "VERSION": None}, top="Moon/", exe="run.sh")
+        self.zip = with_directories(data, "Moon/output/empty")
+        before = snapshot_tree(self.folder)
+        self.apply(self.check(link=OTHER))
+        self.assertTrue((self.folder / "output/empty").is_dir())
+        self.assertEqual(snapshot_tree(self.folder), before)
+        inode = self.folder.stat().st_ino
+        self.assertIn("Nothing changed", self.apply(self.check())["message"])
+        self.assertEqual(self.folder.stat().st_ino, inode)
+
     def test_generic_script_name_cannot_authorize_a_different_app(self):
         self.import_moon()
         self.zip = build("2.0.0", {"frameplayerx": None}, top="Sun/", exe="run.sh")
@@ -686,6 +809,94 @@ class ImportedRelease(unittest.TestCase):
     def test_running_script_through_a_directory_alias(self):
         (self.home / "MoonLink").symlink_to("Moon", target_is_directory=True)
         self.assert_running_handoff_refused("MoonLink")
+
+    def test_relative_script_still_open_after_chdir_without_an_open_save(self):
+        self.import_moon()
+        script = self.folder / "run.sh"
+        script.write_text('#!/bin/sh\ncd "$HOME" || exit 1\necho ready\nread -r line\n')
+        found = self.check(link=OTHER)
+        with subprocess.Popen(["/bin/sh", "./run.sh"], cwd=self.folder, env={"HOME": str(self.home)},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
+            self.assertEqual(app.stdout.readline(), b"ready\n")
+            proc = Path("/proc") / str(app.pid)
+            self.assertEqual((proc / "cwd").resolve(), self.home)
+            self.assertIn(script, [fd.resolve() for fd in (proc / "fd").iterdir()])
+            self.refuses("running", lambda: self.apply(found))
+
+    def test_open_save_writer_blocks_swap_but_similarly_named_sibling_does_not(self):
+        self.import_moon()
+        save = self.folder / "save.txt"
+        save.write_text("initial\n")
+        found = self.check(link=OTHER)
+        with save.open("a") as writer:
+            self.refuses("running|open|use", lambda: self.apply(found))
+            writer.write("new save\n")
+        sibling = self.home / "Moon-other"
+        sibling.mkdir()
+        with (sibling / "save.txt").open("w"), save.open("r"):
+            self.apply(self.check())
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+        self.assertEqual(save.read_text(), "initial\nnew save\n")
+
+    def test_script_that_changed_cwd_keeps_writing_to_live_save(self):
+        self.assert_live_save_after_chdir(after_staging=False)
+
+    def test_script_started_after_staging_keeps_writing_to_live_save(self):
+        self.assert_live_save_after_chdir(after_staging=True)
+
+    def assert_live_save_after_chdir(self, *, after_staging):
+        self.import_moon()
+        launcher = self.folder / "run.sh"
+        launcher.write_text('#!/bin/sh\ncd "$(dirname "$0")" || exit 1\nexec /bin/sh ./main.sh\n')
+        launcher.chmod(0o755)
+        save = self.folder / "save.txt"
+        save.write_text("initial\n")
+        (self.folder / "main.sh").write_text(
+            'exec 3>>save.txt\ncd "$HOME" || exit 1\necho ready\nread -r line\necho "$line" >&3\n')
+        self.zip = build("2.0.0", {"frameplayerx": None, "main.sh": "echo new\n"}, top="Moon/", exe="run.sh")
+        found = self.check(link=OTHER)
+        inode = self.folder.stat().st_ino
+        staged, resume = self.root / "staged", self.root / "resume"
+        checkpoint = "        os.sync()\n" if after_staging else "            staged = tempfile.mkdtemp("
+        self.assertIn(checkpoint, release._REMOTE)
+        pause = (f"        import time\n        open({str(staged)!r}, 'w').close()\n"
+                 f"        while not os.path.exists({str(resume)!r}): time.sleep(0.02)\n")
+        marker = pause if after_staging else f"            open({str(staged)!r}, 'w').close()\n"
+        script = release._REMOTE.replace(checkpoint, marker + checkpoint)
+        with mock.patch.object(release, "_REMOTE", script), ThreadPoolExecutor(max_workers=1) as worker:
+            try:
+                job = worker.submit(self.apply, found) if after_staging else None
+                if job:
+                    deadline = time.monotonic() + 15
+                    while not staged.exists() and not job.done() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(staged.exists())
+                with subprocess.Popen([str(launcher)], cwd=self.home, env={"HOME": str(self.home)},
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE) as app:
+                    self.assertEqual(app.stdout.readline(), b"ready\n")
+                    proc = Path("/proc") / str(app.pid)
+                    self.assertEqual((proc / "cwd").resolve(), self.home)
+                    self.assertEqual((proc / "fd/3").resolve(), save)
+                    resume.touch()
+                    with self.subTest("refuse while running"), self.assertRaisesRegex(frame_android.FrameError, "running"):
+                        if job:
+                            job.result(timeout=30)
+                        else:
+                            self.apply(found)
+                    with self.subTest("open descriptor still points to the live file"):
+                        self.assertEqual((proc / "fd/3").resolve(), save)
+                    app.communicate(b"new save\n", timeout=5)
+                    self.assertEqual(app.returncode, 0)
+            finally:
+                resume.touch()
+        self.assertEqual(save.read_text(), "initial\nnew save\n")
+        self.assertEqual(staged.exists(), after_staging)
+        self.assertEqual(self.folder.stat().st_ino, inode)
+        self.assertFalse((self.home / "Moon.frame-control-backup").exists())
+        # Once the process closes its files, the same update can safely proceed.
+        self.apply(self.check())
+        self.assertEqual((self.folder / "VERSION").read_text(), "2.0.0\n")
+        self.assertEqual(save.read_text(), "initial\nnew save\n")
 
     def assert_running_handoff_refused(self, directory):
         self.import_moon()
