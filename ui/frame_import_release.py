@@ -215,19 +215,25 @@ def unpack(z, entries, dest, before):
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with z.open(info) as src, open(target, "xb") as out:
             shutil.copyfileobj(src, out, 1 << 20)
-        unix_mode = info.external_attr >> 16
+        # DOS ZIPs can store Windows' default 0666 in the Unix mode field.
+        # Start private and infer owner execute only for the launcher and programs.
+        dos = info.create_system == 0
+        unix_mode = 0o600 if dos else info.external_attr >> 16
         mode = unix_mode & 0o777
         # ZIP writers without Unix permissions often store just 0600.
         # Explicit helper modes take precedence over the previous install.
         if path != exe and unix_mode in (0, 0o600):
-            if path in before and stat.S_ISREG(before[path][0]):
+            if not dos and path in before and stat.S_ISREG(before[path][0]):
                 mode |= before[path][0] & 0o111
             if not (mode & stat.S_IXUSR):
                 # A helper previously run through a shell may now be executed directly.
                 with open(target, "rb") as f:
                     if f.read(4).startswith((b"#!", b"\x7fELF")):
                         mode |= stat.S_IXUSR
-        os.chmod(target, (mode or 0o644) | 0o600 | (0o111 if path == exe else 0))
+        mode = (mode or 0o644) | 0o600
+        if path == exe:
+            mode |= stat.S_IXUSR if dos else 0o111
+        os.chmod(target, mode)
 
 def keep_added(entries, before, dest):
     """Copy what the new version doesn't have, so saves or settings in the folder aren't lost."""

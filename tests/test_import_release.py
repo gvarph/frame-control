@@ -708,7 +708,17 @@ class ImportedRelease(unittest.TestCase):
     def test_zip_switches_from_interpreted_to_directly_executed_helper(self):
         self.assert_helper_launches("helper", interpreted=True)
 
-    def assert_helper_launches(self, new_path, *, interpreted=False):
+    def test_windows_zip_writable_helper_still_launches_without_broad_permissions(self):
+        self.assert_helper_launches("helper", windows=True)
+        for name in ("run.sh", "helper", "bin/data"):
+            mode = stat.S_IMODE((self.folder / name).stat().st_mode)
+            self.assertEqual(mode & 0o111, 0 if name == "bin/data" else 0o100, name)
+            self.assertEqual(mode & 0o022, 0, name)
+        backup = self.home / "Moon.frame-control-backup/helper"
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o755)
+        self.assertEqual((self.folder / "unix-example.sh").stat().st_mode & 0o111, 0)
+
+    def assert_helper_launches(self, new_path, *, interpreted=False, windows=False):
         self.import_moon()
         helper = self.folder / "helper"
         helper.write_text("#!/bin/sh\necho old\n")
@@ -722,16 +732,30 @@ class ImportedRelease(unittest.TestCase):
         def wrapper(path, interpreter=""):
             return f'#!/bin/sh\nexec {interpreter}"$(dirname "$0")/{path}"\n'
 
+        def entry(path):
+            if not windows:
+                return "Moon/" + path
+            # Windows ZipFile.write can copy st_mode without Unix execute semantics.
+            info = zipfile.ZipInfo("Moon/" + path)
+            info.create_system = 0
+            info.external_attr = (stat.S_IFREG | 0o666) << 16
+            return info
+
         launcher = self.folder / "run.sh"
         launcher.write_text(wrapper("helper", "/bin/sh " if interpreted else ""))
         launcher.chmod(0o755)
         self.assertEqual(subprocess.check_output([str(launcher)], cwd=self.home), b"old\n")
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w") as z:
-            z.writestr("Moon/run.sh", wrapper(new_path))
+            z.writestr(entry("run.sh"), wrapper(new_path))
             z.writestr("Moon/VERSION", "2.0.0")
-            z.writestr("Moon/" + new_path, "#!/bin/sh\necho new\n")
-            z.writestr("Moon/bin/data", "ordinary data")
+            z.writestr(entry(new_path), "#!/bin/sh\necho new\n")
+            z.writestr(entry("bin/data"), "ordinary data")
+            if windows:
+                unix = zipfile.ZipInfo("Moon/unix-example.sh")
+                unix.create_system = 3
+                unix.external_attr = (stat.S_IFREG | 0o666) << 16
+                z.writestr(unix, "#!/bin/sh\necho example\n")
             sample = zipfile.ZipInfo("Moon/example.sh")
             sample.external_attr = (stat.S_IFREG | 0o600) << 16
             z.writestr(sample, "#!/bin/sh\necho example\n")
