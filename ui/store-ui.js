@@ -1238,7 +1238,10 @@
       }).join("");
     }
 
-    function renderLibrary() {
+    // Refreshes replace the app arrays. Remember only which records the grid
+    // shows, never detached cards or a second, hidden copy of the library.
+    let libraryView = null;
+    function renderLibrary(textOnly = false) {
       const q = libState.q.trim().toLowerCase(), f = libState.filter;
       const shownManaged = f === "imported" ? [] : androidApps.filter(a =>
         (f === "all" || (f === "vr" ? a.vr && !a.flatscreen : f === "flat" ? !(a.vr && !a.flatscreen) : a.running))
@@ -1247,6 +1250,29 @@
         (f === "all" || f === "imported" || (f === "vr" ? item.vr === true : f === "flat" ? item.vr !== true : item.running))
         && (!q || `${item.name} ${item.package || ""} ${item.source_label || ""} ${item.flatpak_id || ""} ${item.devkit_id || ""} ${item.steam_account || ""} ${item.location || ""}`.toLowerCase().includes(q)));
       const total = androidApps.length + importedApps.length;
+      const box = $("andApps"), dirty = getTabDirty();
+      const previous = libraryView;
+      libraryView = null;
+      const stable = box && shared.online !== false && !androidPending.size && !importedPending.size
+        && !dirty?.android && !dirty?.imported;
+      const sameLibrary = textOnly && stable && previous && !androidInFlight && !importedInFlight && previous.gen === shared.devGen
+        && previous.android === androidApps && previous.imported === importedApps && previous.filter === f;
+      const shown = [...shownManaged, ...shownImported];
+      const next = stable ? { gen: shared.devGen, android: androidApps, imported: importedApps,
+        filter: f, q, shown, managed: shownManaged.length } : null;
+      if (sameLibrary && q.startsWith(previous.q) && shown.length && box.childElementCount === previous.shown.length) {
+        // A longer substring query can only remove matches. Verify the DOM
+        // still corresponds to the last render before removing anything.
+        const cards = Array.from(box.children);
+        if (cards.every((card, i) => i < previous.managed
+          ? card.dataset.pkg === previous.shown[i].package
+          : card.dataset.impCard === previous.shown[i].id)) {
+          const keep = new Set(shown);
+          cards.forEach((card, i) => { if (!keep.has(previous.shown[i])) card.remove(); });
+          libraryView = next;
+          return;
+        }
+      }
       const vr = androidApps.filter(a => a.vr && !a.flatscreen).length + importedApps.filter(i => i.vr === true).length;
       const running = androidApps.filter(a => a.running).length + importedApps.filter(i => i.running).length;
       const summaryBits = [`${androidApps.length} installed`];
@@ -1257,13 +1283,14 @@
       if ($("andCount")) $("andCount").textContent = String(total);
       if ($("libFilterLabel")) $("libFilterLabel").textContent = f === "all" ? "Filters" : ({ vr: "VR", flat: "Flat-screen", running: "Running", imported: "Imported" })[f];
       $("libFilters")?.querySelectorAll("[data-lib]").forEach(b => b.setAttribute("aria-pressed", b.dataset.lib === f));
-      if ($("andApps")) {
+      if (box) {
         const cards = [...shownManaged.map(libCard), ...shownImported.map(importedLibCard)];
-        $("andApps").innerHTML = cards.length ? cards.join("")
+        box.innerHTML = cards.length ? cards.join("")
           : total ? `<div class="lib-empty"><h2>Nothing matches</h2><p>Try another filter.</p></div>`
           : `<div class="lib-empty"><h2>No Android apps yet</h2><p>Find VR games, emulators and video apps in the store, drop an .apk on Send to Frame, or import apps already sideloaded on this Frame.</p><div class="lib-empty-actions"><button class="action" data-store-go="browse">Open the store</button><button type="button" data-import-existing>Import existing apps</button></div></div>`;
       }
-      renderImportedShortcuts();
+      if (!sameLibrary) renderImportedShortcuts();
+      libraryView = next;
     }
 
     function updateExistingImportSelection() {
@@ -1679,7 +1706,7 @@
       gm.start = 0; gm.total = null; gm.hasMore = false; gm.storeDraft = ""; gm.owned = null; gm.byId = new Map();
       gm.results = []; gm.store = []; gm.storeQ = null; gm.shown = 0; gm.shownBySource = { owned: 0, store: 0 }; gm.seq++;
       androidApps = []; importedApps = []; importedMeta = { target: null, steam_account: null, steam_account_state: null, steam_running: null };
-      androidLoaded = false; latestTitleIds.clear();
+      androidLoaded = false; latestTitleIds.clear(); libraryView = null;
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
@@ -1909,7 +1936,7 @@
       }
       if ($("appDetail")) $("appDetail").addEventListener("close", () => { sourceState.detailRequest++; });
       if ($("libFilters")) $("libFilters").onclick = e => { const b = e.target.closest("[data-lib]"); if (b) { libState.filter = b.dataset.lib; if ($("libFilterMenu")) $("libFilterMenu").open = false; renderLibrary(); } };
-      if ($("libQ")) $("libQ").oninput = e => { libState.q = e.target.value; renderLibrary(); };
+      if ($("libQ")) $("libQ").oninput = e => { libState.q = e.target.value; renderLibrary(true); };
       if ($("andApps")) $("andApps").addEventListener("click", e => { if (e.target.closest("[data-store-go]")) showAndroidTab("browse"); });
       if ($("androidRetry")) $("androidRetry").onclick = loadAndroid;
       if ($("existingImportClose")) $("existingImportClose").onclick = closeExistingImport;
