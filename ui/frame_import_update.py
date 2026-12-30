@@ -1,12 +1,15 @@
 """Explicit in-place updates of imported, single-APK Lepton folders."""
+import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
 import shlex
 import threading
 import time
+import zlib
 
 from apk_sources import fdroid, search
 import frame_android
@@ -58,8 +61,10 @@ def verify():
         running = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=5)
         require(not running.returncode and "lepton-steamlaunch-" + instance not in running.stdout.split())
     cef = _cef_probe()
-    accounts, shortcuts, errors = _read_vdf_accounts()
-    require(not errors and hashlib.sha256(json.dumps([cef, accounts, shortcuts], sort_keys=True).encode()).hexdigest() == steam)
+    accounts, shortcuts, errors = _read_vdf_accounts(strict=True)
+    if errors:
+        sys.exit("Can't verify all Steam shortcuts. Use the app's original installer.")
+    require(hashlib.sha256(json.dumps([cef, accounts, shortcuts], sort_keys=True).encode()).hexdigest() == steam)
     require(before == state())
     return [before, sha]
 
@@ -114,7 +119,10 @@ def _remote(target, plan=None, stream=None):
     if stream is not None:
         params['required'] = frame_android.headset_space_required(os.fstat(stream.fileno()).st_size)
     script = ''.join(f'{key} = {value!r}\n' for key, value in params.items()) + _REMOTE
-    cmd = 'python3 -I -c ' + shlex.quote(script)
+    # Keep stdin free for the APK and the quoted Windows command line short.
+    code = base64.b64encode(zlib.compress(script.encode('utf-8'), 9)).decode('ascii')
+    loader = f"import base64,zlib;exec(zlib.decompress(base64.b64decode('{code}')))"
+    cmd = shlex.join(['python3', '-I', '-c', loader])
     if stream is None:
         return json.loads(frame_android.ssh(cmd, timeout=120))
     try:
@@ -123,6 +131,37 @@ def _remote(target, plan=None, stream=None):
     except frame_android.FrameError as exc:
         raise ConflictError(f"{exc} Refresh status before trying again.") from exc
     raise ConflictError("Couldn't confirm the update. Refresh status before trying again.")
+
+
+def _uses_folder(sc, folder, probe):
+    check = existing._shortcut_check_lookup(probe['shortcut_checks'], sc)
+    home, aliases = probe['home'], probe['home_aliases']
+    if existing._shortcut_in_dir(sc, check, folder, home=home, home_aliases=aliases):
+        return True
+
+    # Interpreters can name the app in arguments instead of Exe. Treat a
+    # shared working directory or literal target as shared ownership. Never
+    # evaluate shell expressions, including those inside a quoted command.
+    def normalize(path):
+        path = path.replace('${HOME}/', '~/').replace('$HOME/', '~/')
+        return existing._normalize_probe_path(path, home=home, home_aliases=aliases)
+
+    start = normalize(check.get('resolved_start_dir') or existing._normalize_shortcut_start_dir(sc['start_dir']))
+    if start == folder or start.startswith(folder + '/'):
+        return True
+    command = sc['exe'] + ' ' + sc['launch_options']
+    if f"/Applications/Android/{posixpath.basename(folder)}/" in command:
+        return True
+    for word in re.split(r"""[\s"'=;|&()<>]+""", command):
+        if posixpath.basename(word) in ('launch.sh', 'app.apk'):
+            path = normalize(word)
+            if not path.startswith('/'):
+                if not start or '$' in path:
+                    return True
+                path = posixpath.normpath(posixpath.join(start, path))
+            if path.startswith(folder + '/'):
+                return True
+    return False
 
 
 def _live(item_id, headset, device):
@@ -143,9 +182,7 @@ def _live(item_id, headset, device):
     # An unlinked folder on this account can still belong to another Steam account.
     folder = f"{probe['home']}/Applications/Android/{package}"
     for account, shortcuts in probe['vdf_shortcuts'].items():
-        if account != report['steam_account'] and any(existing._shortcut_in_dir(
-                sc, existing._shortcut_check_lookup(probe['shortcut_checks'], sc), folder,
-                home=probe['home'], home_aliases=probe['home_aliases']) for sc in shortcuts):
+        if account != report['steam_account'] and any(_uses_folder(sc, folder, probe) for sc in shortcuts):
             raise ConflictError("This folder also belongs to another Steam account. Use its original installer.")
     steam = [probe['cef'], probe['steam_accounts'], probe['vdf_shortcuts']]
     return dict(package=package, headset=headset, instance=item.get('compat_id'),
@@ -159,8 +196,9 @@ def _source():
     return source
 
 
-def _select(source, package, code, sha):
-    versions = fdroid.update_versions(source, package)
+def _select(package, code, sha):
+    versions = fdroid.update_versions(_source(), package, before_fetch=_source)
+    _source()  # Do not offer an update if the source was disabled during lookup.
     if not versions or any(type(v.get('version_code')) is not int for v in versions):
         raise ConflictError(UNVERIFIED)
     latest = max(v['version_code'] for v in versions)
@@ -177,9 +215,8 @@ def _select(source, package, code, sha):
 
 def check(item_id, headset, device):
     target, code = _live(item_id, headset, device)
-    source = _source()
     state = _remote(target)
-    version = _select(source, target['package'], code, state[1])
+    version = _select(target['package'], code, state[1])
     latest = version['version_code']
     if latest <= code:
         return {'message': f'No newer compatible version on F-Droid (installed code {code}).'}
@@ -203,11 +240,10 @@ def apply(item_id, headset, device, token):
     target, code = _live(item_id, headset, device)
     if target != plan['target'] or code != plan['current'] or _remote(target) != plan['file']:
         raise ConflictError(CHANGED)
-    source = _source()
-    version = _select(source, target['package'], code, plan['file'][1])
+    version = _select(target['package'], code, plan['file'][1])
     if version['version_code'] != plan['available'] or version['sha256'] != plan['sha256']:
         raise ConflictError(CHANGED)
-    fetched = fdroid.download(source, target['package'], plan['available'])
+    fetched = fdroid.download_version(_source(), version, before_fetch=_source)
     if not fetched.get('verified') or fetched.get('sha256') != plan['sha256']:
         raise ConflictError(UNVERIFIED)
     info = frame_android.apk_info(fetched['apk'])
@@ -215,9 +251,9 @@ def apply(item_id, headset, device, token):
         raise ConflictError(UNVERIFIED)
     frame_android.check_installable(info)
     with frame_android._install_lock, existing._store_lock:
-        _source()  # It may have been disabled during the download.
         if _live(item_id, headset, device) != (target, code):
             raise ConflictError(CHANGED)
+        _source()  # It may have been disabled during the download or verification.
         with open(fetched['apk'], 'rb') as stream:
             _remote(target, plan, stream)
     return {'message': f"Updated app.apk. The previous file is saved as {plan['backup']}."}

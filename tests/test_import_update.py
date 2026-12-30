@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from test_frame_existing import make_synthetic_headset, snapshot_tree, apk_fixtures
+from test_frame_existing import make_synthetic_headset, snapshot_tree, apk_fixtures, build_shortcuts_vdf
 import frame_android
 import frame_existing
 import frame_import_update
@@ -55,6 +55,8 @@ class ImportedUpdate(unittest.TestCase):
         self.patch(mock.patch.object(server, '_active_device_id', side_effect=lambda: self.device))
         self.patch(mock.patch.object(frame_android, 'ssh_route', return_value=contextlib.nullcontext(('unit-a', []))))
         self.patch(mock.patch.object(frame_host, 'run_ssh', side_effect=self.transport))
+        # Redirect identity reads before compression so the actual loader runs.
+        self.patch(mock.patch.object(frame_import_update, '_REMOTE', self.synthetic(frame_import_update._REMOTE)))
         self.patch(mock.patch.object(frame_host, 'cache_dir', side_effect=lambda *p: self.root.joinpath('cache', *p)))
         self.index = self.patch(mock.patch.object(fdroid, '_load', return_value=(apps, fdroid.FDROID_PIN)))
         self.download = self.patch(mock.patch.object(fdroid, '_fetch', side_effect=self.fetch))
@@ -72,6 +74,10 @@ class ImportedUpdate(unittest.TestCase):
         self.assertIsNone(auth)
         Path(path).write_bytes(self.new.read_bytes())
 
+    def synthetic(self, script):
+        script = script.replace('"/etc/machine-id"', repr(str(self.hs['etc'] / 'machine-id')))
+        return script.replace('cef = _cef_probe()', 'cef = json.loads(os.environ["TEST_CEF"])')
+
     def transport(self, argv, **kwargs):
         self.assertEqual(argv[:-1], ['ssh', 'unit-a'])
         args = shlex.split(argv[-1])
@@ -81,11 +87,10 @@ class ImportedUpdate(unittest.TestCase):
             if kwargs.get('stdin') != subprocess.DEVNULL:
                 self.before_publish(kwargs['stdin'])
         else:
-            script = kwargs.pop('input')
+            script = self.synthetic(kwargs.pop('input'))
         cef = dict(running=True, active_account=self.account, running_appids=[], shortcuts=[])
-        script = script.replace('"/etc/machine-id"', repr(str(self.hs['etc'] / 'machine-id')))
-        script = script.replace('cef = _cef_probe()', f'cef = {cef!r}')
-        env = dict(os.environ, HOME=str(self.home), PATH=str(self.hs['bin']) + os.pathsep + os.environ['PATH'])
+        env = dict(os.environ, HOME=str(self.home), TEST_CEF=json.dumps(cef),
+                   PATH=str(self.hs['bin']) + os.pathsep + os.environ['PATH'])
         return subprocess.run([sys.executable, '-I', '-c', script], env=env, **kwargs)
 
     def check(self):
@@ -172,16 +177,88 @@ class ImportedUpdate(unittest.TestCase):
         self.index.assert_not_called()
         self.assertEqual(original.read_bytes(), self.old)
 
-    def test_unlinked_folder_stays_unlinked(self):
-        self.hs['acct1_vdf'].unlink()
+    def import_unlinked(self):
         scan = server.imported_action({'action': 'scan'})
         item = next(c for c in scan['candidates'] if c.get('package') == self.package)
         self.assertEqual(item['kind'], 'android_unlinked')
         server.imported_action(dict(action='import', scan_token=scan['scan_token'], ids=[item['id']]))
         self.request['id'] = item['id']
+
+    def test_unlinked_folder_stays_unlinked(self):
+        self.hs['acct1_vdf'].unlink()
+        self.import_unlinked()
         self.apply(self.check())
         self.assertFalse(self.hs['acct1_vdf'].exists())
         self.assertEqual(self.apk.read_bytes(), self.new.read_bytes())
+
+    def test_uninspectable_shortcuts_block_unlinked_update_and_late_publish(self):
+        shared = self.home / 'shared-shortcuts.vdf'
+        self.hs['acct1_vdf'].rename(shared)
+        other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
+        other.parent.mkdir(parents=True)
+        other.symlink_to(shared)
+        before = snapshot_tree(self.home)
+        self.import_unlinked()
+        with self.assertRaises(server.Failure):
+            self.check()
+        self.index.assert_not_called()
+        self.assertEqual(snapshot_tree(self.home), before)
+        other.unlink()
+        plan = self.check()
+        self.before_publish = lambda stream: other.symlink_to(shared)
+        with self.assertRaises(server.Failure):
+            self.apply(plan)
+        self.assertEqual(snapshot_tree(self.home), before)
+
+    def test_interpreter_shortcut_in_another_account_blocks_update(self):
+        other = self.hs['acct1_vdf'].parents[2] / '222222/config/shortcuts.vdf'
+        other.parent.mkdir(parents=True)
+        for start, options in [(self.folder, f'"{self.folder}/launch.sh"'), (self.folder, './launch.sh'),
+                               (self.home, f'-c "exec bash {self.folder}/launch.sh"'),
+                               (self.home, f'"$HOME/Applications/Android/{self.package}/app.apk"')]:
+            other.write_bytes(build_shortcuts_vdf([dict(appid=3200000119, name='Same Game', exe='"/bin/bash"',
+                                                        start_dir=f'"{start}"', launch_options=options)]))
+            with self.subTest(options=options), self.assertRaisesRegex(server.Failure, 'another Steam account'):
+                self.check()
+        self.index.assert_not_called()
+
+    def test_disable_while_hashing_blocks_index(self):
+        remote = frame_import_update._remote
+
+        def disable(*args):
+            result = remote(*args)
+            server.source_manage(dict(action='enable', source='fdroid', enabled=False))
+            return result
+
+        with mock.patch.object(frame_import_update, '_remote', side_effect=disable), self.assertRaises(server.Failure):
+            self.check()
+        self.index.assert_not_called()
+
+    def test_disable_while_loading_index_blocks_download(self):
+        plan = self.check()
+
+        def disable(source, **kwargs):
+            if kwargs.get('allow_stale') is False:
+                server.source_manage(dict(action='enable', source='fdroid', enabled=False))
+            return self.index.return_value
+
+        self.index.side_effect = disable
+        with self.assertRaises(server.Failure):
+            self.apply(plan)
+        self.download.assert_not_called()
+        self.assertEqual(self.apk.read_bytes(), self.old)
+
+    def test_disable_during_cache_check_blocks_apk_request(self):
+        plan = self.check()
+
+        def disable(path):
+            server.source_manage(dict(action='enable', source='fdroid', enabled=False))
+            return False
+
+        with mock.patch.object(fdroid._web, 'touch', side_effect=disable), self.assertRaises(server.Failure):
+            self.apply(plan)
+        self.download.assert_not_called()
+        self.assertEqual(self.apk.read_bytes(), self.old)
 
     def test_truncated_transfer_and_late_account_switch_leave_no_partial_files(self):
         before = snapshot_tree(self.home)

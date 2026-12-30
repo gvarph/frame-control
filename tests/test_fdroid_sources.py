@@ -531,6 +531,20 @@ class Repositories(unittest.TestCase):
             fdroid.update_versions(source, 'org.example.app')
         self.assertNotIn(source['id'], fdroid._refreshing)
 
+    def test_update_checks_permission_again_between_entry_and_index(self):
+        source = self.add()
+        self.expire(source)
+        self.fetch_mock.reset_mock()
+
+        def require_enabled():
+            if self.fetch_mock.called:
+                raise SourceError('disabled while waiting for entry')
+
+        with self.assertRaisesRegex(SourceError, 'disabled while waiting'):
+            fdroid.update_versions(source, 'org.example.app', before_fetch=require_enabled)
+        self.fetch_mock.assert_called_once()
+        self.assertTrue(self.fetch_mock.call_args.args[0].endswith('/entry.jar'))
+
     def test_expired_index_served_stale_while_refreshing(self):
         source = self.add()
         self.expire(source)

@@ -466,3 +466,51 @@ test('imported app checks F-Droid only on request and applies only the confirmed
   assert.equal(prompts.length, 2);
   assert.equal(calls.filter(b => b.action === 'apply-update').length, 1);
 });
+
+test('closing Details keeps terminal results without reopening or prompting from a past check', async () => {
+  const item = { id: 'imp_aaaaaaaaaaaaaaaa', name: 'Reader', package: 'org.example.reader',
+    version_code: 7, can_check_update: true, status: 'ready' };
+  const offer = { current: 7, available: 9, package: item.package, token: 'one' };
+  const applying = deferred(), started = deferred();
+  let checking = deferred(), prompts = 0;
+  const { f, storeUI } = setup(async (path, body) => {
+    if (!body) return { items: [item], target: { headset_id: 'aaaaaaaaaaaaaaaa' } };
+    if (body.action === 'check-update') return checking.promise;
+    if (body.action === 'apply-update') { started.resolve(); return applying.promise; }
+    assert.fail(body.action);
+  }, () => { prompts++; return true; });
+  await storeUI.loadImported();
+  const open = () => storeUI.openInstalledImported(item.id);
+  const click = () => f.listeners['body-click']({ target: {
+    dataset: { imp: 'check-update', impId: item.id },
+    closest(sel) { return sel === '[data-imp]' ? this : null; },
+  }});
+  const dialog = f.el('installedDetail'), body = f.el('installedDetailBody');
+  open();
+  const first = click();
+  dialog.close();
+  checking.resolve({ message: 'No newer version.' });
+  await first;
+  assert.equal(dialog.open, false);
+  open();
+  assert.match(body.innerHTML, /No newer version/);
+  checking = deferred();
+  const second = click();
+  dialog.close();
+  open();
+  checking.resolve(offer);
+  await second;
+  assert.equal(prompts, 0);
+  assert.doesNotMatch(body.innerHTML, /Checking F-Droid…/);
+  const third = click();
+  await started.promise;
+  dialog.close();
+  applying.reject(new Error('Connection lost. Refresh status before trying again.'));
+  await third;
+  assert.equal(dialog.open, false);
+  assert.equal(storeUI.importedPending.size, 0);
+  open();
+  assert.match(body.innerHTML, /Connection lost. Refresh status before trying again/);
+  assert.doesNotMatch(body.innerHTML, /Downloading and verifying/);
+  assert.equal(prompts, 1);
+});

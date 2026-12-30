@@ -1095,7 +1095,8 @@
     let latestTitleIds = new Set();
     const androidPending = new Set();
     const importedPending = new Set();
-    let updateNotice = null;
+    const updateNotices = new Map();
+    let importedView = 0;
     const libState = { filter: "all", q: "" };
     const existingScan = { seq: 0, token: null, report: null, selected: new Set(), busy: false, importing: false, error: "" };
 
@@ -1171,6 +1172,7 @@
     function openInstalledImported(id) {
       const item = importedApps.find(x => x.id === id);
       if (!item) return;
+      if (!$("installedDetail")?.open || installedImportedId !== id) importedView++;
       installedImportedId = id;
       installedPackage = null;
       const name = item.name || item.id;
@@ -1195,7 +1197,7 @@
       if (item.location) facts.push(["Location on Frame", item.location]);
       const canCheck = item.can_check_update && importedMeta.target?.headset_id;
       const notes = [item.status_detail, ...(canCheck ? [] : item.notes || [])].filter(Boolean);
-      const notice = updateNotice?.id === id ? updateNotice.text : "";
+      const notice = updateNotices.get(id);
       if ($("installedDetailBody")) {
         $("installedDetailBody").innerHTML = `<span class="eyebrow">Imported reference</span><h2 id="installedTitle">${esc(name)}</h2>
           <p>${esc(item.status_label || (canOpen ? "Ready to open" : "Reference only"))}${item.vr === true ? " · VR" : item.vr === false ? " · Flat-screen" : ""}</p>
@@ -1217,29 +1219,31 @@
     async function checkImportedUpdate(id) {
       const gen = shared.devGen, headset_id = importedMeta.target?.headset_id;
       const item = importedApps.find(x => x.id === id);
-      const current = () => gen === shared.devGen && headset_id === importedMeta.target?.headset_id
-        && $("installedDetail")?.open && installedImportedId === id;
+      const view = importedView;
+      const sameTarget = () => gen === shared.devGen && headset_id === importedMeta.target?.headset_id;
+      const current = () => sameTarget() && view === importedView && $("installedDetail")?.open && installedImportedId === id;
       if (!item || !headset_id || !current()) return;
       function show(text) {
-        updateNotice = { id, text };
-        openInstalledImported(id);
+        if (!sameTarget()) return;
+        updateNotices.set(id, text);
+        if (current()) openInstalledImported(id);
       }
       show("Checking F-Droid…");
       try {
         const plan = await api("/api/imported", { action: "check-update", id, headset_id });
-        if (!current()) return;
         if (!plan.token) return show(plan.message);
+        if (!current()) return show("An update is available. Check again to review it.");
         if (plan.package !== item.package || plan.current !== item.version_code) return show("The app changed. Refresh status and check again.");
         const prompt = `Update ${plan.package} from F-Droid?\n\nVersion code ${plan.current} → ${plan.available}${plan.version ? " (" + plan.version + ")" : ""}\n\nDownload the APK from F-Droid and replace app.apk in ${item.location || item.android_folder}? The previous APK stays there as a backup. Your launcher and saves stay in place.`;
         if ((!deps.confirm && typeof confirm !== "function") || !confirmFn(prompt)) return show("Update cancelled.");
         if (!current()) return;
         show("Downloading and verifying the update…");
         const result = await api("/api/imported", { action: "apply-update", id, headset_id, token: plan.token });
-        if (gen !== shared.devGen) return;
-        updateNotice = { id, text: result.message };
+        if (!sameTarget()) return;
+        updateNotices.set(id, result.message);
         await refreshImportedApps();
       } catch (e) {
-        if (current() && !e.stale) show(e.message);
+        if (!e.stale) show(e.message);
       }
     }
 
@@ -1745,7 +1749,7 @@
       androidSeq++; importedSeq++; androidInFlight = null; importedInFlight = null;
       androidPending.clear(); importedPending.clear();
       installedPackage = null; installedImportedId = null;
-      updateNotice = null;
+      updateNotices.clear();
       existingScan.seq++; existingScan.token = null; existingScan.report = null; existingScan.selected.clear(); existingScan.busy = false; existingScan.importing = false; existingScan.error = "";
       $("installedDetail")?.close();
       $("existingImportDlg")?.close();
@@ -2047,11 +2051,12 @@
               if (action === "check-update") {
                 await checkImportedUpdate(id);
               } else if (action === "refresh") {
-                updateNotice = null;
+                updateNotices.delete(id);
                 await refreshImportedApps(id);
               } else if (action === "remove") {
                 const res = await act(`Remove reference for ${name}`, () => api("/api/imported", { action: "remove", id }), impBtn);
                 if (res && actionGeneration === shared.devGen) {
+                  updateNotices.delete(id);
                   importedSeq++;
                   importedApps = importedApps.filter(x => x.id !== id);
                   if (installedImportedId === id) { installedImportedId = null; $("installedDetail")?.close(); }
